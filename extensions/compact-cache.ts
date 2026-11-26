@@ -34,10 +34,10 @@ import { join } from "node:path";
 /** 原生（-nc）摘要用哪个模型，写 `provider/id`，例如 `deepseek/deepseek-flash`。
  *  留空沿用当前模型，`/model` 切换后跟着变。原生摘要是全价无缓存请求，
  *  指向便宜模型能省掉这一次。 */
-const NATIVE_SUMMARY_MODEL = "openai-codex/gpt-6.1-terra";
+const NATIVE_SUMMARY_MODEL = "deepseek/deepseek-flash";
 /** 原生（-nc）摘要用哪个思考档位，写 `off` / `low` / `medium` / `high` / `xhigh` / `max`。
  *  留空沿用当前档位。 */
-const NATIVE_SUMMARY_EFFORT = "medium";
+const NATIVE_SUMMARY_EFFORT = "low";
 
 // ───────────────────────────── Prompt ─────────────────────────────
 // 改提示词只改这一处。fillPrompt 填充两个占位符：`{{retention_boundary}}` 为保留区边界块，
@@ -45,7 +45,7 @@ const NATIVE_SUMMARY_EFFORT = "medium";
 // `## Goal` 起的小节标题必须保留，后处理靠它截断前言。
 const COMPACTION_PROMPT = `[INJECTED PROMPT: Below is a prompt for context compaction. Not a user turn. It is not part of the conversation being summarized, and must not appear in the summary.]
 
-**Do NOT continue the original conversation. Do NOT answer any question from the original conversation. Do NOT call tools, read files, or run commands. Follow the requirements of this prompt. ONLY output a Markdown summary. Do NOT output anything that is not part of the summary. Target summary length: 8,000 tokens, not exceeding 12,000 tokens.**
+**Do NOT continue the original conversation. Do NOT answer any question from the original conversation. Do NOT call tools, read files, or run commands. Follow the requirements of this prompt. ONLY output a Markdown summary. Do NOT output anything that is not part of the summary. Target summary length: 1,000 ~ 8,000 tokens, not exceeding 12,000 tokens.**
 
 {{retention_boundary}}
 
