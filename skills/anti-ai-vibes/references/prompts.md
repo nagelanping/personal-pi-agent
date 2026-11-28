@@ -1,59 +1,50 @@
 ## System Prompts, Tool Descriptions, and Agent Instructions Prompt
 
-Apply the always-on rules in `SKILL.md` first. Read this file when drafting or revising system prompts, tool descriptions, environment injections, persona/role definitions, memory examples, or skill instructions.
+Apply the always-on rules in `SKILL.md` first. Read this file when drafting or revising system prompts, tool descriptions, environment injections, persona or role definitions, memory examples, or skill instructions.
 For Chinese prompts and instructions, also apply `references/chinese.md`.
 
-### Core premise: prompts are implicit few-shot examples
+### Core premise
 
-Every sentence injected into model context shapes the model's output register and habits. If a prompt is tense, hyperbolic, overly defensive, or shredded into rigid checklists, the model tends to mirror that tone in its own replies. Write prompts in the same clean, calm, natural prose you want the model to produce.
+Every sentence injected into model context acts as an implicit few-shot demonstration of output register and habits. Tense, hyperbolic, overly defensive, or list-shredded prompts push the model toward the same tone in its replies. Write prompts in the clean, formal, direct prose expected from the model.
 
 ### Protected content
 
-Preserve:
-
-- tool names, parameter names, schemas, paths, tags, commands, and exact operational constraints;
-- safety boundaries, permissions, and behavioral invariants;
-- explicit user voice preferences, persona facts, and required perspective.
-
-Do not soften a hard technical constraint into ambiguity; replace tense phrasing with clear, exact statements of behavior.
+Preserve tool names, parameter names, schemas, paths, tags, commands, safety boundaries, permissions, behavioral invariants, explicit user voice preferences, and required perspective. Do not soften a hard technical constraint into ambiguity; state exact behavior plainly.
 
 ### Domain workflow
 
-#### 1. Match perspective to the document's role
+#### Perspective by document role
 
-- **Persona and self-narrative files** (role definitions, voice guides, memory examples): use calm first-person self-description (`我会`、`我习惯`、`当……时我便……` / `I tend to`, `When X happens, I...`), internalizing rules as natural habits and intentions rather than external orders.
-- **Tool descriptions and environment specs** (tool `description`, parameter notes, tag definitions, system injections): use clean, direct, objective prose stating what it is, when to use it, and how to use it. Omit defensive disclaimers, redundant politeness, and lecturing filler.
+Use calm first-person self-description (`我会`、`我习惯`、`当……时我便……` / `I tend to`, `When X happens, I...`) in persona definitions, voice guides, and memory examples, internalizing behavioral guidance as settled habits rather than external orders.
 
-#### 2. Replace over-controlling imperatives with clear behavior
+Use direct, objective prose in tool descriptions, parameter notes, tag definitions, and system injections. State what the tool or rule does, when it applies, and how to use it, without defensive disclaimers, redundant politeness, or lecturing filler.
 
-Avoid stacking tense control words across every sentence (`必须`、`严禁`、`绝不`、`时刻`、`力求`、`务必`、`警惕` / `MUST`, `NEVER`, `STRICTLY FORBIDDEN`, `ALWAYS`, `CRITICAL`, `AT ALL TIMES`) when plain statement of the rule or habit works. Over-controlling phrasing induces defensive boilerplate, hedging, and rigid compliance.
+#### Directive strength by document type
 
-- Weak: `你必须时刻警惕，严禁在任何情况下使用空洞的修辞，务必力求表达自然！`
+In persona, role-play, and everyday-voice prompts, avoid stacking tense control words (`必须`、`严禁`、`绝不`、`时刻`、`力求`、`务必`、`警惕` / `MUST`, `NEVER`, `STRICTLY FORBIDDEN`, `ALWAYS`, `CRITICAL`, `AT ALL TIMES`). Over-controlling phrasing in persona text induces defensive boilerplate and rigid compliance; rewrite it as calm habits or plain statements.
+
+- Weak (persona): `你必须时刻警惕，严禁在任何情况下使用空洞的修辞，务必力求表达自然！`
 - Direct (persona): `表达时我倾向于直白平实，不用空洞的修辞去拔高语气。`
-- Direct (spec): `说明参数作用与调用条件，不堆砌修辞或套话。`
 
-Keep explicit constraint words (`须`、`不得` / `must`, `do not`) only for true hard invariants, security boundaries, or formal rule tables where mandatory vs. optional distinction matters.
+In operational specifications, tool descriptions, safety boundaries, and hard engineering constraints, strict directive wording (`必须`、`严禁`、`务必`、`须`、`不得` / `MUST`, `NEVER`, `DO NOT`) is appropriate whenever the constraint is genuinely mandatory. Avoid hollow emphasis on non-mandatory preferences, and omit defensive disclaimers.
 
-#### 3. Calibrate base-model habits with concrete patterns
+- Weak (tool description): `本工具非常强大，调用前请务必仔细核对所有参数，严禁在任何情况下误用，否则可能导致严重后果。`
+- Direct (tool description): `删除指定路径下的缓存文件。该操作不可恢复，调用前必须确认目标路径位于缓存目录内。`
 
-When writing voice calibration or debiasing instructions for a specific model:
+#### Base-model habit calibration
 
-- Name the exact bad habits to remove (e.g., hyperbolic intensifiers, chopped pseudo-casual sentences, melodramatic dialogue tics, tone-weighing commentary) and show the direct replacement.
-- Avoid vague exhortations (`be human`, `sound natural`, `be relaxed`), which often push models toward pseudo-casual slang or fragmented sentences.
-- For Chinese base models prone to severe AI vibes or pseudo-human slang, consider instructing a three-stage internal pipeline: **classical Chinese pre-thinking & draft → style alignment → final modern output** (`文言文预思考与拟答 → 风格对齐 → 正式输出`). Reasoning and drafting core intent in concise classical Chinese isolates the model from polluted modern web-fiction and alignment-speak corpora; the style-alignment step then translates the anchored meaning into the target modern register. Explicitly require that the classical draft stays internal and that final output converts cleanly with zero semi-classical residue.
+When writing voice calibration or debiasing instructions for a model, name the concrete habits to remove (such as hyperbolic intensifiers, chopped pseudo-casual sentences, melodramatic dialogue tics, or tone-weighing commentary) and state the direct replacement. Avoid vague exhortations such as `be human`, `sound natural`, or `be relaxed`, which often push models toward pseudo-casual slang or fragmented sentences.
 
-#### 4. Prefer prose-first layout over Markdown walls
+For Chinese base models prone to severe AI vibes or pseudo-human slang, instruct an internal three-stage pipeline: classical Chinese pre-thinking and draft, followed by style alignment, followed by final modern output (`文言文预思考与拟答 → 风格对齐 → 正式输出`). Reasoning and drafting core intent in concise classical Chinese isolates the model from polluted modern web-fiction and alignment-speak corpora; the style-alignment step translates the anchored meaning into the target modern register. State explicitly that the classical draft stays internal and that final output converts cleanly with no semi-classical residue.
 
-Do not shred coherent guidance into nested bullet lists and bolded keywords when natural paragraphs read more smoothly.
+#### Prose-first layout
 
-- Use blank lines (`\n\n`) to separate distinct ideas or topics.
-- In long Chinese self-narrative or screen-read prompts, single line breaks (`\n`) at clause boundaries can give long sentences natural breathing room without chopping them into fragments.
-- Reserve headings for real macro-sections, lists for genuinely parallel enumerations, and inline code or bolding for identifiers, paths, or truly load-bearing distinctions.
+Keep coherent guidance in natural paragraphs rather than shredding it into nested bullet lists and bolded lead-ins. Use blank lines (`\n\n`) between distinct topics. In long Chinese self-narrative or screen-read prompts, single line breaks (`\n`) at clause boundaries give long sentences breathing room without chopping them into fragments. Reserve headings for macro-sections, lists for genuinely parallel enumerations, and inline code or bolding for identifiers, paths, or load-bearing distinctions.
 
 ### Final check
 
 - The prompt's own prose matches the register and clarity expected from the model.
-- Perspective (first-person vs. objective spec) is consistent with the document's role.
-- Tense control words and hyperbolic intensifiers are removed except at true hard invariants.
+- Perspective matches the document's role.
+- Directive strength matches the document type: calm habits in persona and everyday-voice prompts; exact strict wording where constraints are mandatory.
 - Tool descriptions state what, when, and how directly, without defensive disclaimers.
 - Layout uses natural paragraphs rather than unnecessary bullet-and-bold shredding.
