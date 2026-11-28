@@ -1,6 +1,6 @@
 ---
 name: anti-ai-vibes
-description: "Human-facing prose and code-style correction before drafting or during revision. Use when writing or polishing academic text, code/comments, documentation/README, Git commit messages, pull requests, issues, reviews, or GitHub replies; triggers include 去 AI 味、反 AI 感、说人话、润色、人类文风、自然表达, humanize, AI slop, AI-sounding, rewrite naturally. Preserve facts and technical meaning; not for detector evasion claims."
+description: "Human-facing prose, prompt, and code-style correction before drafting or during revision. Use when writing or polishing academic text, code/comments, documentation/README, system prompts/tool descriptions, persona/agent instructions, Git commit messages, pull requests, issues, reviews, or GitHub replies; triggers include 去 AI 味、反 AI 感、说人话、润色、人类文风、自然表达, humanize, AI slop, AI-sounding, rewrite naturally. Preserve facts and technical meaning; not for detector evasion claims."
 ---
 
 ## Anti-AI Vibes
@@ -143,15 +143,17 @@ Revise the recurring pattern across the passage, not only one phrase:
 - Meta-commentary: sentences that announce the next sentence or section. Present the content.
 - Uniform rhythm: consecutive sentences with the same syntactic skeleton (same clause order, comma pattern, and ending). Sentence or paragraph length alone is not a trigger. Change only where the pattern is visible; do not manufacture randomness.
 - Colon-list runs: several consecutive paragraphs ending their opener with a colon and list. Consolidate or use prose.
+- Bullet-and-bold shredding: breaking coherent prose paragraphs into walls of bullet points and bolded lead-ins when items are not genuinely parallel or scannable. Keep prose in paragraphs; reserve lists, headings, and bolding for real structural boundaries.
 - Punctuation tics: repeated em dashes and semicolons used to chain thoughts. Use a period, comma, or parentheses according to syntax. Preserve punctuation inside quotations.
 
 #### Chinese plain-language screen
 
-中文场景默认使用书面语，要求句子成分完整、关系词齐全、用词规范，并可保留英文专有词。论文、合同、规范、正式公告等专业场景使用正式书面语。一份文档只用一种语体；规范类文档使用条文语体（见 `references/chinese.md` 的“语体统一”）。
-表达时按中文习惯的主谓宾语序组织句子，不用无意义的假口语化和比喻；不堆砌修辞和句式，也不写大段礼貌用语和廉价关怀。
+中文场景默认使用准确、平实、偏书面的现代中文，要求句子成分完整、关系词齐全、用词规范，并可保留英文专有词。论文、合同、规范、正式公告等专业场景使用正式书面语。一份文档只用一种语体；规范类文档使用条文语体（见 `references/chinese.md` 的“语体统一”）。
+表达时按中文习惯的主谓宾语序舒展组织句子，不滑向半文不白的古风腔或冰冷公文，也不为模仿“松弛感”“冷峻感”而生硬剁碎句子、使用生造单字词或现实中无人使用的伪口语（避免“伪人感”）。
+剥除强行拔高情绪的程度虚词（`极度`、`无比`、`深深地`、`狠狠地`、`彻底`、`绝对`）以及非条文语境下紧绷的控制欲指令词（`必须`、`严禁`、`绝不`、`时刻`、`力求`、`务必`、`警惕`）；不堆砌比喻、排比与四字辞藻，也不写大段礼貌用语和廉价关怀。态度与情绪保持平实自然，不靠修辞硬拔，也不刻意假装冷漠。
 不刻意重复已出现的内容和修饰性措辞，但同一概念的术语照常重复（见 Synonym cycling）。避免过度的防御性表述（见 Defensive negation and disclaimer boilerplate），结尾也不机械补充祝福、空泛总结或强行追问。
 
-英式中文的修正和中文表达要求见 `references/chinese.md`。
+英式中文、伪人感与网文戏剧腔的修正，以及针对中文底模的“文言预思考与拟答 → 风格对齐 → 正式输出”起草技巧，见 `references/chinese.md`。
 
 Use standard written terms. Do not replace technical terms with slang, metaphors, or personification.
 
@@ -185,6 +187,7 @@ Read each matching prompt:
 - source code, tests, identifiers, inline comments, docstrings, code review → `references/code.md`
 - README, API docs, guides, changelogs, release notes, architecture or project documentation → `references/docs-readme.md`
 - commit message, PR title/body, issue, review comment, discussion, maintainer reply → `references/git-github.md`
+- system prompt, tool description, agent/persona instructions, memory or style examples → `references/prompts.md`
 - any Chinese human-facing prose → `references/chinese.md`; combine it with the domain prompt
 
 ### Final check
