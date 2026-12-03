@@ -42,66 +42,55 @@ const NATIVE_SUMMARY_EFFORT = "low";
 // ───────────────────────────── Prompt ─────────────────────────────
 // 改提示词只改这一处。fillPrompt 填充两个占位符：`{{retention_boundary}}` 为保留区边界块，
 // 有锚点时含锚点原文，无锚点时声明全部内容都要压缩；`{{focus_block}}` 为用户侧重。
-// `## Goal` 起的小节标题必须保留，后处理靠它截断前言。
-const COMPACTION_PROMPT = `[INJECTED PROMPT: Below is a prompt for context compaction. Not a user turn. It is not part of the conversation being summarized, and must not appear in the summary.]
+// `## Goal` 首标题必须保留，后处理 cleanSummary 靠它截断前言。
+const COMPACTION_PROMPT = `[COMPACTION CHECKPOINT — SYSTEM INSTRUCTION, NOT A USER TURN]
 
-**Do NOT continue the original conversation. Do NOT answer any question from the original conversation. Do NOT call tools, read files, or run commands. Follow the requirements of this prompt. ONLY output a Markdown summary. Do NOT output anything that is not part of the summary. Target summary length: 1,000 ~ 8,000 tokens, not exceeding 12,000 tokens.**
+Switch to compaction mode. Do not continue the conversation, answer prior questions, call tools, read files, or run commands. Output ONLY the Markdown checkpoint summary (starting directly with \`## Goal\`) and nothing else.
 
 {{retention_boundary}}
 
-Based on the compaction region, create a structured context checkpoint summary that you will use to continue the work after compaction.
-
 {{focus_block}}
-Use this EXACT format. Keep basic content concise; adjust the level of detail for key content as needed. Preserve exact file paths, function names, and error messages. **The highest priority is that the future you, reading this summary, can continue the work:**
+Write a self-contained checkpoint summary of the compaction region so your future self can resume seamlessly after compaction.
+
+Guidelines:
+- **Merge prior summaries**: If the compaction region already begins with an earlier checkpoint summary, fold it with subsequent progress into one unified current-state summary—preserve still-valid goals, constraints, and decisions; drop superseded details.
+- **High signal, grep-first**: Preserve exact file paths, symbol names, commands, config values, error messages, and invariants. Do not paste long code blocks or raw tool logs that can be re-read from disk; capture intent, reasoning, and state that reading code alone cannot recover.
+- **Prevent repeated mistakes**: Explicitly record ruled-out hypotheses, failed attempts (and why they failed), and what is verified vs. unverified.
+- **Fidelity**: State only facts present in the compaction region. Distinguish confirmed facts, unverified assumptions, and open questions; never invent paths, commands, or test results.
+- **Length**: Scale to information density—typically 1,000–8,000 tokens, strictly under 12,000 tokens.
+
+Start with \`## Goal\`. Use the sections below as a default structure; omit any section that has nothing substantive to report (do not write filler or "(none)"), and adjust detail where the task demands it:
 
 ## Goal
-
-[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+[User's objective(s) and current scope.]
 
 ## Constraints & Preferences
+- [Hard constraints, preferences, or boundaries established by the user or codebase]
 
-- [Any constraints, preferences, or requirements mentioned by user]
-- [Or "(none)" if none were mentioned]
+## Current State & Progress
+- **Done**: [Completed changes with exact file paths/symbols and verification status]
+- **In Progress**: [Exact stopping point, partial changes, or active task]
+- **Blocked / Open**: [Blockers, open questions, or items awaiting user decision]
 
-## Progress
+## Key Decisions & Ruled-Out Paths
+- **[Decision or Failed Attempt]**: [Rationale, trade-off, or why the approach failed]
 
-### Direction
-
-- [Overall plan and architecture already decided, if any]
-- [Possible directions and ideas not yet decided, if any]
-
-### Done
-
-- [x] [Completed tasks/changes]
-
-### In Progress
-
-- [ ] [Current work]
-
-### Blocked
-
-- [Issues preventing progress, if any]
-
-## Key Decisions
-
-- **[Decision]**: [Brief rationale]
+## Verification
+- [Commands/tests run and exact outcomes (include key errors or minimal repro); explicitly note what remains unverified]
 
 ## Next Steps
-
-1. [Ordered list of what should happen next]
+1. [Concrete, ordered entry points to resume work immediately]
 
 ## Critical Context
-
-- [Any data, examples, or references needed to continue]
-- [Or "(none)" if not applicable]`;
+- [Exact identifiers, schemas, env/runtime quirks, or references required to continue]`;
 
 /** No anchor means nothing is retained verbatim, so the boundary note must not claim a retained region. */
 function boundaryBlock(anchor: string | undefined): string {
   if (!anchor)
-    return "**The entire conversation above is the compaction region. Nothing is retained verbatim; summarize all of it.**";
-  return `>>> ${anchor}
+    return "**Compaction boundary**: The entire conversation above is the compaction region. Nothing is retained verbatim; summarize all of it.";
+  return `**Compaction boundary**: The message starting with the excerpt below, and everything after it, is the **retained region** and will be kept verbatim. Everything before it is the **compaction region** and will be replaced by your summary. Summarize the compaction region ONLY—do not restate content from the retained region.
 
-This message and everything after it are the retained region and **will be kept verbatim**. Everything before this message is the compaction region and **must be compacted**. **Do NOT restate any retained-region content in the summary. Summarize the compaction region ONLY.**`;
+>>> ${anchor}`;
 }
 
 function fillPrompt(anchor: string | undefined, focus: string): string {
@@ -1629,8 +1618,8 @@ if (process.env.COMPACT_CACHE_SELFTEST) {
   );
   const focused = fillPrompt("A", "look at the logs");
   assert(
-    focused.indexOf("Additional focus") <
-      focused.indexOf("Use this EXACT format."),
+    focused.indexOf("Additional focus") > 0 &&
+      focused.indexOf("Additional focus") < focused.indexOf("\n## Goal\n"),
     "focus placed before the format spec",
   );
   assert(
