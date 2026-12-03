@@ -5,6 +5,7 @@ argument-hint: "[focus or constraints]"
 Create or update `AGENTS.md` for this repository (project root / current working directory).
 
 The goal is a compact, durable instruction file that helps future agents ramp up quickly and avoid real mistakes. Every line must pass two tests:
+
 1. **"Would an agent likely get this wrong without being told?"**
 2. **"Can an agent NOT get this faster and more accurately by grepping the code?"**
 
@@ -60,6 +61,7 @@ Focus on hard-earned, repo-specific context that takes reading multiple files (o
 Only ask the user if the repo cannot answer something important. Keep it to one short batch at most.
 
 Good questions:
+
 - undocumented team conventions or ownership boundaries
 - branch, commit, PR, or release expectations
 - hidden setup prerequisites, environment secrets, or side-effectful commands to guard
@@ -69,6 +71,7 @@ Do not ask about anything the repo already makes clear.
 ## Writing rules
 
 ### Judgment & flexibility first
+
 Treat the checklists and outline in this prompt as **guides, not a rigid template**. Exercise judgment to tailor `AGENTS.md` to the specific repository's shape, stack, maturity, and real risks (a tiny CLI, a library, a research repo, a monorepo, and a vibe-coded full-stack app should not look identical):
 
 - Choose whatever section names, order, and grouping fit the repo most naturally (one common pattern for non-trivial repos is `Overview & Doc Map` → `Commands` → `Hard Constraints` → `Architecture & Canonical Modules` → `Conventions & Testing` → `Pitfalls & Invariants`, but freely merge, rename, add, or drop sections).
@@ -77,6 +80,7 @@ Treat the checklists and outline in this prompt as **guides, not a rigid templat
 - Match the repository's primary documentation language (or the language requested in `$ARGUMENTS`). Write in clear, direct, objective prose — no filler or motivational fluff.
 
 ### Exclude
+
 - Details easily and more reliably obtained by grepping source (full API route tables, complete config/field tables, per-function walkthroughs, fine-grained UI/CSS implementation details)
 - Generic software engineering advice or obvious language idioms (except the optional starter blocks below when setting up a greenfield / vibe-coded repo without established standards)
 - Rules already mechanically enforced by the repo's linter, formatter, or compiler
@@ -87,6 +91,7 @@ Treat the checklists and outline in this prompt as **guides, not a rigid templat
 When in doubt, omit or replace with a pointer to the authoritative source file.
 
 ### Optional starter blocks (for greenfield / vibe-coded repos)
+
 For greenfield or vibe-coded repositories that lack established engineering or UI standards (or when requested in `$ARGUMENTS`), draw from the starter blocks below — freely trimming, adapting, or rewriting them in the repo's language and stack rather than copying verbatim. Skip them for mature repos that already enforce their own standards; include the frontend block only if the repo has a UI.
 
 - **Code Standards (optional)**
@@ -100,12 +105,15 @@ For greenfield or vibe-coded repositories that lack established engineering or U
   - Judge UI changes by real browser inspection/screenshots across light mode, dark mode, keyboard navigation, and narrow/mobile viewports — never from reading code alone.
 
 ### Updating an existing `AGENTS.md` (Substantive Rewrite)
+
 - Improve in place rather than rewriting blindly: preserve verified, high-signal guidance and reconcile every claim against the current codebase.
 - Actively clear **stale "TBD / unverified" claims** and **cross-document conflicts** (e.g., rules duplicated in `WORKFLOW.md` or design docs that have drifted).
 - Apply **substantive rewrite**: rewrite affected sections to describe the **current state** cleanly and delete stale or superseded rules. Never append "Update:", "Previously:", or changelog-style patches to `AGENTS.md`.
 
 ### Keep `AGENTS.md` self-maintaining
+
 Include brief maintenance guidance (if not already present) reminding future agents to:
+
 - update module ownership, canonical helpers, and newly discovered pitfalls in `AGENTS.md` (via substantive rewrite) whenever code changes invalidate them — keeping code-derivable details in source rather than mirroring them in docs
 - track active progress, handoffs, open decisions, and history in dedicated companion files (e.g., `HANDOFF.md`, `WORKFLOW.md`, `LOG.md`, or the repo's existing equivalents) rather than in `AGENTS.md`
 
