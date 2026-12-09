@@ -1,0 +1,9 @@
+[project]
+name = "screenshot-skill"
+version = "0.1.0"
+description = "Environment for screenshot capture and image post-processing (KDE Wayland & Windows 11)"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.0.0",
+    "mss>=9.0.0; sys_platform == 'win32'",
+]
