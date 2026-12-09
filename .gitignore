@@ -18,7 +18,9 @@
 !skills/markitdown/**
 !skills/md2pdf/
 !skills/md2pdf/**
-!skills/nopua/
-!skills/nopua/**
+!skills/screenshot/
+!skills/screenshot/**
 
 !AGENTS.md
+
+*.venv
