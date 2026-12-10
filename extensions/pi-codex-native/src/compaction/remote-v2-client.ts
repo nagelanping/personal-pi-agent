@@ -211,13 +211,13 @@ async function runAttempt(
 				}),
 				tokensBefore: options.tokensBefore,
 			});
+			const requestOverrides = structuredClone(options.requestOptions);
+			// The canonical body already combines current reasoning controls with the retained context.
+			if (canonicalBody) delete requestOverrides.reasoning;
 			sentRequestBody = {
 				...requestBody,
-				...structuredClone(options.requestOptions),
+				...requestOverrides,
 				input: [...shrunk.request.input, { type: "compaction_trigger" }],
-				...(!canonicalBody && options.requestOptions.reasoning
-					? { reasoning: structuredClone(options.requestOptions.reasoning) }
-					: {}),
 			} as ResponsesBody;
 			return sentRequestBody;
 		},

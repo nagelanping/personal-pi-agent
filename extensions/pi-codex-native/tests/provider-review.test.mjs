@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 
 const piPackages = "/home/Si/.bun/install/global/node_modules/@earendil-works";
 const { createJiti } = await import(`${piPackages}/pi-coding-agent/dist/core/extensions/jiti-loader.js`);
@@ -10,6 +11,7 @@ const load = createJiti(import.meta.url, {
     "@earendil-works/pi-ai/providers/all": `${piPackages}/pi-ai/dist/providers/all.js`,
     "@earendil-works/pi-ai": `${piPackages}/pi-ai/dist/index.js`,
     "@earendil-works/pi-coding-agent": `${piPackages}/pi-coding-agent/dist/index.js`,
+    "@earendil-works/pi-tui": `${piPackages}/pi-tui/dist/index.js`,
   },
 });
 const source = (path) => load.import(fileURLToPath(new URL(`../src/${path}.ts`, import.meta.url)));
@@ -138,6 +140,72 @@ test("completed tool args use the final item; unfinished tool calls do not set t
   const unfinished = await run({ fetch: async () => toResponse(added, delta, completed) }).result();
   assert.equal(unfinished.stopReason, "stop");
   assert.deepEqual(unfinished.content, []);
+});
+
+test("native compaction keeps canonical reasoning context with the current thinking level", async (t) => {
+  const { default: registerNativeCompaction } = await source("compaction/extension");
+  const runtime = new CodexProviderRuntime({ getSettings: () => ({}) });
+  const sessionId = "provider-review-compaction-reasoning";
+  const userMessage = { role: "user", content: "Test compaction", timestamp: Date.now() };
+  const branch = [{
+    type: "message", id: "user", parentId: null, timestamp: new Date(userMessage.timestamp).toISOString(),
+    message: userMessage,
+  }];
+  const compactionItem = { type: "compaction", encrypted_content: "test-checkpoint" };
+  const sent = [];
+  const fetch = async (_url, { headers, body }) => {
+    const payload = JSON.parse(headers.get("content-encoding") === "zstd" ? zstdDecompressSync(body) : body);
+    sent.push(payload);
+    return payload.input.at(-1)?.type === "compaction_trigger"
+      ? toResponse({ type: "response.output_item.done", item: compactionItem }, completed)
+      : toResponse(completed);
+  };
+  const ctx = {
+    model,
+    cwd: process.cwd(),
+    hasUI: true,
+    ui: { notify: (message) => assert.fail(message) },
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getBranch: () => branch,
+      getEntries: () => branch,
+      getLeafId: () => "user",
+    },
+    modelRegistry: {
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey }),
+      getRegisteredNativeProvider: () => ({
+        streamSimple: (model, context, options) => runtime.streamSimple(model, context, { ...options, transport: "sse", fetch }),
+      }),
+    },
+    getSystemPrompt: () => "Test instructions",
+    getContextUsage: () => ({ tokens: 10 }),
+  };
+  const handlers = new Map();
+  const prewarmed = [];
+  registerNativeCompaction({
+    on: (name, handler) => handlers.set(name, handler),
+    events: { emit() {} },
+    getThinkingLevel: () => "high",
+    getActiveTools: () => [],
+    getAllTools: () => [],
+  }, { startCompactionPrewarm: ({ body }) => prewarmed.push(body) }, () => ({}));
+  t.after(() => {
+    handlers.get("session_shutdown")({}, ctx);
+    runtime.shutdownSession(ctx);
+  });
+
+  // A regular Pi request can add context through before_provider_request via onPayload.
+  const prior = await runtime.streamSimple(model, { messages: [userMessage] }, {
+    ...defaults, sessionId, fetch,
+    onPayload: (body) => ({ ...body, reasoning: { effort: "low", summary: "detailed", context: "all_turns" } }),
+  }).result();
+  assert.equal(prior.stopReason, "stop", prior.errorMessage);
+  const result = await handlers.get("session_before_compact")({ signal: new AbortController().signal }, ctx);
+  assert.deepEqual(result.compaction.details.compactedWindow.at(-1), compactionItem);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].input.at(-1), { type: "compaction_trigger" });
+  assert.deepEqual(sent[1].reasoning, { effort: "high", summary: "auto", context: "all_turns" });
+  assert.deepEqual(prewarmed[0].reasoning, sent[1].reasoning);
 });
 
 test("session shutdown aborts an in-flight request before it can send after onPayload", { timeout: 2000 }, async () => {
