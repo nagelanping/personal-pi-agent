@@ -1,8 +1,7 @@
 /**
- * `/compact` summaries that reuse the KV prefix cache: the live context is replayed
- * byte-for-byte from the last real request and the checkpoint prompt is appended as
- * the final user message. Anything that cannot hit the cache goes through pi's `compact()`
- * with our own model, level and input trimming. If that fails too, the compaction is cancelled.
+ * `/compact` summaries that reuse the KV prefix cache, plus lossless incremental context
+ * folding (`context_status`, `fold_context`, `recall_context`) backed by Pi's `context_edit`
+ * projection and append-only session history.
  *
  * `/compact [-c|--cached | -nc|--not-cached] [-m|--model <provider/id>] [-e|--effort <level>] [focus text]`
  */
@@ -11,7 +10,11 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   SessionBeforeCompactEvent,
+  SessionBoundaryDraft,
+  SessionEntry,
+  SessionProjection,
 } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -34,10 +37,11 @@ import { join } from "node:path";
 /** 原生（-nc）摘要用哪个模型，写 `provider/id`，例如 `deepseek/deepseek-flash`。
  *  留空沿用当前模型，`/model` 切换后跟着变。原生摘要是全价无缓存请求，
  *  指向便宜模型能省掉这一次。 */
-const NATIVE_SUMMARY_MODEL = "openai-codex/gpt-6.1-terra";
+const NATIVE_SUMMARY_MODEL =
+  "Local/SC117/Qwen4-35B-A3B-abliterated-Basalt:NVFP4";
 /** 原生（-nc）摘要用哪个思考档位，写 `off` / `low` / `medium` / `high` / `xhigh` / `max`。
  *  留空沿用当前档位。 */
-const NATIVE_SUMMARY_EFFORT = "medium";
+const NATIVE_SUMMARY_EFFORT = "high";
 
 // ───────────────────────────── Prompt ─────────────────────────────
 // 改提示词只改这一处。fillPrompt 填充两个占位符：`{{retention_boundary}}` 为保留区边界块，
@@ -53,7 +57,7 @@ Switch to compaction mode. Do not continue the conversation, answer prior questi
 Write a self-contained checkpoint summary of the compaction region so your future self can resume seamlessly after compaction.
 
 Guidelines:
-- **Merge prior summaries**: If the compaction region already begins with an earlier checkpoint summary, fold it with subsequent progress into one unified current-state summary—preserve still-valid goals, constraints, and decisions; drop superseded details.
+- **Merge prior summaries & folded synopses**: If the compaction region already begins with an earlier checkpoint summary, fold it with subsequent progress into one unified current-state summary—preserve still-valid goals, constraints, and decisions; drop superseded details. If the region contains folded context markers (\`[Folded context: synopsis/...]\`), keep their synopsis names and key outcomes as recall pointers without inventing details that were folded away.
 - **High signal, grep-first**: Preserve exact file paths, symbol names, commands, config values, error messages, and invariants. Do not paste long code blocks or raw tool logs that can be re-read from disk; capture intent, reasoning, and state that reading code alone cannot recover.
 - **Prevent repeated mistakes**: Explicitly record ruled-out hypotheses, failed attempts (and why they failed), and what is verified vs. unverified.
 - **Fidelity**: State only facts present in the compaction region. Distinguish confirmed facts, unverified assumptions, and open questions; never invent paths, commands, or test results.
@@ -366,37 +370,74 @@ const isNativeCodex = (
 const isRecord = (v: unknown): v is Payload =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Canonical JSON with every `cache_control` removed: breakpoints move between requests. */
+/** Canonical JSON independent of object key order. */
 function canon(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canon).join(",")}]`;
   if (isRecord(value)) {
     const keys = Object.keys(value)
-      .filter((k) => k !== "cache_control" && value[k] !== undefined)
+      .filter((k) => value[k] !== undefined)
       .sort();
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(value[k])}`).join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
 }
 
-/** Cache markers can wrap a message's string content in a single text block. */
-function canonMessage(value: unknown): string {
-  if (
-    isRecord(value) &&
-    Array.isArray(value.content) &&
-    value.content.length === 1
-  ) {
-    const block = value.content[0];
-    if (
-      isRecord(block) &&
-      block.type === "text" &&
-      typeof block.text === "string" &&
-      Object.keys(block).every(
-        (key) => key === "type" || key === "text" || key === "cache_control",
-      )
-    )
-      return canon({ ...value, content: block.text });
+/** Only direct wire content blocks can carry moving cache breakpoints; nested values are data. */
+function isCacheControlBlock(
+  api: string | undefined,
+  role: unknown,
+  block: Payload,
+): boolean {
+  const isText = block.type === "text" && typeof block.text === "string";
+  if (api === "anthropic-messages") {
+    if (role === "user")
+      return isText || block.type === "image" || block.type === "tool_result";
+    if (role === "system")
+      return (
+        isText ||
+        block.type === "tool_addition" ||
+        block.type === "tool_removal"
+      );
+    return false;
   }
-  return canon(value);
+  if (!api || api === "openai-completions") {
+    return (
+      isText &&
+      (role === "user" ||
+        role === "assistant" ||
+        role === "tool" ||
+        role === "system" ||
+        role === "developer")
+    );
+  }
+  return false;
+}
+
+/** Cache markers can attach to direct content blocks or wrap a string in a single text block. */
+function canonMessage(value: unknown, api?: string): string {
+  if (!isRecord(value) || !Array.isArray(value.content)) return canon(value);
+  const content = value.content.map((block: unknown) => {
+    if (
+      !isRecord(block) ||
+      !Object.hasOwn(block, "cache_control") ||
+      !isCacheControlBlock(api, value.role, block)
+    )
+      return block;
+    const { cache_control: _, ...body } = block;
+    return body;
+  });
+  const [block] = content;
+  if (
+    content.length === 1 &&
+    isRecord(block) &&
+    block.type === "text" &&
+    typeof block.text === "string" &&
+    Object.keys(block).length === 2 &&
+    isCacheControlBlock(api, value.role, block)
+  ) {
+    return canon({ ...value, content: block.text });
+  }
+  return canon({ ...value, content });
 }
 
 /** `messages` (anthropic, openai-completions) or `input` (openai-responses). */
@@ -432,6 +473,7 @@ function replay(
   snapshot: Payload,
   nextPayload: unknown,
   takeParamsFromNext = false,
+  api?: string,
 ): Payload {
   const fail = (reason: string): never => {
     throw new Error(`${MARK} ${reason}`);
@@ -443,8 +485,10 @@ function replay(
   const [, tail] = splitLead(nextPayload[key] as unknown[]);
   if (base.length === 0) return fail("empty snapshot");
   if (tail.length <= base.length) return fail("not longer than snapshot");
+  const canonicalize =
+    key === "messages" ? (item: unknown) => canonMessage(item, api) : canon;
   for (let i = 0; i < base.length; i++) {
-    if (canonMessage(base[i]) !== canonMessage(tail[i]))
+    if (canonicalize(base[i]) !== canonicalize(tail[i]))
       return fail(`item ${i}/${base.length}`);
   }
   const merged: Payload = {
@@ -482,15 +526,31 @@ export function isAuxiliaryRequest(payload: Payload): boolean {
   return systemText(payload).includes("context summarization assistant");
 }
 
-/** Drop any preamble and code fence; the summary must start at its first `Goal` heading. */
+const GOAL_HEADING = /^(?:#{1,3}[ \t]*Goal\b|\*\*[ \t]*Goal[ \t]*\*\*)/im;
+
+/** Drop any preamble and code fence; the summary must start at `Goal` and carry real body text. */
 export function cleanSummary(raw: string): string | undefined {
-  const i = raw.search(/^(?:#{1,3}[ \t]*Goal\b|\*\*[ \t]*Goal[ \t]*\*\*)/im);
-  if (i < 0) return undefined;
+  const m = GOAL_HEADING.exec(raw);
+  if (!m) return undefined;
   const text = raw
-    .slice(i)
+    .slice(m.index)
     .replace(/\r?\n[ \t]*(?:```|~~~)[ \t]*(?:\r?\n)?$/, "")
     .trim();
-  return text || undefined;
+  if (!text) return undefined;
+  const lines = text.split(/\r?\n/);
+  const sameLineTail = lines[0]
+    .slice(m[0].length)
+    .replace(/^[ \t]*[:：\-—–]+[ \t]*/, "")
+    .trim();
+  if (/[\p{L}\p{N}\p{S}]/u.test(sameLineTail)) return text;
+  const hasBody = lines
+    .slice(1)
+    .some(
+      (line) =>
+        !/^\s*(?:#{1,6}(?:\s|$)|\*\*.+\*\*\s*$|(?:`{3,}|~{3,}))/.test(line) &&
+        /[\p{L}\p{N}\p{S}]/u.test(line.trim()),
+    );
+  return hasBody ? text : undefined;
 }
 
 /**
@@ -744,15 +804,15 @@ function messageText(message: unknown): string {
   return typeof message.command === "string" ? message.command : "";
 }
 
-/** Anchor fallback for a message with no text: tool name plus its first argument. */
-function toolLine(message: unknown): string {
-  if (!isRecord(message) || !Array.isArray(message.content)) return "";
-  for (const block of message.content) {
+/** Anchor fallback for a message with no text: every tool call with its first string argument. */
+function toolLines(message: unknown): string[] {
+  if (!isRecord(message) || !Array.isArray(message.content)) return [];
+  return message.content.flatMap((block) => {
     if (
       !isRecord(block) ||
       (block.type !== "toolCall" && block.type !== "tool_use")
     )
-      continue;
+      return [];
     const name = String(block.name ?? "");
     const args = isRecord(block.arguments)
       ? block.arguments
@@ -760,9 +820,8 @@ function toolLine(message: unknown): string {
         ? block.input
         : {};
     const target = Object.values(args).find((v) => typeof v === "string" && v);
-    return target ? `${name} ${target}` : name;
-  }
-  return "";
+    return [target ? `${name} ${target}` : name];
+  });
 }
 
 function countOf(text: string, needle: string): number {
@@ -783,29 +842,590 @@ export function pickAnchor(
 ): string | undefined {
   const text = messageText(first);
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text
-    .split(newline)
-    .map((segment) => segment.trim())
-    .filter(Boolean);
-  // A cut can land on an assistant turn that carries only tool calls.
-  const tool = toolLine(first);
-  if (!lines.length && tool) lines.push(tool);
-  if (!lines.length) return undefined;
+  const rawLines = text.split(newline);
+  const firstNonEmpty = rawLines.findIndex((segment) => segment.trim() !== "");
+  const tools = toolLines(first);
   const corpus = messages
-    .map((message) => `${messageText(message)}\n${toolLine(message)}`)
+    .flatMap((message) => [messageText(message), ...toolLines(message)])
     .join("\n\u0000\n");
-  let excerpt = lines[0];
-  for (const width of ANCHOR_WIDTHS) {
-    const candidate = excerpt.slice(0, width);
-    if (countOf(corpus, candidate) === 1) return candidate;
-    if (candidate.length === excerpt.length) break;
+
+  if (firstNonEmpty >= 0) {
+    const firstTrimmed = rawLines[firstNonEmpty].trim();
+    for (const width of ANCHOR_WIDTHS) {
+      const candidate = firstTrimmed.slice(0, width);
+      if (text.includes(candidate) && countOf(corpus, candidate) === 1)
+        return candidate;
+      if (candidate.length === firstTrimmed.length) break;
+    }
+    // Grow using raw lines from the first non-empty line so intermediate blank lines/indentation stay verbatim.
+    let excerpt = rawLines[firstNonEmpty].trimStart();
+    for (let i = firstNonEmpty + 1; i < rawLines.length; i++) {
+      excerpt = `${excerpt}${newline}${rawLines[i]}`;
+      const candidate = excerpt.trimEnd();
+      if (
+        candidate &&
+        text.includes(candidate) &&
+        countOf(corpus, candidate) === 1
+      )
+        return candidate;
+    }
   }
-  // Still ambiguous: keep appending lines until no other message repeats it.
-  for (let i = 1; i < lines.length; i++) {
-    excerpt = `${excerpt}${newline}${lines[i]}`;
-    if (countOf(corpus, excerpt) === 1) return excerpt;
+
+  for (const tool of tools) {
+    if (tool && countOf(corpus, tool) === 1) return tool;
   }
   return undefined;
+}
+
+// ───────────────────────── Context Folding & Recall ─────────────────────────
+export const FOLD_ENTRY = "compact-cache.fold";
+const PROTECTED_TURNS = 4;
+const MAX_FOLD_NAME = 60;
+const MAX_FOLD_CORE = 1500;
+const MAX_FOLD_BODY = 100_000;
+const RECALL_DEFAULT_LIMIT = 4000;
+const RECALL_MAX_LIMIT = 8000;
+
+export interface FoldTurn {
+  startId: string;
+  endId: string;
+  entryIds: string[];
+  excerpt: string;
+  chars: number;
+  tokens: number;
+}
+
+export interface FoldRecord {
+  version: 1;
+  opId: string;
+  name: string;
+  core: string;
+  body: string;
+  targetIds: string[];
+  bodyTargetId?: string;
+  turnCount: number;
+  tokens: number;
+  files?: Files;
+  createdAt: string;
+}
+
+interface PendingFold {
+  opId: string;
+  toolCallId: string;
+  name: string;
+  core: string;
+  body: string;
+  startId: string;
+  endId: string;
+  targetIds: string[];
+  turnCount: number;
+  tokens: number;
+}
+
+const isContextEntry = (e: SessionEntry): boolean =>
+  e.type === "message" ||
+  e.type === "custom_message" ||
+  e.type === "branch_summary" ||
+  e.type === "compaction";
+
+export function normalizeFoldName(raw: string): string | undefined {
+  const cleaned = raw
+    .trim()
+    .replace(/(?:\.md)+$/i, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  if (
+    !cleaned ||
+    cleaned.length > MAX_FOLD_NAME ||
+    /[\x00-\x1f\x7f]/.test(cleaned)
+  )
+    return undefined;
+  return cleaned;
+}
+
+export function foldDisclosure(
+  name: string,
+  core: string,
+  entryCount: number,
+  tokens: number,
+): string {
+  return [
+    `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
+    core.trim(),
+    `Recall: recall_context(name="${name}") for notes, or query="" for raw turns.`,
+  ].join("\n");
+}
+
+/** Shared projection size metric (JSON chars of projected message arrays), used across candidates and net-savings gates. */
+export const projectedChars = (
+  messages: readonly unknown[] | undefined,
+): number => (messages?.length ? JSON.stringify(messages).length : 0);
+
+function isFoldRecord(data: unknown): data is FoldRecord {
+  if (!isRecord(data)) return false;
+  return (
+    data.version === 1 &&
+    typeof data.opId === "string" &&
+    typeof data.name === "string" &&
+    typeof data.core === "string" &&
+    typeof data.body === "string" &&
+    Array.isArray(data.targetIds) &&
+    data.targetIds.every((id) => typeof id === "string")
+  );
+}
+
+export function listSynopses(branch: readonly SessionEntry[]): FoldRecord[] {
+  const records: FoldRecord[] = [];
+  for (const entry of branch) {
+    if (
+      entry.type === "custom" &&
+      entry.customType === FOLD_ENTRY &&
+      isFoldRecord(entry.data)
+    ) {
+      records.push(entry.data);
+    }
+  }
+  return records;
+}
+
+/**
+ * Identify complete, self-contained user turns eligible for folding.
+ * Protects the latest `k` user turns, never crosses compaction/system/custom boundaries,
+ * never splits tool calls from their results, and allows previously body-shortened
+ * `fold_context` turns to be folded once they age out of the protected window.
+ */
+export function foldableTurns(
+  branch: readonly SessionEntry[],
+  projection: SessionProjection,
+  k = PROTECTED_TURNS,
+): FoldTurn[] {
+  if (!Number.isSafeInteger(k) || k < 0)
+    throw new Error("invalid protection count");
+  const records = listSynopses(branch);
+  const allowedBodyTargets = new Set<string>();
+  const blocked = new Set<string>();
+  for (const rec of records) {
+    for (const id of rec.targetIds) blocked.add(id);
+    if (rec.bodyTargetId) allowedBodyTargets.add(rec.bodyTargetId);
+  }
+  for (const entry of branch) {
+    if (entry.type !== "context_edit") continue;
+    const isAllowedBodyEdit =
+      allowedBodyTargets.has(entry.targetId) &&
+      entry.replacement !== null &&
+      Array.isArray(entry.replacement.content);
+    if (!isAllowedBodyEdit) blocked.add(entry.targetId);
+  }
+
+  let latestCompaction:
+    | Extract<SessionEntry, { type: "compaction" }>
+    | undefined;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i];
+    if (e.type === "compaction") {
+      latestCompaction = e;
+      break;
+    }
+  }
+  const boundary = latestCompaction
+    ? latestCompaction.firstKeptEntryId
+      ? Math.max(
+          0,
+          branch.findIndex((e) => e.id === latestCompaction!.firstKeptEntryId),
+        )
+      : branch.length
+    : 0;
+
+  const visible = new Map(
+    projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
+  );
+  const starts: number[] = [];
+  for (let i = 0; i < branch.length; i++) {
+    const e = branch[i];
+    if (e.type === "message" && e.message.role === "user") starts.push(i);
+  }
+
+  const result: FoldTurn[] = [];
+  const limit = starts.length - Math.max(1, k);
+  for (let n = 0; n < limit; n++) {
+    const start = starts[n];
+    const span = branch.slice(start, starts[n + 1]);
+    const context = span.filter(isContextEntry);
+    if (
+      start < boundary ||
+      context.some((e) => blocked.has(e.id) || !visible.get(e.id)?.length)
+    )
+      continue;
+    if (
+      context.some(
+        (e) =>
+          e.type !== "message" ||
+          !["user", "assistant", "toolResult"].includes(e.message.role),
+      )
+    )
+      continue;
+
+    const pendingCalls = new Map<string, string>();
+    const seenCalls = new Set<string>();
+    let valid = true;
+    for (const e of context) {
+      if (e.type !== "message") continue;
+      const m = visible.get(e.id)![0] as Record<string, unknown>;
+      if (m.role === "assistant") {
+        const stopReason = String(m.stopReason ?? "");
+        if (pendingCalls.size || !["stop", "toolUse"].includes(stopReason))
+          valid = false;
+        if (Array.isArray(m.content)) {
+          for (const b of m.content) {
+            if (!isRecord(b) || b.type !== "toolCall") continue;
+            const callId = String(b.id ?? "");
+            const callName = String(b.name ?? "");
+            if (!callId || seenCalls.has(callId)) valid = false;
+            seenCalls.add(callId);
+            pendingCalls.set(callId, callName);
+          }
+        }
+      } else if (m.role === "toolResult") {
+        const callId = String(m.toolCallId ?? "");
+        const callName = String(m.toolName ?? "");
+        if (pendingCalls.get(callId) !== callName) valid = false;
+        pendingCalls.delete(callId);
+      }
+    }
+    const last = context[context.length - 1];
+    if (
+      !valid ||
+      pendingCalls.size ||
+      last?.type !== "message" ||
+      last.message.role !== "assistant" ||
+      last.message.stopReason !== "stop"
+    )
+      continue;
+
+    const first = branch[start];
+    const excerpt = Array.from(
+      messageText(first.type === "message" ? first.message : undefined)
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+      .slice(0, 60)
+      .join("");
+    const chars = context.reduce(
+      (sum, e) => sum + projectedChars(visible.get(e.id)),
+      0,
+    );
+    const tokens = Math.ceil(chars / 4);
+    result.push({
+      startId: first.id,
+      endId: last.id,
+      entryIds: context.map((e) => e.id),
+      excerpt,
+      chars,
+      tokens,
+    });
+  }
+  return result;
+}
+
+export function selectFoldRange(
+  branch: readonly SessionEntry[],
+  projection: SessionProjection,
+  startId: string,
+  endId: string,
+  k = PROTECTED_TURNS,
+): { entryIds: string[]; turnCount: number; chars: number; tokens: number } {
+  const turns = foldableTurns(branch, projection, k);
+  const start = turns.findIndex((t) => t.startId === startId);
+  const end = turns.findIndex((t) => t.endId === endId);
+  if (start < 0 || end < start) throw new Error("fold range is not eligible");
+  const selected = turns.slice(start, end + 1);
+  const entryIds = selected.flatMap((t) => t.entryIds);
+  const from = branch.findIndex((e) => e.id === startId);
+  const to = branch.findIndex((e) => e.id === endId);
+  const rawContext = branch.slice(from, to + 1).filter(isContextEntry);
+  if (
+    rawContext.length !== entryIds.length ||
+    rawContext.some((e, i) => e.id !== entryIds[i])
+  ) {
+    throw new Error("fold range crosses a non-foldable boundary");
+  }
+  const chars = selected.reduce((sum, t) => sum + t.chars, 0);
+  return {
+    entryIds,
+    turnCount: selected.length,
+    chars,
+    tokens: Math.ceil(chars / 4),
+  };
+}
+
+/** Mirror Pi's `extractFileOpsFromMessage` so folded tool calls are not lost at full compaction. */
+function addFileOp(
+  toolName: unknown,
+  args: unknown,
+  read: Set<string>,
+  modified: Set<string>,
+): void {
+  if (!isRecord(args) || typeof args.path !== "string" || !args.path) return;
+  if (toolName === "read") read.add(args.path);
+  else if (toolName === "write" || toolName === "edit") modified.add(args.path);
+}
+
+function extractMessageFileOps(
+  message: unknown,
+  read: Set<string>,
+  modified: Set<string>,
+): void {
+  if (!isRecord(message)) return;
+  if (message.role === "toolResult") {
+    const nested = isRecord(message.nestedCalls)
+      ? message.nestedCalls.calls
+      : undefined;
+    if (Array.isArray(nested)) {
+      for (const call of nested) {
+        if (isRecord(call))
+          addFileOp(call.name, call.arguments, read, modified);
+      }
+    }
+    return;
+  }
+  if (message.role !== "assistant" || !Array.isArray(message.content)) return;
+  for (const block of message.content) {
+    if (!isRecord(block) || block.type !== "toolCall") continue;
+    addFileOp(block.name, block.arguments, read, modified);
+  }
+}
+
+export function collectFoldFiles(
+  branch: readonly SessionEntry[],
+  targetIds: readonly string[],
+): Files {
+  const targetSet = new Set(targetIds);
+  const read = new Set<string>();
+  const modified = new Set<string>();
+  for (const entry of branch) {
+    if (entry.type === "message" && targetSet.has(entry.id)) {
+      extractMessageFileOps(entry.message, read, modified);
+    }
+  }
+  return mergeFiles(undefined, read, modified);
+}
+
+/** Collect file operations from folded spans that fall inside the active compaction region. */
+export function collectCompactedFoldFiles(
+  branch: readonly SessionEntry[],
+  firstKeptEntryId: string | null | undefined,
+): Files {
+  const cutIdx = firstKeptEntryId
+    ? branch.findIndex((e) => e.id === firstKeptEntryId)
+    : branch.length;
+  const endIdx = cutIdx < 0 ? branch.length : cutIdx;
+  let prevCompIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i].type === "compaction") {
+      prevCompIdx = i;
+      break;
+    }
+  }
+  let startIdx = 0;
+  if (prevCompIdx >= 0) {
+    const prevComp = branch[prevCompIdx] as Extract<
+      SessionEntry,
+      { type: "compaction" }
+    >;
+    if (prevComp.firstKeptEntryId) {
+      const idx = branch.findIndex((e) => e.id === prevComp.firstKeptEntryId);
+      startIdx = idx >= 0 ? idx : prevCompIdx + 1;
+    } else {
+      startIdx = prevCompIdx + 1;
+    }
+  }
+  const compactedIds = new Set(
+    branch.slice(Math.max(0, startIdx), endIdx).map((e) => e.id),
+  );
+  const read = new Set<string>();
+  const modified = new Set<string>();
+  for (const rec of listSynopses(branch)) {
+    if (!rec.targetIds.some((id) => compactedIds.has(id))) continue;
+    const files = rec.files ?? collectFoldFiles(branch, rec.targetIds);
+    for (const f of files.readFiles) read.add(f);
+    for (const f of files.modifiedFiles) modified.add(f);
+  }
+  return mergeFiles(undefined, read, modified);
+}
+
+/**
+ * Enqueue-time estimate of post-fold projected chars using the same `projectedChars` metric
+ * as `foldableTurns` and `turn_end`, including real user/assistant/toolResult message envelopes.
+ */
+export function estimateFoldAfterChars(
+  firstProjectedMessages: readonly unknown[] | undefined,
+  startId: string,
+  endId: string,
+  name: string,
+  core: string,
+  entryCount: number,
+  beforeTokens: number,
+  model?: Pick<M, "api" | "provider" | "id">,
+): number {
+  const disclosure = foldDisclosure(name, core, entryCount, beforeTokens);
+  const replacedFirst = firstProjectedMessages?.length
+    ? firstProjectedMessages.map((m) =>
+        isRecord(m) ? { ...m, content: disclosure } : m,
+      )
+    : [{ role: "user", content: disclosure, timestamp: 0 }];
+  const shortenedAssistant = [
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: "call_fold_context_0000",
+          name: "fold_context",
+          arguments: {
+            startId,
+            endId,
+            name,
+            core,
+            body: `[saved to synopsis/${name}]`,
+          },
+        },
+      ],
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse",
+      api: model?.api ?? "openai-completions",
+      provider: model?.provider ?? "provider",
+      model: model?.id ?? "model",
+      timestamp: 0,
+    },
+  ];
+  const resultText = `Queued fold synopsis/${name} (1 turn(s), ${entryCount} entries, ~${beforeTokens} tokens). Will commit at turn end.`;
+  const resultEntry = [
+    {
+      role: "toolResult",
+      toolCallId: "call_fold_context_0000",
+      toolName: "fold_context",
+      content: [{ type: "text", text: resultText }],
+      isError: false,
+      timestamp: 0,
+    },
+  ];
+  return (
+    projectedChars(replacedFirst) +
+    projectedChars(shortenedAssistant) +
+    projectedChars(resultEntry)
+  );
+}
+
+/** Shorten `arguments.body` on committed `fold_context` calls so the full notes do not linger in LLM context. */
+export function shortenFoldCallArgs(
+  content: unknown[],
+  replacements: ReadonlyMap<string, string>,
+): { content: unknown[]; changed: boolean } {
+  let changed = false;
+  const next = content.map((block) => {
+    if (
+      !isRecord(block) ||
+      block.type !== "toolCall" ||
+      block.name !== "fold_context" ||
+      typeof block.id !== "string" ||
+      !isRecord(block.arguments)
+    )
+      return block;
+    const replacement = replacements.get(block.id);
+    if (!replacement || block.arguments.body === replacement) return block;
+    changed = true;
+    return {
+      ...block,
+      arguments: { ...block.arguments, body: replacement },
+    };
+  });
+  return { content: next, changed };
+}
+
+export function formatRecalledEntry(entry: SessionEntry): string | undefined {
+  const head = `[entry=${entry.id} type=${entry.type} at=${entry.timestamp}]`;
+  if (entry.type === "message") {
+    const m = entry.message as Record<string, unknown>;
+    const role = String(m.role ?? "unknown");
+    if (role === "user") {
+      const text = messageText(m).trim();
+      const images = Array.isArray(m.content)
+        ? m.content.filter((b) => isRecord(b) && b.type === "image").length
+        : 0;
+      const body = [text, images ? `[${images} image(s)]` : ""]
+        .filter(Boolean)
+        .join(" ");
+      return `[entry=${entry.id} role=user at=${entry.timestamp}]\n${body}`;
+    }
+    if (role === "assistant") {
+      const parts: string[] = [];
+      if (Array.isArray(m.content)) {
+        for (const b of m.content) {
+          if (!isRecord(b)) continue;
+          if (b.type === "text" && typeof b.text === "string" && b.text.trim())
+            parts.push(b.text.trim());
+          else if (b.type === "toolCall") {
+            const args = JSON.stringify(b.arguments ?? {});
+            parts.push(`[toolCall ${String(b.name ?? "")} ${args}]`);
+          }
+        }
+      }
+      return `[entry=${entry.id} role=assistant at=${entry.timestamp}]\n${parts.join("\n")}`;
+    }
+    if (role === "toolResult") {
+      const toolName = String(m.toolName ?? "");
+      const isErr = m.isError ? " isError=true" : "";
+      const text = messageText(m).trim();
+      return `[entry=${entry.id} role=toolResult tool=${toolName}${isErr} at=${entry.timestamp}]\n${text}`;
+    }
+    if (role === "bashExecution") {
+      const cmd = typeof m.command === "string" ? m.command : "";
+      const out = typeof m.output === "string" ? m.output : "";
+      return `[entry=${entry.id} role=bashExecution at=${entry.timestamp}]\n$ ${cmd}\n${out}`;
+    }
+    return undefined;
+  }
+  if (entry.type === "compaction") return `${head}\n${entry.summary}`;
+  if (entry.type === "branch_summary") return `${head}\n${entry.summary}`;
+  if (entry.type === "custom_message") {
+    const content =
+      typeof entry.content === "string"
+        ? entry.content
+        : Array.isArray(entry.content)
+          ? entry.content
+              .map((b) =>
+                isRecord(b) && b.type === "text" ? String(b.text ?? "") : "",
+              )
+              .join("")
+          : "";
+    return `${head}\n${content}`;
+  }
+  return undefined;
+}
+
+export function paginateText(
+  text: string,
+  cursor = 1,
+  limit = RECALL_DEFAULT_LIMIT,
+): string {
+  const chars = Array.from(text);
+  const total = chars.length;
+  if (total === 0) return "";
+  const start = Math.max(1, Math.floor(cursor));
+  const size = Math.max(1, Math.min(RECALL_MAX_LIMIT, Math.floor(limit)));
+  if (start > total)
+    return `[cursor=${start} exceeds total length ${total} chars]`;
+  const slice = chars.slice(start - 1, start - 1 + size).join("");
+  const end = start - 1 + Array.from(slice).length;
+  if (end >= total) return slice;
+  return `${slice}\n\n[showing chars ${start}-${end} of ${total}; pass cursor=${end + 1} to continue]`;
 }
 
 // ───────────────────────────── Extension ─────────────────────────────
@@ -815,7 +1435,375 @@ export default function compactCache(pi: ExtensionAPI): void {
   const candidates = new Map<string, Snapshot>();
   const dirty = new Set<string>();
   const pendingHeaders = new Map<string, Record<string, string | null>>();
+  const pendingFolds = new Map<string, PendingFold>();
   let pending: Stat | undefined;
+
+  const toolText = (text: string) => [{ type: "text" as const, text }];
+  const toolErr = (err: unknown) => ({
+    content: toolText(
+      `Error: ${err instanceof Error ? err.message : String(err)}`,
+    ),
+    details: undefined,
+    isError: true,
+  });
+
+  pi.registerTool({
+    name: "context_status",
+    label: "Context Status",
+    description: [
+      "Inspect current context window usage, existing folded synopses, and older complete turns eligible for folding via fold_context.",
+      "Use this before calling fold_context to pick contiguous startId..endId spans that are large enough to yield meaningful token savings.",
+    ].join("\n"),
+    promptSnippet:
+      "Inspect context window usage and older turns eligible for incremental folding",
+    parameters: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 50,
+          description:
+            "Maximum number of oldest foldable turns to return (default 10, max 50).",
+        },
+      },
+    } as never,
+    async execute(_id, rawParams, _signal, _onUpdate, ctx) {
+      try {
+        const params = isRecord(rawParams) ? rawParams : {};
+        const limit =
+          typeof params.limit === "number" && Number.isSafeInteger(params.limit)
+            ? Math.max(1, Math.min(50, params.limit))
+            : 10;
+        const branch = ctx.sessionManager.getBranch();
+        const projection = ctx.sessionManager.buildSessionProjection();
+        const turns = foldableTurns(branch, projection);
+        const synopses = listSynopses(branch).map((s) => ({
+          name: s.name,
+          core: s.core,
+          entryCount: s.targetIds.length,
+          turnCount: s.turnCount,
+          tokens: s.tokens,
+        }));
+        return {
+          content: toolText(
+            JSON.stringify(
+              {
+                usage: ctx.getContextUsage() ?? null,
+                protectedTurns: PROTECTED_TURNS,
+                completedFolds: synopses.length,
+                synopses,
+                totalCandidates: turns.length,
+                totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
+                candidates: turns.slice(0, limit).map((t) => ({
+                  startId: t.startId,
+                  endId: t.endId,
+                  excerpt: t.excerpt,
+                  tokens: t.tokens,
+                  entryCount: t.entryIds.length,
+                })),
+              },
+              null,
+              2,
+            ),
+          ),
+          details: undefined,
+        };
+      } catch (err) {
+        return toolErr(err);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "fold_context",
+    label: "Fold Context",
+    description: [
+      "Collapse one or more contiguous older completed turns (from context_status) into a compact synopsis at turn end.",
+      "How to use effectively:",
+      "- Combine an entire finished subtask or exploratory detour into ONE fold_context call (first turn's startId to last turn's endId) instead of folding tiny single turns; folds that do not produce net context savings are rejected.",
+      "- Keep `core` concise (1-3 sentences, typically < 300 chars): it stays inline in the active context window as your recall index.",
+      "- Put exact details (file paths, symbols, commands, error messages, ruled-out paths, open items) in `body`: it is stripped from active context at turn end and saved losslessly for recall_context.",
+      "- The latest 4 user turns and the current turn are protected. Original turns stay intact in session history.",
+    ].join("\n"),
+    promptSnippet:
+      "Fold older completed turns into a compact synopsis (lossless; recoverable via recall_context)",
+    promptGuidelines: [
+      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a heavy subtask or noisy detour, then collapse the whole finished span in one `fold_context` call.",
+      "Use `recall_context` whenever you need exact details from a folded synopsis or earlier raw turns.",
+    ],
+    executionMode: "sequential",
+    parameters: {
+      type: "object",
+      required: ["startId", "endId", "name", "core", "body"],
+      properties: {
+        startId: {
+          type: "string",
+          description: "Start entry ID from a context_status candidate.",
+        },
+        endId: {
+          type: "string",
+          description:
+            "End entry ID from the same or a later contiguous context_status candidate.",
+        },
+        name: {
+          type: "string",
+          description:
+            "Short descriptive kebab-case or readable synopsis name, unique on this branch (<= 60 chars; trailing .md stripped).",
+        },
+        core: {
+          type: "string",
+          maxLength: MAX_FOLD_CORE,
+          description:
+            "Concise 1-3 sentence inline summary kept in active context so you know what was folded and whether to recall it.",
+        },
+        body: {
+          type: "string",
+          maxLength: MAX_FOLD_BODY,
+          description:
+            "Detailed reference notes saved in session history (paths, symbols, commands, outcomes, ruled-out paths, open items); stripped from active context at turn end.",
+        },
+      },
+    } as never,
+    async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
+      try {
+        if (signal?.aborted) throw new Error("aborted");
+        const p = isRecord(rawParams) ? rawParams : {};
+        const startId = typeof p.startId === "string" ? p.startId : "";
+        const endId = typeof p.endId === "string" ? p.endId : "";
+        const name =
+          typeof p.name === "string" ? normalizeFoldName(p.name) : undefined;
+        const core = typeof p.core === "string" ? p.core.trim() : "";
+        const body = typeof p.body === "string" ? p.body.trim() : "";
+        if (
+          !name ||
+          !core ||
+          !body ||
+          core.length > MAX_FOLD_CORE ||
+          body.length > MAX_FOLD_BODY
+        ) {
+          throw new Error("invalid name, core, or body");
+        }
+        const branch = ctx.sessionManager.getBranch();
+        const existing = listSynopses(branch);
+        if (existing.some((s) => s.name === name)) {
+          throw new Error(
+            `synopsis "${name}" already exists on this branch; choose a distinct name`,
+          );
+        }
+        for (const q of pendingFolds.values()) {
+          if (q.name === name)
+            throw new Error(`synopsis "${name}" is already queued this turn`);
+        }
+        const projection = ctx.sessionManager.buildSessionProjection();
+        const range = selectFoldRange(branch, projection, startId, endId);
+        const firstProjected = projection.entries.find(
+          (e) => e.sourceEntry.id === range.entryIds[0],
+        )?.messages;
+        const afterChars = estimateFoldAfterChars(
+          firstProjected,
+          startId,
+          endId,
+          name,
+          core,
+          range.entryIds.length,
+          range.tokens,
+          ctx.model,
+        );
+        if (range.chars <= afterChars) {
+          throw new Error(
+            `fold would not reduce context (~${Math.ceil(range.chars / 4)} tokens before vs ~${Math.ceil(afterChars / 4)} tokens after); combine more contiguous turns or shorten core`,
+          );
+        }
+        const targetSet = new Set(range.entryIds);
+        for (const q of pendingFolds.values()) {
+          if (q.targetIds.some((id) => targetSet.has(id))) {
+            throw new Error("fold range overlaps another pending fold");
+          }
+        }
+        const plan: PendingFold = {
+          opId: randomUUID(),
+          toolCallId,
+          name,
+          core,
+          body,
+          startId,
+          endId,
+          targetIds: range.entryIds,
+          turnCount: range.turnCount,
+          tokens: range.tokens,
+        };
+        pendingFolds.set(toolCallId, plan);
+        return {
+          content: toolText(
+            `Queued fold synopsis/${name} (${range.turnCount} turn(s), ${range.entryIds.length} entries, ~${range.tokens} tokens). Will commit at turn end.`,
+          ),
+          details: {
+            synopsis: {
+              name,
+              turnCount: range.turnCount,
+              entryCount: range.entryIds.length,
+              tokens: range.tokens,
+            },
+          },
+        };
+      } catch (err) {
+        return toolErr(err);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "recall_context",
+    label: "Recall Context",
+    description: [
+      "Read folded synopses or search/recall original raw turns from the current session branch (including turns folded or compacted earlier).",
+      "Call patterns:",
+      "- {} -> list all folded synopses on this branch.",
+      "- { name } -> read full notes (`core` + `body`) of that synopsis.",
+      "- { query } -> literal case-insensitive search (or exact entryId lookup) across raw branch history.",
+      '- { name, query: "" } -> dump all original raw turns of that synopsis (or pass non-empty query to search inside it).',
+      "Use `cursor` from the pagination footer to read long outputs across pages.",
+    ].join("\n"),
+    promptSnippet:
+      "Read folded synopses or search/recall original raw turns from session history",
+    parameters: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description:
+            "Synopsis name (exact match, with trailing .md fallback).",
+        },
+        query: {
+          type: "string",
+          maxLength: 200,
+          description:
+            'Literal substring or entryId; with name and empty string "", dumps all raw entries of that synopsis.',
+        },
+        cursor: {
+          type: "integer",
+          minimum: 1,
+          description: "1-based character offset for pagination (default 1).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: RECALL_MAX_LIMIT,
+          description: `Max characters per page (default ${RECALL_DEFAULT_LIMIT}, max ${RECALL_MAX_LIMIT}).`,
+        },
+      },
+    } as never,
+    async execute(_id, rawParams, _signal, _onUpdate, ctx) {
+      try {
+        const p = isRecord(rawParams) ? rawParams : {};
+        const rawName = typeof p.name === "string" ? p.name.trim() : undefined;
+        const hasQuery = typeof p.query === "string";
+        const query = hasQuery ? (p.query as string) : undefined;
+        const cursor =
+          typeof p.cursor === "number" && Number.isSafeInteger(p.cursor)
+            ? p.cursor
+            : 1;
+        const limit =
+          typeof p.limit === "number" && Number.isSafeInteger(p.limit)
+            ? p.limit
+            : RECALL_DEFAULT_LIMIT;
+
+        if (hasQuery && !rawName && !query!.trim()) {
+          throw new Error("provide a non-empty query or a synopsis name");
+        }
+        const branch = ctx.sessionManager.getBranch();
+        const synopses = listSynopses(branch);
+        const selected =
+          rawName === undefined
+            ? undefined
+            : (synopses.find((s) => s.name === rawName) ??
+              synopses.find(
+                (s) => s.name === rawName.replace(/(?:\.md)+$/i, "").trim(),
+              ));
+        if (rawName !== undefined && !selected) {
+          throw new Error(`synopsis not found: "${rawName}"`);
+        }
+
+        let output: string;
+        if (!hasQuery) {
+          if (selected) {
+            output = `synopsis/${selected.name} (${selected.turnCount} turn(s), ${selected.targetIds.length} entries, ~${selected.tokens} tokens)\n\n${selected.core}\n\n${selected.body}`;
+          } else if (!synopses.length) {
+            output = "[No folded synopses on this branch.]";
+          } else {
+            output = synopses
+              .map(
+                (s) =>
+                  `- synopsis/${s.name} (${s.turnCount} turn(s), ~${s.tokens} tokens): ${s.core}`,
+              )
+              .join("\n");
+          }
+        } else {
+          const targetSet = selected ? new Set(selected.targetIds) : undefined;
+          const needle = query!.toLocaleLowerCase();
+          const matched: string[] = [];
+          for (const entry of branch) {
+            if (targetSet && !targetSet.has(entry.id)) continue;
+            const formatted = formatRecalledEntry(entry);
+            if (!formatted) continue;
+            if (
+              needle &&
+              entry.id.toLocaleLowerCase() !== needle &&
+              !formatted.toLocaleLowerCase().includes(needle)
+            ) {
+              continue;
+            }
+            matched.push(formatted);
+          }
+          output = matched.length
+            ? matched.join("\n\n---\n\n")
+            : "[No matching entries found.]";
+        }
+
+        return {
+          content: toolText(paginateText(output, cursor, limit)),
+          details: undefined,
+        };
+      } catch (err) {
+        return toolErr(err);
+      }
+    },
+  });
+
+  pi.registerCommand("fold", {
+    description:
+      "Ask the model to fold completed older turns into a synopsis (/fold [optional scope or focus])",
+    async handler(args, ctx) {
+      if (!ctx.isIdle()) {
+        ctx.ui.notify(
+          "compact-cache: agent is busy; run /fold when idle.",
+          "warning",
+        );
+        return;
+      }
+      const turns = foldableTurns(
+        ctx.sessionManager.getBranch(),
+        ctx.sessionManager.buildSessionProjection(),
+      );
+      if (!turns.length) {
+        ctx.ui.notify(
+          `compact-cache: no foldable older turns yet (latest ${PROTECTED_TURNS} user turns are protected).`,
+          "info",
+        );
+        return;
+      }
+      const focus = args.trim();
+      const prompt = [
+        "[CONTEXT FOLD REQUEST]",
+        "1. Call `context_status` to inspect foldable older turns and token counts.",
+        "2. Merge completed older subtasks or detours into 1 (at most 2) contiguous `fold_context` call(s) with clear net savings; do not fold tiny turns individually. Keep `core` concise (1-3 sentences) and put exact paths, symbols, commands, errors, ruled-out paths, and open items in `body`.",
+        "3. If nothing is worth folding yet, explain briefly without calling `fold_context`.",
+        ...(focus ? [`User focus: ${focus}`] : []),
+      ].join("\n");
+      await pi.sendUserMessage(prompt, { expandPromptTemplates: false });
+    },
+  });
 
   /**
    * Resolved once at session start from the two config constants. A typo must surface as a
@@ -882,6 +1870,7 @@ export default function compactCache(pi: ExtensionAPI): void {
     candidates.clear();
     dirty.clear();
     pendingHeaders.clear();
+    pendingFolds.clear();
     pruneSnaps();
     nativeChoice(ctx);
   });
@@ -894,11 +1883,245 @@ export default function compactCache(pi: ExtensionAPI): void {
     candidates.clear();
     dirty.clear();
     pendingHeaders.clear();
+    pendingFolds.clear();
   });
   pi.on("agent_settled", flush);
 
+  pi.on("turn_end", (event, ctx) => {
+    if (!pendingFolds.size) return;
+    try {
+      if (event.outcome !== "completed") return;
+      const succeeded: PendingFold[] = [];
+      for (const result of event.toolResults) {
+        const plan = pendingFolds.get(result.toolCallId);
+        pendingFolds.delete(result.toolCallId);
+        if (!plan || result.isError) continue;
+        succeeded.push(plan);
+      }
+      if (!succeeded.length) return;
+
+      const branch = ctx.sessionManager.getBranch();
+      const projection = ctx.sessionManager.buildSessionProjection();
+      const visible = new Map(
+        projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
+      );
+      const resultByCallId = new Map(
+        event.toolResults.map((r) => [r.toolCallId, r]),
+      );
+      const drafts: SessionBoundaryDraft[] = [...event.entries];
+      const existingEditTargets = new Set(
+        drafts
+          .filter(
+            (d): d is Extract<SessionBoundaryDraft, { type: "context_edit" }> =>
+              d.type === "context_edit",
+          )
+          .map((d) => d.targetId),
+      );
+
+      // Inspect the last prior `context_edit` targeting `event.messageEntryId` (Pi projection
+      // uses last-write-wins): preserve `null` deletions and non-array replacements.
+      let lastEditIdx = -1;
+      if (event.messageEntryId) {
+        for (let i = drafts.length - 1; i >= 0; i--) {
+          const d = drafts[i];
+          if (
+            d.type === "context_edit" &&
+            d.targetId === event.messageEntryId
+          ) {
+            lastEditIdx = i;
+            break;
+          }
+        }
+      }
+      const existingAssistantDraft =
+        lastEditIdx >= 0 ? drafts[lastEditIdx] : undefined;
+      const assistantDeleted =
+        existingAssistantDraft?.type === "context_edit" &&
+        existingAssistantDraft.replacement === null;
+      const baseAssistantContent: unknown[] | undefined =
+        existingAssistantDraft?.type === "context_edit"
+          ? existingAssistantDraft.replacement !== null &&
+            Array.isArray(existingAssistantDraft.replacement.content)
+            ? existingAssistantDraft.replacement.content
+            : undefined
+          : isRecord(event.message) && Array.isArray(event.message.content)
+            ? event.message.content
+            : undefined;
+
+      const usedTargets = new Set<string>();
+      const bodyReplacements = new Map<string, string>();
+      const staged: {
+        plan: PendingFold;
+        range: {
+          entryIds: string[];
+          turnCount: number;
+          chars: number;
+          tokens: number;
+        };
+        disclosure: string;
+        replacedFirstChars: number;
+        resultChars: number;
+      }[] = [];
+
+      for (const plan of succeeded) {
+        // Re-verify against current branch before emitting boundary drafts.
+        let range: {
+          entryIds: string[];
+          turnCount: number;
+          chars: number;
+          tokens: number;
+        };
+        try {
+          range = selectFoldRange(branch, projection, plan.startId, plan.endId);
+        } catch {
+          continue;
+        }
+        if (
+          range.entryIds.length !== plan.targetIds.length ||
+          range.entryIds.some((id, i) => id !== plan.targetIds[i])
+        ) {
+          continue;
+        }
+        if (
+          plan.targetIds.some(
+            (id) => existingEditTargets.has(id) || usedTargets.has(id),
+          )
+        ) {
+          continue;
+        }
+        const disclosure = foldDisclosure(
+          plan.name,
+          plan.core,
+          plan.targetIds.length,
+          range.tokens,
+        );
+        const firstMsgs = visible.get(plan.targetIds[0]);
+        const replacedFirst = firstMsgs?.length
+          ? firstMsgs.map((m) =>
+              isRecord(m) ? { ...m, content: disclosure } : m,
+            )
+          : [{ role: "user", content: disclosure }];
+        const replacedFirstChars = projectedChars(replacedFirst);
+        const toolResultMsg = resultByCallId.get(plan.toolCallId);
+        const resultChars = toolResultMsg ? projectedChars([toolResultMsg]) : 0;
+        if (range.chars <= replacedFirstChars + resultChars) continue;
+
+        for (const id of plan.targetIds) usedTargets.add(id);
+        bodyReplacements.set(
+          plan.toolCallId,
+          `[saved to synopsis/${plan.name}]`,
+        );
+        staged.push({
+          plan,
+          range,
+          disclosure,
+          replacedFirstChars,
+          resultChars,
+        });
+      }
+
+      if (!staged.length) return;
+
+      // Authoritative apples-to-apples net-savings gate on the exact projected delta:
+      // compare removed target chars against disclosure + shortened assistant + tool results.
+      const shortenedResult = baseAssistantContent
+        ? shortenFoldCallArgs(baseAssistantContent, bodyReplacements)
+        : undefined;
+      const effectiveAssistantAfter = assistantDeleted
+        ? undefined
+        : existingAssistantDraft?.type === "context_edit" &&
+            !baseAssistantContent
+          ? isRecord(event.message)
+            ? {
+                ...event.message,
+                content: existingAssistantDraft.replacement?.content,
+              }
+            : undefined
+          : isRecord(event.message)
+            ? {
+                ...event.message,
+                content:
+                  shortenedResult?.content ??
+                  baseAssistantContent ??
+                  event.message.content,
+              }
+            : undefined;
+      const assistantAfterChars = effectiveAssistantAfter
+        ? projectedChars([effectiveAssistantAfter])
+        : 0;
+      const totalBeforeChars = staged.reduce(
+        (sum, item) => sum + item.range.chars,
+        0,
+      );
+      const totalAfterChars =
+        staged.reduce(
+          (sum, item) => sum + item.replacedFirstChars + item.resultChars,
+          0,
+        ) + assistantAfterChars;
+      if (totalBeforeChars <= totalAfterChars) return;
+
+      const committedNames: string[] = [];
+      for (const { plan, range, disclosure } of staged) {
+        const record: FoldRecord = {
+          version: 1,
+          opId: plan.opId,
+          name: plan.name,
+          core: plan.core,
+          body: plan.body,
+          targetIds: plan.targetIds,
+          bodyTargetId: event.messageEntryId || undefined,
+          turnCount: plan.turnCount,
+          tokens: range.tokens,
+          files: collectFoldFiles(branch, plan.targetIds),
+          createdAt: new Date().toISOString(),
+        };
+        drafts.push({
+          type: "custom",
+          customType: FOLD_ENTRY,
+          data: record,
+        });
+        drafts.push({
+          type: "context_edit",
+          targetId: plan.targetIds[0],
+          replacement: { content: disclosure },
+        });
+        for (let i = 1; i < plan.targetIds.length; i++) {
+          drafts.push({
+            type: "context_edit",
+            targetId: plan.targetIds[i],
+            replacement: null,
+          });
+        }
+        committedNames.push(
+          `synopsis/${plan.name} (~${Math.max(1, Math.round(range.tokens / 1000))}k)`,
+        );
+      }
+
+      if (
+        event.messageEntryId &&
+        shortenedResult?.changed &&
+        !assistantDeleted
+      ) {
+        const editDraft: SessionBoundaryDraft = {
+          type: "context_edit",
+          targetId: event.messageEntryId,
+          replacement: { content: shortenedResult.content as never },
+        };
+        if (lastEditIdx >= 0) drafts[lastEditIdx] = editDraft;
+        else drafts.push(editDraft);
+      }
+
+      candidates.clear();
+      ctx.ui.notify(`folded ${committedNames.join(", ")}`, "info");
+      return { entries: drafts };
+    } finally {
+      pendingFolds.clear();
+    }
+  });
+
   pi.on("session_compact", (_e, ctx) => {
     candidates.clear();
+    pendingFolds.clear();
     pendingHeaders.delete(ctx.sessionManager.getSessionId());
     if (!pending) return;
     log({ ev: "compaction", ...pending });
@@ -1105,10 +2328,14 @@ export default function compactCache(pi: ExtensionAPI): void {
               .reverse()
               .find((e) => e.type === "compaction");
             const ops = event.preparation.fileOps;
+            const folded = collectCompactedFoldFiles(
+              event.branchEntries,
+              event.preparation.firstKeptEntryId,
+            );
             const files = mergeFiles(
               prev?.type === "compaction" ? prev.details : undefined,
-              ops.read,
-              [...ops.written, ...ops.edited],
+              [...ops.read, ...folded.readFiles],
+              [...ops.written, ...ops.edited, ...folded.modifiedFiles],
             );
             pending = {
               ...stat,
@@ -1214,7 +2441,10 @@ async function appendSummary(
         maxTokens: outputTokens,
         signal: event.signal,
         onPayload: (p: unknown) =>
-          capSummaryPayload(replay(snap.payload, p, takeParams), outputTokens),
+          capSummaryPayload(
+            replay(snap.payload, p, takeParams, model.api),
+            outputTokens,
+          ),
         transformHeaders: snap.headers
           ? () => ({ ...snap.headers })
           : undefined,
@@ -1253,10 +2483,11 @@ async function appendSummary(
  */
 const TRIM_CHARS = 500;
 
-const clip = (text: string): string =>
-  text.length <= TRIM_CHARS
-    ? text
-    : `${text.slice(0, TRIM_CHARS)}\n[... ${text.length - TRIM_CHARS} more characters truncated]`;
+const clip = (text: string): string => {
+  if (text.length <= TRIM_CHARS) return text;
+  const head = text.slice(0, TRIM_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+  return `${head}\n[... ${text.length - head.length} more characters truncated]`;
+};
 
 const clipArg = (value: unknown): unknown => {
   const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -1387,10 +2618,14 @@ async function nativeCompact(
         .reverse()
         .find((e) => e.type === "compaction");
       const d = isRecord(r.details) ? r.details : {};
+      const folded = collectCompactedFoldFiles(
+        event.branchEntries,
+        event.preparation.firstKeptEntryId,
+      );
       const files = mergeFiles(
         prev?.type === "compaction" ? prev.details : undefined,
-        strings(d.readFiles),
-        strings(d.modifiedFiles),
+        [...strings(d.readFiles), ...folded.readFiles],
+        [...strings(d.modifiedFiles), ...folded.modifiedFiles],
       );
       if (attempt.trim) stat.tag = `${stat.tag}|trimmed`;
       return {
@@ -2044,6 +3279,144 @@ if (process.env.COMPACT_CACHE_SELFTEST) {
         trimmed.includes('"n":1') &&
         trimmed.includes('"ok"'),
       "short values stay",
+    );
+    // Surrogate-pair safety: emoji straddling TRIM_CHARS must not leave a lone high surrogate.
+    const emojiStr = `${"a".repeat(TRIM_CHARS - 1)}😀tail`;
+    const emojiTrimmed = (
+      trimMessages([
+        { role: "toolResult", content: [{ type: "text", text: emojiStr }] },
+      ])[0] as { content: { text: string }[] }
+    ).content[0].text;
+    assert(
+      !/[\uD800-\uDBFF]$/.test(emojiTrimmed.split("\n")[0]),
+      "clip strips dangling high surrogate",
+    );
+  }
+
+  // ── stricter cache_control canonicalization & cleanSummary body check ──
+  assert(
+    cleanSummary("## Goal\n") === undefined &&
+      cleanSummary("**Goal**") === undefined &&
+      cleanSummary("## Goal\n### Empty\n```") === undefined,
+    "heading-only summary is rejected",
+  );
+  assert(
+    cleanSummary("**Goal**: Fix cache replay") ===
+      "**Goal**: Fix cache replay" &&
+      cleanSummary("## Goal: Fix cache replay") === "## Goal: Fix cache replay",
+    "same-line body after Goal heading is accepted",
+  );
+  {
+    // Nested cache_control inside tool arguments must NOT be stripped.
+    const a = {
+      role: "assistant",
+      tool_calls: [{ name: "write", arguments: { cache_control: { x: 1 } } }],
+    };
+    const b = {
+      role: "assistant",
+      tool_calls: [{ name: "write", arguments: { cache_control: { x: 2 } } }],
+    };
+    let rejected = false;
+    try {
+      replay(
+        { messages: [a] },
+        { messages: [b, u("summary")] },
+        false,
+        "openai-completions",
+      );
+    } catch (err) {
+      rejected = String(err).includes(MARK);
+    }
+    assert(rejected, "nested cache_control diff in tool args is not masked");
+  }
+  assert(
+    pickAnchor({ content: "same\n\n  unique tail" }, [
+      { content: "same\nother" },
+      { content: "same\n\n  unique tail" },
+    ]) === "same\n\n  unique tail",
+    "anchor preserves blank lines and indentation verbatim",
+  );
+  assert(
+    pickAnchor(
+      {
+        content: [
+          { type: "toolCall", name: "read", arguments: { path: "dup.ts" } },
+          { type: "toolCall", name: "read", arguments: { path: "uniq.ts" } },
+        ],
+      },
+      [
+        {
+          content: [
+            { type: "toolCall", name: "read", arguments: { path: "dup.ts" } },
+          ],
+        },
+        {
+          content: [
+            { type: "toolCall", name: "read", arguments: { path: "dup.ts" } },
+            { type: "toolCall", name: "read", arguments: { path: "uniq.ts" } },
+          ],
+        },
+      ],
+    ) === "read uniq.ts",
+    "anchor falls back to second tool call when first is duplicated",
+  );
+
+  // ── context folding & recall helpers ──
+  assert(
+    normalizeFoldName("  debug-cache.md  ") === "debug-cache" &&
+      normalizeFoldName("   ") === undefined &&
+      normalizeFoldName("a".repeat(MAX_FOLD_NAME + 1)) === undefined,
+    "normalizeFoldName strips .md and enforces bounds",
+  );
+  {
+    const shortened = shortenFoldCallArgs(
+      [
+        { type: "text", text: "folding now" },
+        {
+          type: "toolCall",
+          id: "c1",
+          name: "fold_context",
+          arguments: { name: "n1", body: "very long body" },
+        },
+        {
+          type: "toolCall",
+          id: "c2",
+          name: "read",
+          arguments: { path: "a.ts" },
+        },
+      ],
+      new Map([["c1", "[saved to synopsis/n1]"]]),
+    );
+    const blocks = shortened.content as Record<string, unknown>[];
+    assert(
+      shortened.changed &&
+        (blocks[1].arguments as Record<string, unknown>).body ===
+          "[saved to synopsis/n1]" &&
+        (blocks[2].arguments as Record<string, unknown>).path === "a.ts",
+      "shortenFoldCallArgs only replaces target fold_context body",
+    );
+    const noop = shortenFoldCallArgs(
+      [{ type: "text", text: "no fold calls" }],
+      new Map([["c1", "[saved to synopsis/n1]"]]),
+    );
+    assert(
+      !noop.changed,
+      "shortenFoldCallArgs reports unchanged when no target call",
+    );
+  }
+  {
+    const page1 = paginateText("ab😀cd", 1, 3);
+    assert(
+      page1.startsWith("ab😀\n\n[showing chars 1-3 of 5; pass cursor=4"),
+      "paginateText code-point pagination with emoji",
+    );
+    assert(
+      paginateText("ab😀cd", 4, 3) === "cd",
+      "paginateText emoji continuation",
+    );
+    assert(
+      paginateText("abcdef", 9, 4).includes("exceeds total length 6"),
+      "paginateText out-of-range cursor",
     );
   }
 }

@@ -7,6 +7,8 @@
 
 !extensions/
 !extensions/**
+!tests/
+!tests/**
 
 !prompts/
 !prompts/**
