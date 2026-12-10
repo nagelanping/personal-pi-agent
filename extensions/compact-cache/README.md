@@ -40,7 +40,7 @@ Pi 1.9.0 通过 `extensions/*/index.ts` 自动发现并支持 `/reload`（无需
 | --- | --- |
 | `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表、受保护的最近 4 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`），以及按时间从早到晚排列的可折叠候选回合（含 `startId`、`endId`、摘录与 token 估算）。 |
 | `fold_context` | 串行执行（`executionMode: "sequential"`）。校验 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息、工具结果的总投影字符数，无净节省时不提交）。`core` 作为简短线索留在活跃窗口中，`body` 保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项）。 |
-| `recall_context` | 直接读取当前分支的原始历史（`sessionManager.getBranch()`），支持四种模式：无参数列出全部提要目录；仅传 `name` 读提要正文；仅传 `query` 在当前分支原文（含早于压缩的条目）按字面或 `entryId` 检索；同时传 `name` 与 `query` 在该提要原始条目中检索（`query=""` 读出全部原文）。工具调用参数按完整内容参与检索与输出，图片块显示为 `[N image(s)]` 占位；结果按 `cursor` / `limit` 按 Unicode 码点安全分页。 |
+| `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要；仅传 `name` 时读取提要正文；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
 
 ### 边界规则与投影机制
 

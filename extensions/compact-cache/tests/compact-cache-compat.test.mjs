@@ -5,6 +5,24 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+test("recall preserves text whitespace and marks omitted images", async () => {
+  const { formatRecalledEntry } = await import("../recall.ts");
+  const content = [{ type: "text", text: "  indented\n\n" }, { type: "image" }];
+  const timestamp = new Date(0).toISOString();
+  for (const role of ["user", "toolResult"]) {
+    const result = formatRecalledEntry({
+      type: "message", id: "entry", timestamp,
+      message: { role, content, toolName: "read" },
+    });
+    assert.ok(result.endsWith("\n  indented\n\n\n[1 image(s) omitted]"));
+  }
+  const assistant = formatRecalledEntry({
+    type: "message", id: "entry", timestamp,
+    message: { role: "assistant", content: content.slice(0, 1) },
+  });
+  assert.ok(assistant.endsWith("\n  indented\n\n"));
+});
+
 test("compact-cache compatibility with Pi 1.9", async () => {
   const root = "/home/Si/.bun/install/global/node_modules/@earendil-works/pi-coding-agent";
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-context-compact-cache-"));

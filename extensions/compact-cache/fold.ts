@@ -58,7 +58,7 @@ export function foldDisclosure(
   return [
     `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
     core.trim(),
-    `Recall: recall_context(name="${name}") for notes, or query="" for raw turns.`,
+    `Recall: recall_context(name="${name}") for notes, or add query="" for turn text.`,
   ].join("\n");
 }
 
@@ -570,7 +570,7 @@ export function registerFold(
       "Fold older completed turns into a compact synopsis (lossless; recoverable via recall_context)",
     promptGuidelines: [
       "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a heavy subtask or noisy detour, then collapse the whole finished span in one `fold_context` call.",
-      "Use `recall_context` whenever you need exact details from a folded synopsis or earlier raw turns.",
+      "Use `recall_context` to retrieve notes, message text, or tool calls from folded turns.",
     ],
     executionMode: "sequential",
     parameters: {

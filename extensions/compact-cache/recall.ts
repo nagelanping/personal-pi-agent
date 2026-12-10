@@ -8,28 +8,27 @@ import { isRecord, messageText, toolErr, toolText } from "./shared.ts";
 
 // ───────────────────────── Recall Formatting & Pagination ─────────────────────────
 
+function describeImages(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const count = content.filter((block) => isRecord(block) && block.type === "image").length;
+  return count ? `\n[${count} image(s) omitted]` : "";
+}
+
 export function formatRecalledEntry(entry: SessionEntry): string | undefined {
   const head = `[entry=${entry.id} type=${entry.type} at=${entry.timestamp}]`;
   if (entry.type === "message") {
     const m = entry.message as Record<string, unknown>;
     const role = String(m.role ?? "unknown");
     if (role === "user") {
-      const text = messageText(m).trim();
-      const images = Array.isArray(m.content)
-        ? m.content.filter((b) => isRecord(b) && b.type === "image").length
-        : 0;
-      const body = [text, images ? `[${images} image(s)]` : ""]
-        .filter(Boolean)
-        .join(" ");
-      return `[entry=${entry.id} role=user at=${entry.timestamp}]\n${body}`;
+      return `[entry=${entry.id} role=user at=${entry.timestamp}]\n${messageText(m)}${describeImages(m.content)}`;
     }
     if (role === "assistant") {
       const parts: string[] = [];
       if (Array.isArray(m.content)) {
         for (const b of m.content) {
           if (!isRecord(b)) continue;
-          if (b.type === "text" && typeof b.text === "string" && b.text.trim())
-            parts.push(b.text.trim());
+          if (b.type === "text" && typeof b.text === "string")
+            parts.push(b.text);
           else if (b.type === "toolCall") {
             const args = JSON.stringify(b.arguments ?? {});
             parts.push(`[toolCall ${String(b.name ?? "")} ${args}]`);
@@ -41,8 +40,7 @@ export function formatRecalledEntry(entry: SessionEntry): string | undefined {
     if (role === "toolResult") {
       const toolName = String(m.toolName ?? "");
       const isErr = m.isError ? " isError=true" : "";
-      const text = messageText(m).trim();
-      return `[entry=${entry.id} role=toolResult tool=${toolName}${isErr} at=${entry.timestamp}]\n${text}`;
+      return `[entry=${entry.id} role=toolResult tool=${toolName}${isErr} at=${entry.timestamp}]\n${messageText(m)}${describeImages(m.content)}`;
     }
     if (role === "bashExecution") {
       const cmd = typeof m.command === "string" ? m.command : "";
@@ -64,7 +62,7 @@ export function formatRecalledEntry(entry: SessionEntry): string | undefined {
               )
               .join("")
           : "";
-    return `${head}\n${content}`;
+    return `${head}\n${content}${describeImages(entry.content)}`;
   }
   return undefined;
 }
@@ -94,16 +92,16 @@ export function registerRecall(pi: ExtensionAPI): void {
     name: "recall_context",
     label: "Recall Context",
     description: [
-      "Read folded synopses or search/recall original raw turns from the current session branch (including turns folded or compacted earlier).",
+      "Read folded synopses or search message text and tool calls on the current session branch, including folded or compacted turns. Images are shown as placeholders.",
       "Call patterns:",
       "- {} -> list all folded synopses on this branch.",
       "- { name } -> read full notes (`core` + `body`) of that synopsis.",
-      "- { query } -> literal case-insensitive search (or exact entryId lookup) across raw branch history.",
-      '- { name, query: "" } -> dump all original raw turns of that synopsis (or pass non-empty query to search inside it).',
+      "- { query } -> literal case-insensitive search (or exact entryId lookup) across branch history.",
+      '- { name, query: "" } -> read the text of the turns in that synopsis (or pass a non-empty query to search them).',
       "Use `cursor` from the pagination footer to read long outputs across pages.",
     ].join("\n"),
     promptSnippet:
-      "Read folded synopses or search/recall original raw turns from session history",
+      "Read folded synopses or search earlier message text and tool calls",
     parameters: {
       type: "object",
       properties: {
@@ -116,7 +114,7 @@ export function registerRecall(pi: ExtensionAPI): void {
           type: "string",
           maxLength: 200,
           description:
-            'Literal substring or entryId; with name and empty string "", dumps all raw entries of that synopsis.',
+            'Literal substring or entryId; with name and empty string "", reads the text of the turns in that synopsis.',
         },
         cursor: {
           type: "integer",
