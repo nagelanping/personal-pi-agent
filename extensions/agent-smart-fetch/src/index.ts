@@ -25,6 +25,7 @@ import {
   isError,
   isFileFetchResult,
   resolveFetchToolDefaults,
+  UNTRUSTED_TOOL_GUIDELINE,
 } from "./core/index";
 import { loadPiSmartFetchSettings } from "./settings";
 
@@ -478,6 +479,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
     description: toolDescription,
     promptSnippet:
       "smart_fetch(url, browser?, os?, headers?, maxChars?, timeoutMs?, format?, removeImages?, includeReplies?, proxy?, verbose?): fetch browser-fingerprinted readable web content with full agent metadata and a compact pi preview",
+    promptGuidelines: [UNTRUSTED_TOOL_GUIDELINE],
     parameters: Type.Object({
       ...createBaseFetchToolParameterProperties(defaults),
       verbose: Type.Optional(
@@ -672,6 +674,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
     description: batchToolDescription,
     promptSnippet:
       "smart_batch_fetch(requests, verbose?): fetch multiple URLs concurrently with full agent metadata and per-item progress in the pi TUI",
+    promptGuidelines: [UNTRUSTED_TOOL_GUIDELINE],
     parameters: Type.Object({
       ...createBatchFetchToolParameterProperties(defaults),
       verbose: Type.Optional(

@@ -1,3 +1,7 @@
+import {
+  sanitizeSingleLineMetadata,
+  wrapUntrustedWebContent,
+} from "./security";
 import type {
   BatchFetchItemResult,
   BatchFetchResult,
@@ -18,7 +22,11 @@ function buildHeader(
 ) {
   return parts
     .filter(([, value]) => value !== undefined && value !== "")
-    .map(([label, value]) => `> ${label}: ${value}`)
+    .map(([label, value]) => {
+      const safeValue =
+        typeof value === "string" ? sanitizeSingleLineMetadata(value) : value;
+      return `> ${label}: ${safeValue}`;
+    })
     .join("\n");
 }
 
@@ -302,12 +310,14 @@ export function buildFetchResponseText(
   const header = options.verbose
     ? buildMetadataHeader(result)
     : buildCompactMetadataHeader(result);
+  const sourceUrl = result.finalUrl || result.url;
 
   if (isFileFetchResult(result)) {
-    return header;
+    return wrapUntrustedWebContent(header, sourceUrl);
   }
 
-  return header ? `${header}\n\n${result.content}` : result.content;
+  const body = header ? `${header}\n\n${result.content}` : result.content;
+  return wrapUntrustedWebContent(body, sourceUrl);
 }
 
 function buildBatchItemHeading(

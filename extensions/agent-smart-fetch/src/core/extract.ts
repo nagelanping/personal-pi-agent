@@ -34,6 +34,12 @@ import {
   truncateContent,
 } from "./format";
 import { getLatestChromeProfile as getLatestChromeProfileFrom } from "./profiles";
+import {
+  isSafeAutomaticRedirect,
+  sanitizeSingleLineMetadata,
+  stripInvisibleUnicode,
+  stripStealthHiddenElements,
+} from "./security";
 import type {
   FetchDependencies,
   FetchError,
@@ -368,7 +374,9 @@ function buildPlainTextResult(
   browser: string,
   os: string,
 ): FetchResult {
-  const normalizedBody = rawBody.replace(/\r\n/g, "\n").trim();
+  const normalizedBody = stripInvisibleUnicode(rawBody)
+    .replace(/\r\n/g, "\n")
+    .trim();
   return {
     kind: "content",
     url: opts.url,
@@ -961,7 +969,11 @@ function extractQualifiedAlternateLinks(
 
     try {
       const target = new URL(href, baseUrl).toString();
-      if (target !== baseUrl && !candidates.includes(target)) {
+      if (
+        target !== baseUrl &&
+        isSafeAutomaticRedirect(baseUrl, target) &&
+        !candidates.includes(target)
+      ) {
         candidates.push(target);
       }
     } catch {
@@ -1003,7 +1015,10 @@ function extractClientSideRedirect(
 
   try {
     const targetUrl = new URL(rawTarget, baseUrl).toString();
-    return targetUrl === baseUrl ? null : targetUrl;
+    if (targetUrl === baseUrl || !isSafeAutomaticRedirect(baseUrl, targetUrl)) {
+      return null;
+    }
+    return targetUrl;
   } catch {
     return null;
   }
@@ -1024,8 +1039,9 @@ function buildJsonResult(
     return parsedJson;
   }
 
+  const sanitizedJson = stripInvisibleUnicode(parsedJson.formatted);
   const content = truncateContent(
-    renderJsonContent(parsedJson.formatted, format),
+    renderJsonContent(sanitizedJson, format),
     maxChars,
   );
 
@@ -1038,7 +1054,7 @@ function buildJsonResult(
     published: "",
     site: new URL(finalUrl).hostname,
     language: "",
-    wordCount: estimateWordCount(parsedJson.formatted),
+    wordCount: estimateWordCount(sanitizedJson),
     content,
     browser,
     os,
@@ -1523,6 +1539,8 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       });
       const fallbackDocument = await parseLinkedomHTML(rawBody, finalUrl);
       const extractionDocument = await parseLinkedomHTML(rawBody, finalUrl);
+      stripStealthHiddenElements(fallbackDocument);
+      stripStealthHiddenElements(extractionDocument);
       const alternateLinks = extractQualifiedAlternateLinks(
         fallbackDocument,
         finalUrl,
@@ -1671,18 +1689,19 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         }
       }
 
-      const normalizedContent =
-        format === "text" ? markdownToText(extractedContent) : extractedContent;
+      const normalizedContent = stripInvisibleUnicode(
+        format === "text" ? markdownToText(extractedContent) : extractedContent,
+      );
 
       const result: FetchResult = {
         kind: "content",
         url: opts.url,
         finalUrl,
-        title: extracted.title ?? "",
-        author: extracted.author ?? "",
-        published: extracted.published ?? "",
-        site: extracted.site ?? "",
-        language: extracted.language ?? "",
+        title: sanitizeSingleLineMetadata(extracted.title ?? ""),
+        author: sanitizeSingleLineMetadata(extracted.author ?? ""),
+        published: sanitizeSingleLineMetadata(extracted.published ?? ""),
+        site: sanitizeSingleLineMetadata(extracted.site ?? ""),
+        language: sanitizeSingleLineMetadata(extracted.language ?? ""),
         wordCount,
         content: truncateContent(normalizedContent, maxChars),
         browser,
