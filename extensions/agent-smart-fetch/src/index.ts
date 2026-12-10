@@ -493,7 +493,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
     async execute(
       _toolCallId,
       params: Record<string, unknown>,
-      _signal,
+      signal,
       onUpdate,
       ctx,
     ) {
@@ -530,7 +530,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
 
       try {
         spinnerTimer = setInterval(() => {
-          if (latestDetails.status === "done") {
+          if (signal?.aborted || latestDetails.status === "done") {
             return;
           }
           spinnerTick += 1;
@@ -541,6 +541,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
         }, SPINNER_INTERVAL_MS);
 
         const result = await executeFetchToolCall(params, runtimeDefaults, {
+          signal,
           onStatusChange(status) {
             emitProgress({
               ...latestDetails,
@@ -687,7 +688,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
       ),
     }),
 
-    async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const settings = await loadPiSmartFetchSettings(ctx.cwd, getAgentDir());
       const runtimeDefaults = resolveFetchToolDefaults(settings);
       const verbose =
@@ -717,6 +718,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
       try {
         spinnerTimer = setInterval(() => {
           if (
+            signal?.aborted ||
             !latestSnapshot ||
             latestSnapshot.completed >= latestSnapshot.total
           ) {
@@ -731,6 +733,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
           runtimeDefaults,
           {
             batchConcurrency: runtimeDefaults.batchConcurrency,
+            signal,
             onProgress(snapshot) {
               latestSnapshot = snapshot;
               emitProgress(snapshot);
@@ -754,7 +757,9 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
         };
 
         return {
-          isError: batchResult.failed > 0 && batchResult.succeeded === 0,
+          isError:
+            Boolean(signal?.aborted) ||
+            (batchResult.failed > 0 && batchResult.succeeded === 0),
           content: [
             {
               type: "text",

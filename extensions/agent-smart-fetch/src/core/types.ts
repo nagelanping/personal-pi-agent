@@ -60,6 +60,7 @@ export type FetchErrorCode =
   | "unsupported_protocol"
   | "http_error"
   | "unexpected_response"
+  | "cancelled"
   | "timeout"
   | "network_error"
   | "processing_error"
@@ -192,6 +193,7 @@ export interface FetchProgressUpdate {
 }
 
 export interface FetchExecutionHooks {
+  signal?: AbortSignal;
   onStatusChange?(status: Exclude<BatchFetchItemStatus, "queued">): void;
   onProgressChange?(update: FetchProgressUpdate): void;
 }

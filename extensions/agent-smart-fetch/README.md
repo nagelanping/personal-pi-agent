@@ -17,6 +17,8 @@ Local Pi extension extracted from `nagelanping/agent-smart-fetch` for browser-gr
 
 Supported output formats: `markdown` (default), `html`, `text`, `json`, `raw`. In `raw` mode the tool skips extraction, but the response body is still subject to `maxChars`.
 
+Pi cancellation stops active requests and response streams and removes incomplete attachments. A cancelled batch keeps finished results and reports queued requests as cancelled without starting them. Defuddle's extractor requests inherit the signal, but synchronous parsing cannot be interrupted. If a response implementation exposes only a buffered body method, the tool stops waiting for it; the method itself may continue.
+
 ## Settings (`~/.pi/agent/settings.json` or `.pi/settings.json`)
 
 Project settings override global settings. Legacy `webFetch*` aliases remain supported.

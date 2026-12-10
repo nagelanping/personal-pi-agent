@@ -119,6 +119,8 @@ export function buildUserFacingFetchErrorSummary(error: FetchError): string {
       return "That URL is invalid.";
     case "unsupported_protocol":
       return "Only http and https URLs are supported.";
+    case "cancelled":
+      return "Fetch cancelled.";
     case "timeout":
       switch (error.phase) {
         case "connecting":

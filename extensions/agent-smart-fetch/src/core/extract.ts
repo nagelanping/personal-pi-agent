@@ -237,30 +237,111 @@ async function cancelResponseBody(response: FetchResponseLike): Promise<void> {
   }
 }
 
+async function waitForBody<T>(
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return read();
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const body = await Promise.race([aborted.promise, Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return read();
+    })]);
+    signal.throwIfAborted();
+    return body;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function* readResponseChunks(
+  body: NonNullable<FetchResponseLike["body"]>,
+  signal: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  const cancel = () => {
+    // A cancelled read settles without waiting for the source's cancel hook.
+    void reader.cancel(signal.reason).catch(() => {
+      // Keep the read or abort error if the source has already failed.
+    });
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  let finished = false;
+  try {
+    signal.throwIfAborted();
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        finished = true;
+        return;
+      }
+      yield value;
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (!finished) cancel();
+    reader.releaseLock();
+  }
+}
+
+async function readResponseText(
+  response: FetchResponseLike,
+  signal?: AbortSignal,
+): Promise<string> {
+  const body = signal && response.body;
+  if (!body || !signal) return waitForBody(() => response.text(), signal);
+
+  // wreq-js no longer listens to the request signal after returning headers.
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of readResponseChunks(body, signal)) {
+    text += decoder.decode(chunk, { stream: true });
+  }
+  signal.throwIfAborted();
+  return text + decoder.decode();
+}
+
 async function streamResponseToFile(
   response: FetchResponseLike,
   filePath: string,
+  signal?: AbortSignal,
 ): Promise<number> {
+  signal?.throwIfAborted();
   // Reserve the filename before touching the single-use response body.
   const file = await open(filePath, "wx", 0o600);
   try {
+    let fileSize: number;
     try {
       await file.chmod(0o600);
-      const source = response.body ?? response.readable?.();
+      signal?.throwIfAborted();
+      const body = response.body;
+      const source = body && signal
+        ? readResponseChunks(body, signal)
+        : body ?? response.readable?.();
       if (source) {
         const output = file.createWriteStream();
-        await pipeline(source, output);
-        return output.bytesWritten;
+        await pipeline(source, output, { signal });
+        fileSize = output.bytesWritten;
+      } else {
+        const bytes = await waitForBody(
+          async () => response.arrayBuffer
+            ? new Uint8Array(await response.arrayBuffer())
+            : new TextEncoder().encode(await response.text()),
+          signal,
+        );
+        await file.writeFile(bytes, { signal });
+        fileSize = bytes.byteLength;
       }
-
-      const body = response.arrayBuffer
-        ? new Uint8Array(await response.arrayBuffer())
-        : new TextEncoder().encode(await response.text());
-      await file.writeFile(body);
-      return body.byteLength;
     } finally {
       await file.close();
     }
+    signal?.throwIfAborted();
+    return fileSize;
   } catch (error) {
     await cleanupPartialFile(filePath);
     throw error;
@@ -987,7 +1068,9 @@ async function buildFileResult(
   contentDisposition: string,
   browser: string,
   os: string,
+  signal?: AbortSignal,
 ): Promise<FetchResult | FetchError> {
+  signal?.throwIfAborted();
   const tempDir = opts.tempDir || join(tmpdir(), "smart-fetch");
   await mkdir(tempDir, { recursive: true });
 
@@ -1001,7 +1084,7 @@ async function buildFileResult(
 
   while (attempt <= 100) {
     try {
-      const fileSize = await streamResponseToFile(response, filePath);
+      const fileSize = await streamResponseToFile(response, filePath, signal);
 
       return {
         kind: "file",
@@ -1058,15 +1141,25 @@ function shouldStripReplies(site: string): boolean {
   );
 }
 
+function extractorFetch(signal: AbortSignal): typeof globalThis.fetch {
+  return async (input, init) => {
+    signal.throwIfAborted();
+    const requestSignal = init?.signal !== undefined
+      ? init.signal
+      : input instanceof Request ? input.signal : undefined;
+    return globalThis.fetch(input, {
+      ...init,
+      signal: requestSignal ? AbortSignal.any([signal, requestSignal]) : signal,
+    });
+  };
+}
+
 export async function getLatestChromeProfile(): Promise<string> {
   const { getProfiles } = await loadRuntimeDependencies();
   return getLatestChromeProfileFrom(getProfiles);
 }
 
 export function createDefuddleFetch(dependencies?: FetchDependencies) {
-  const dependenciesPromise = dependencies
-    ? Promise.resolve(dependencies)
-    : loadRuntimeDependencies();
   async function fetchWithClientRedirects(
     opts: FetchOptions,
     hooks: FetchExecutionHooks,
@@ -1074,13 +1167,27 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
     alternateLinkFallbackCount: number,
   ): Promise<FetchResult | FetchError> {
     const browser = opts.browser ?? DEFAULT_BROWSER;
-    const deps = await dependenciesPromise;
+    const { signal } = hooks;
     const os = opts.os ?? DEFAULT_OS;
     const format: OutputFormat = opts.format ?? "markdown";
     const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
     const removeImages = opts.removeImages ?? false;
     const includeReplies = opts.includeReplies ?? DEFAULT_INCLUDE_REPLIES;
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const errorContext: FetchErrorContext = {
+      url: opts.url,
+      phase: "connecting",
+      timeoutMs,
+    };
+    const cancelled = (): FetchError => ({
+      error: "Fetch cancelled.",
+      code: "cancelled",
+      phase: errorContext.phase,
+      retryable: false,
+      url: opts.url,
+      finalUrl: errorContext.finalUrl,
+    });
+    if (signal?.aborted) return cancelled();
 
     let parsed: URL;
     try {
@@ -1115,25 +1222,28 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       },
       redirect: "follow",
       timeout: timeoutMs,
+      signal,
     };
 
     if (opts.proxy) {
       fetchOptions.proxy = opts.proxy;
     }
 
-    const errorContext: FetchErrorContext = {
-      url: opts.url,
-      phase: "connecting",
-      timeoutMs,
-    };
-
     try {
+      const deps = dependencies ?? (await loadRuntimeDependencies());
+      signal?.throwIfAborted();
+      const extractorOptions = {
+        removeImages,
+        includeReplies,
+        ...(signal ? { fetch: extractorFetch(signal) } : {}),
+      };
       emitProgress(hooks, {
         status: "connecting",
         progress: 0,
         phase: "fetch_start",
       });
       fetchOptions.onRequestEvent = (event: WreqLikeRequestEvent) => {
+        if (signal?.aborted) return;
         if (event.url) {
           errorContext.finalUrl = event.url;
         }
@@ -1164,7 +1274,12 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         }
       };
       fetchOptions.captureDiagnostics = true;
+      signal?.throwIfAborted();
       const response = await deps.fetch(opts.url, fetchOptions);
+      if (signal?.aborted) {
+        void cancelResponseBody(response);
+        signal.throwIfAborted();
+      }
 
       errorContext.finalUrl = response.url ?? opts.url;
       errorContext.statusCode = response.status;
@@ -1177,7 +1292,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         parseContentLengthHeader(response.headers.get("content-length"));
 
       if (!response.ok) {
-        await cancelResponseBody(response);
+        await waitForBody(() => cancelResponseBody(response), signal);
         return {
           error: `Server returned HTTP ${response.status} ${response.statusText} for ${opts.url}.`,
           code: "http_error",
@@ -1211,12 +1326,22 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
           contentDisposition,
           browser,
           os,
+          signal,
         ).catch(async (error: unknown) => {
-          await cancelResponseBody(response);
+          const cancellation = cancelResponseBody(response);
+          if (!signal?.aborted) await waitForBody(() => cancellation, signal);
           throw error;
         });
+        if (signal?.aborted) {
+          if (!isError(fileResult) && fileResult.kind === "file") {
+            await cleanupPartialFile(fileResult.filePath);
+          } else {
+            void cancelResponseBody(response);
+          }
+          signal.throwIfAborted();
+        }
         if (isError(fileResult)) {
-          await cancelResponseBody(response);
+          await waitForBody(() => cancelResponseBody(response), signal);
           return fileResult;
         }
         emitStatus(hooks, "done");
@@ -1229,7 +1354,8 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       }
 
       errorContext.phase = "loading";
-      const rawBody = await response.text();
+      const rawBody = await readResponseText(response, signal);
+      signal?.throwIfAborted();
       const clientSideRedirect = extractClientSideRedirect(rawBody, finalUrl);
       if (clientSideRedirect) {
         if (clientSideRedirectCount >= MAX_CLIENT_SIDE_REDIRECTS) {
@@ -1266,25 +1392,26 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         if (isXUrl) {
           let extractedContent: string | undefined;
           const suppressedErrors: unknown[][] = [];
+          const extractionDocument = await parseLinkedomHTML(rawBody, finalUrl);
+          signal?.throwIfAborted();
           const origConsoleError = console.error;
           console.error = (...args: unknown[]) => {
             suppressedErrors.push(args);
           };
-          const extractionDocument = await parseLinkedomHTML(rawBody, finalUrl);
           try {
             const extracted = await deps.defuddle(
               extractionDocument,
               finalUrl,
               {
+                ...extractorOptions,
                 markdown: true,
-                removeImages,
-                includeReplies,
               },
             );
             extractedContent = extracted.content;
           } finally {
             console.error = origConsoleError;
           }
+          signal?.throwIfAborted();
 
           const hasOembed404 = suppressedErrors.some((args) =>
             args.some(
@@ -1354,6 +1481,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
               finalUrl,
               format,
             );
+            signal?.throwIfAborted();
             if (
               alternateLinks.length > 0 &&
               alternateLinkFallbackCount < MAX_ALTERNATE_LINK_FALLBACKS
@@ -1463,6 +1591,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       });
       const fallbackDocument = await parseLinkedomHTML(rawBody, finalUrl);
       const extractionDocument = await parseLinkedomHTML(rawBody, finalUrl);
+      signal?.throwIfAborted();
       stripStealthHiddenElements(fallbackDocument);
       stripStealthHiddenElements(extractionDocument);
       const alternateLinks = extractQualifiedAlternateLinks(
@@ -1500,9 +1629,8 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         };
         try {
           extracted = await deps.defuddle(extractionDocument, finalUrl, {
+            ...extractorOptions,
             markdown: format !== "html",
-            removeImages,
-            includeReplies,
           });
         } finally {
           console.error = origConsoleError;
@@ -1513,6 +1641,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
           wordCount: 0,
         } as Awaited<ReturnType<typeof deps.defuddle>>;
       }
+      signal?.throwIfAborted();
 
       // Detect X/Twitter deleted/protected tweets using two signals:
       // 1. Defuddle's oEmbed extractor failed with a 404 (captured from
@@ -1636,7 +1765,9 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       emitProgress(hooks, { status: "done", progress: 1, phase: "done" });
       return result;
     } catch (error) {
-      const fetchError = buildThrownFetchError(error, errorContext);
+      const fetchError = signal?.aborted
+        ? cancelled()
+        : buildThrownFetchError(error, errorContext);
       emitStatus(hooks, "error");
       emitProgress(hooks, { status: "error", progress: 1, phase: "error" });
       return fetchError;

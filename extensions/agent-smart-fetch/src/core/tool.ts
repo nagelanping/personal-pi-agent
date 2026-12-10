@@ -220,6 +220,7 @@ export async function executeBatchFetchToolCall(
   defaults: FetchToolDefaults,
   options: {
     batchConcurrency?: number;
+    signal?: AbortSignal;
     onProgress?(snapshot: BatchFetchProgressSnapshot): void;
     executeItem?(
       params: Record<string, unknown>,
@@ -236,6 +237,7 @@ export async function executeBatchFetchToolCall(
   );
   const progressItems = createInitialProgressItems(requests);
   const results = new Array<BatchFetchItemResult>(requests.length);
+  const { signal } = options;
 
   const emitProgress = () => {
     options.onProgress?.(
@@ -269,20 +271,15 @@ export async function executeBatchFetchToolCall(
   let nextIndex = 0;
 
   const worker = async () => {
-    while (true) {
-      const index = nextIndex;
-      nextIndex += 1;
-
-      if (index >= requests.length) {
-        return;
-      }
-
+    while (!signal?.aborted && nextIndex < requests.length) {
+      const index = nextIndex++;
       const request = requests[index] ?? {};
       const normalizedRequest = buildFetchOptionsFromParams(request, defaults);
 
       try {
         const executeItem = options.executeItem ?? executeFetchToolCall;
         const result = await executeItem(request, defaults, {
+          signal,
           onStatusChange(status) {
             if (status === "done") return;
             updateProgress(index, status);
@@ -335,6 +332,27 @@ export async function executeBatchFetchToolCall(
   const workerCount =
     requests.length === 0 ? 0 : Math.min(batchConcurrency, requests.length);
   await Promise.all(Array.from({ length: workerCount }, async () => worker()));
+
+  if (signal?.aborted) {
+    const error = "Fetch cancelled before starting.";
+    for (let index = nextIndex; index < requests.length; index++) {
+      results[index] = {
+        index,
+        request: buildFetchOptionsFromParams(requests[index], defaults),
+        status: "error",
+        progress: PROGRESS_BY_STATUS.error,
+        error,
+      };
+      progressItems[index] = {
+        ...progressItems[index],
+        status: "error",
+        progress: PROGRESS_BY_STATUS.error,
+        statusStartedAt: Date.now(),
+        error,
+      };
+    }
+    if (nextIndex < requests.length) emitProgress();
+  }
 
   const finalSnapshot = buildProgressSnapshot(progressItems, batchConcurrency);
 

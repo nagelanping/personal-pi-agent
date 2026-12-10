@@ -11,6 +11,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -121,6 +122,23 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
     assert.equal(invalidRes.details?.error, true);
     assert.equal(invalidRes.isError, true);
     assert.match(invalidRes.content[0]?.text ?? "", /Only http\/https URLs supported/);
+
+    const cancelledSignal = AbortSignal.abort();
+    const cancelledFetch = await smartFetch.execute(
+      "cancel-fetch", { url: "ftp://example.invalid/" }, cancelledSignal,
+      undefined, { cwd: temp },
+    );
+    assert.equal(cancelledFetch.isError, true);
+    assert.match(cancelledFetch.content[0]?.text ?? "", /Fetch cancelled/);
+
+    const smartBatchFetch = ext.tools.get("smart_batch_fetch")?.definition;
+    assert.ok(smartBatchFetch);
+    const cancelledBatch = await smartBatchFetch.execute(
+      "cancel-batch", { requests: [{ url: "ftp://example.invalid/" }] },
+      cancelledSignal, undefined, { cwd: temp },
+    );
+    assert.equal(cancelledBatch.isError, true);
+    assert.match(cancelledBatch.content[0]?.text ?? "", /cancelled before starting/);
 
     const stubTheme = {
       bold: (v: string) => v,
@@ -520,6 +538,211 @@ test("attachment downloads preserve existing files and remove interrupted downlo
   assert.equal(missing.code, "http_error");
   assert.equal(missing.statusCode, 404);
   assert.equal(cancelled, true);
+});
+
+async function loadCancellationTestCore() {
+  const { createJiti } = await import(
+    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
+  );
+  return await createExtensionJiti(createJiti).import(join(EXT_DIR, "src/core/index.ts")) as
+    typeof import("../src/core/index");
+}
+
+test("pre-cancellation prevents request dispatch; in-flight dispatch receives the signal", { timeout: 5000 }, async () => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const controller = new AbortController();
+  const started = Promise.withResolvers<void>();
+  let requests = 0;
+  const fetch = createDefuddleFetch({
+    fetch: async (_url, options) => {
+      requests++;
+      assert.equal(options.signal, controller.signal);
+      const pending = new Promise<never>((_, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+      });
+      started.resolve();
+      return pending;
+    },
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
+  });
+  const opts = { url: "https://example.invalid/" };
+  const skipped = await fetch(opts, { signal: AbortSignal.abort() });
+  assert.ok("error" in skipped);
+  assert.equal(skipped.code, "cancelled");
+  assert.equal(requests, 0);
+
+  const pending = fetch(opts, { signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  const result = await pending;
+  assert.ok("error" in result);
+  assert.equal(result.code, "cancelled");
+  assert.equal(requests, 1);
+});
+
+function stalledBody(firstChunk?: Uint8Array) {
+  const reading = Promise.withResolvers<void>();
+  const cancellations: unknown[] = [];
+  const body = new NodeReadableStream<Uint8Array>({
+    pull(controller) {
+      if (firstChunk) {
+        controller.enqueue(firstChunk);
+        firstChunk = undefined;
+        return;
+      }
+      reading.resolve();
+    },
+    cancel(reason) {
+      cancellations.push(reason);
+    },
+  }, { highWaterMark: 0 });
+  return { body, reading: reading.promise, cancellations };
+}
+
+test("cancellation stops text body reads after headers", { timeout: 5000 }, async () => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const controller = new AbortController();
+  const stream = stalledBody(new TextEncoder().encode("unfinished"));
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => ({
+      ok: true, status: 200, statusText: "OK", url,
+      headers: new Headers({ "content-type": "text/plain" }),
+      body: stream.body,
+      text: async () => assert.fail("Expected a cancellable stream read"),
+      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
+      readable: () => assert.fail("Unexpected Node stream read"),
+    }),
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
+  });
+  const pending = fetch({ url: "https://example.invalid/" }, { signal: controller.signal });
+  await stream.reading;
+  controller.abort();
+  const result = await pending;
+  assert.ok("error" in result);
+  assert.equal(result.code, "cancelled");
+  assert.equal(result.phase, "loading");
+  assert.equal(result.retryable, false);
+  assert.deepEqual(stream.cancellations, [controller.signal.reason]);
+  assert.equal(stream.body.locked, false);
+});
+
+test("cancelling a download removes the partial file but preserves the existing file", { timeout: 5000 }, async (t) => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-cancel-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const existingPath = join(tempDir, "report.pdf");
+  writeFileSync(existingPath, "previous report");
+  const controller = new AbortController();
+  // Exceed the file stream's high-water mark so the second pull follows a write.
+  const firstChunk = new Uint8Array(128 * 1024);
+  const stream = stalledBody(firstChunk);
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => ({
+      ok: true, status: 200, statusText: "OK", url,
+      headers: new Headers({ "content-type": "application/pdf" }),
+      body: stream.body,
+      text: async () => assert.fail("Unexpected text read"),
+      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
+      readable: () => assert.fail("Unexpected Node stream read"),
+    }),
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
+  });
+  const pending = fetch(
+    { url: "https://example.invalid/report.pdf", tempDir },
+    { signal: controller.signal },
+  );
+  await stream.reading;
+  try {
+    assert.equal(statSync(join(tempDir, "report-1.pdf")).size, firstChunk.byteLength);
+  } finally {
+    controller.abort();
+    const result = await pending;
+    assert.ok("error" in result);
+    assert.equal(result.code, "cancelled");
+  }
+  assert.deepEqual(stream.cancellations, [controller.signal.reason]);
+  assert.equal(stream.body.locked, false);
+  assert.deepEqual(readdirSync(tempDir), ["report.pdf"]);
+  assert.equal(readFileSync(existingPath, "utf8"), "previous report");
+});
+
+test("async extraction requests inherit Pi cancellation and retain their own signal", { timeout: 5000 }, async (t) => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const controller = new AbortController();
+  const extractorController = new AbortController();
+  const started = Promise.withResolvers<AbortSignal>();
+  t.mock.method(globalThis, "fetch", (_input: unknown, init?: RequestInit) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    const pending = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    started.resolve(signal);
+    return pending;
+  });
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => ({
+      ok: true, status: 200, statusText: "OK", url, body: null,
+      headers: new Headers({ "content-type": "text/html" }),
+      text: async () => "<html><body>Example</body></html>",
+      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
+      readable: () => assert.fail("Unexpected Node stream read"),
+    }),
+    async defuddle(_document, _url, options) {
+      const extractorFetch = options.fetch;
+      assert.ok(typeof extractorFetch === "function");
+      await extractorFetch("https://example.invalid/data", { signal: extractorController.signal });
+      return { content: "Unexpected result", wordCount: 2 };
+    },
+    getProfiles: () => [],
+  });
+  const pending = fetch({ url: "https://example.invalid/" }, { signal: controller.signal });
+  const requestSignal = await started.promise;
+  assert.notEqual(requestSignal, controller.signal);
+  assert.equal(requestSignal.aborted, false);
+  controller.abort();
+  const result = await pending;
+  assert.equal(requestSignal.reason, controller.signal.reason);
+  assert.equal(extractorController.signal.aborted, false);
+  assert.ok("error" in result);
+  assert.equal(result.code, "cancelled");
+  assert.equal(result.phase, "processing");
+});
+
+test("batch cancellation does not start queued items", { timeout: 5000 }, async () => {
+  const { executeBatchFetchToolCall, resolveFetchToolDefaults } = await loadCancellationTestCore();
+  const controller = new AbortController();
+  const requests = ["/a", "/b", "/c", "/d"].map((path) => ({
+    url: `https://example.invalid${path}`,
+  }));
+  const started: unknown[] = [];
+  const workersReady = Promise.withResolvers<void>();
+  const pending = executeBatchFetchToolCall({ requests }, resolveFetchToolDefaults(), {
+    batchConcurrency: 2,
+    signal: controller.signal,
+    async executeItem(params, _defaults, hooks) {
+      started.push(params.url);
+      assert.equal(hooks?.signal, controller.signal);
+      const cancelled = new Promise<void>((resolve) => {
+        controller.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      if (started.length === 2) workersReady.resolve();
+      await cancelled;
+      return { error: "Fetch cancelled.", code: "cancelled" };
+    },
+  });
+  await workersReady.promise;
+  controller.abort();
+  const result = await pending;
+  assert.deepEqual(started, requests.slice(0, 2).map(({ url }) => url));
+  assert.equal(result.failed, requests.length);
+  assert.deepEqual(result.items.map((item) => item.request.url), requests.map(({ url }) => url));
+  for (const item of result.items.slice(2)) {
+    assert.match(item.error ?? "", /cancelled before starting/);
+  }
 });
 
 test("security sanitization strips stealth hidden prompt injections, invisible unicode, XML breakouts, and SSRF redirects", async () => {
