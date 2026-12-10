@@ -11,7 +11,7 @@ import {
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import { contextRecoveryActive, recoveryWindow } from "../contributions/context-recovery.ts";
-import { type CodexNativeSettings, getCodexNativeSettings } from "../contributions/xsettings.ts";
+import { type CodexNativeSettings, getCodexNativeSettings } from "../settings.ts";
 import { type PromptEnvelope, resolveCurrentPromptEnvelope } from "../prompt-envelope.ts";
 import { serializeDeveloperMessage } from "../prompt-payload-adapter.ts";
 import { resolveLatestNativeCompactionEntry } from "./details-store.ts";
@@ -48,6 +48,23 @@ type PendingFallback = {
 };
 
 const pendingFallbacks = new WeakMap<object, PendingFallback>();
+const reportedReplayFailures = new Map<string, Set<string>>();
+
+function reportReplayFailureOnce(ctx: ExtensionContext, failureKey: string, message: string): void {
+	const sessionId = ctx.sessionManager.getSessionId();
+	let seen = reportedReplayFailures.get(sessionId);
+	if (seen?.has(failureKey)) return;
+	if (!seen) {
+		seen = new Set<string>();
+		reportedReplayFailures.set(sessionId, seen);
+	}
+	seen.add(failureKey);
+	notify(ctx, message, "warning");
+}
+
+function clearReportedReplayFailures(sessionId: string): void {
+	reportedReplayFailures.delete(sessionId);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
@@ -436,10 +453,20 @@ async function handleBeforeProviderRequest(
 		if (!isRecord(event.payload) || !Array.isArray(event.payload.input) || event.payload.model !== ctx.model.id) return;
 		// Isolated summarization requests must not inherit the main session's encrypted history.
 		if (!JSON.stringify(event.payload.input).includes(`Current window: ${window.id}`)) return;
-		return {
-			...event.payload,
-			input: replayWindowCheckpoint(window.providerCheckpoint, ctx.model, event.payload.input),
-		};
+		try {
+			return {
+				...event.payload,
+				input: replayWindowCheckpoint(window.providerCheckpoint, ctx.model, event.payload.input),
+			};
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			reportReplayFailureOnce(
+				ctx,
+				`window:${window.id}:${message}`,
+				`Remote compaction window replay skipped (${message}). Subsequent requests will continue without replaying this checkpoint.`,
+			);
+			return undefined;
+		}
 	}
 	const fallback = await injectPendingFallback(event.payload, ctx, hooks);
 	if (fallback) return fallback;
@@ -455,9 +482,12 @@ async function handleBeforeProviderRequest(
 		baseUrl: runtime.baseUrl,
 	});
 	if (!matching.ok) {
-		const message = "Remote compaction replay cannot use the latest checkpoint with this provider endpoint.";
-		notify(ctx, message);
-		throw new Error(message);
+		reportReplayFailureOnce(
+			ctx,
+			`endpoint:${latest.entry.id}:${runtime.provider}:${runtime.api}:${runtime.baseUrl}`,
+			"Remote compaction replay cannot use the latest checkpoint with this provider endpoint; falling back to standard context.",
+		);
+		return undefined;
 	}
 	if (!runtime.payload) return undefined;
 	const rewrite = rewriteResponsesPayloadWithNativeReplay({
@@ -468,9 +498,9 @@ async function handleBeforeProviderRequest(
 	});
 	if (rewrite.ok) return rewrite.rewrittenPayload;
 	const detail = rewrite.parity?.mismatches.slice(0, 3).join("; ");
-	const message = `Remote compaction replay failed (${rewrite.reason})${detail ? `: ${detail}` : ""}.`;
-	notify(ctx, message);
-	throw new Error(message);
+	const message = `Remote compaction replay skipped (${rewrite.reason})${detail ? `: ${detail}` : ""}. Falling back to standard context.`;
+	reportReplayFailureOnce(ctx, `rewrite:${matching.entry.id}:${rewrite.reason}`, message);
+	return undefined;
 }
 
 export default function registerNativeCompaction(
@@ -522,9 +552,14 @@ export default function registerNativeCompaction(
 	pi.on("before_provider_request", (event, ctx) => handleBeforeProviderRequest(event, ctx, hooks));
 	pi.on("session_compact", (_event, ctx) => {
 		pendingFallbacks.delete(ctx.sessionManager);
+		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		disposeCheckpoint();
 		pendingFallbacks.delete(ctx.sessionManager);
+		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
 	});
 }

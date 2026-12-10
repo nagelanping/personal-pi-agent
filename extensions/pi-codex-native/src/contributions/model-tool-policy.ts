@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { getCodexNativeSettings } from "./xsettings.ts";
+import { getCodexNativeSettings } from "../settings.ts";
 import { conversationToolAllowed } from "../provider/conversation-policy.ts";
 
 export const MODEL_TOOL_POLICY = Symbol.for("pi-model-tool-policy/v1");

@@ -14,7 +14,7 @@ import type {
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGrammarToolInputProperties } from "../constrained-sampling.ts";
 import { recoveryWindow, verifyRecoveryRequest } from "../contributions/context-recovery.ts";
-import { getCodexNativeSettings, type CodexNativeSettings } from "../contributions/xsettings.ts";
+import { getCodexNativeSettings, type CodexNativeSettings } from "../settings.ts";
 import {
 	persistentHistory,
 	persistentRequest,

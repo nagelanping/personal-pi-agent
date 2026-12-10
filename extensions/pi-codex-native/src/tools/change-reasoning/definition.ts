@@ -1,6 +1,6 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { getCodexNativeSettings } from "../../contributions/xsettings.ts";
+import { getCodexNativeSettings } from "../../settings.ts";
 import { reasoningPresentation } from "./presentation.ts";
 
 type Level = ReturnType<ExtensionAPI["getThinkingLevel"]>;

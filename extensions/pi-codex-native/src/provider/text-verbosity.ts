@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { codexCompatibility } from "../compatibility.ts";
-import { type CodexNativeSettings, getCodexNativeSettings } from "../contributions/xsettings.ts";
+import { type CodexNativeSettings, getCodexNativeSettings } from "../settings.ts";
 import { openAIRequestAdapter } from "../openai-request-adapter.ts";
 
 // type-boundary: Pi exposes provider payloads without a type; isRecord narrows the payload before mutation.

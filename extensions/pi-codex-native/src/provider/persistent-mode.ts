@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { CodexNativeSettings } from "../contributions/xsettings.ts";
+import type { CodexNativeSettings } from "../settings.ts";
 import { reminderIntervalMilliseconds, timeRemindersEnabled } from "./conversation-policy.ts";
 import type { ResponsesBody } from "./types.ts";
 

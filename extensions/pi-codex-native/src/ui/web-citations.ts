@@ -1,8 +1,10 @@
 import type { ExtensionAPI, ExtensionContext, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
-import { renderTranscriptPill, sanitizeTuiText, sanitizeTuiTextPreview } from "@luan.sh/pi-libtui";
-import { installWebCitationPreviews, webCitationMarker, type WebCitationSource } from "./web-citation-preview.ts";
+import { sanitizeTuiText, sanitizeTuiTextPreview } from "@luan.sh/pi-libtui";
 
-const WIDGET_KEY = "pi-codex-native.web-citations";
+interface WebCitationSource {
+	readonly title: string;
+	readonly url: string;
+}
 
 // type-boundary: Pi session/tool details are untyped; nestedWebText validates the optional libtui v1 snapshot.
 type ToolDetails = unknown;
@@ -38,19 +40,13 @@ function collectSources(text: string, sources: Map<string, WebCitationSource>): 
 			/(?:^|\n)([^\r\n]*)\((https?:\/\/[^\s\u0000-\u001f\u007f]+)\)\r?\n\uE200cite\uE202(turn[\w-]+)\uE201/gu,
 		),
 	];
-	for (const [index, match] of matches.entries()) {
+	for (const match of matches) {
 		try {
 			const url = new URL(match[2]!);
 			if (url.username || url.password) continue;
-			const body = text.slice(match.index + match[0].length, matches[index + 1]?.index);
-			const preview = (body.includes("\n") ? body.slice(body.indexOf("\n") + 1) : "")
-				.replace(/\uE200cite\uE202\d+†([^\uE201]*)\uE201/gu, "$1")
-				.replace(/\uE200[^\uE201]*\uE201/gu, "")
-				.replace(/(?:^|\n)L\d+:\s*/gu, " ");
 			sources.set(match[3]!, {
 				title: sanitizeTuiTextPreview(sanitizeTuiText(match[1]!).trim() || url.hostname, 200),
 				url: url.href,
-				preview: sanitizeTuiTextPreview(sanitizeTuiText(preview).replace(/\s+/gu, " ").trim(), 600),
 			});
 		} catch {
 			// Malformed source URLs stay readable references, never terminal hyperlinks.
@@ -58,10 +54,13 @@ function collectSources(text: string, sources: Map<string, WebCitationSource>): 
 	}
 }
 
+/**
+ * Transform Codex private-use citation tokens into standard Markdown links.
+ * Avoids custom mouse/OSC hover widgets so standard Pi UI and third-party
+ * TUI extensions (such as pi-cc-extensions) never conflict.
+ */
 export function registerWebCitations(pi: Pick<ExtensionAPI, "on" | "registerMarkdownTransformer">): void {
 	const sources = new Map<string, WebCitationSource>();
-	let transcriptContext: ExtensionContext | undefined;
-	let removePreview: (() => void) | undefined;
 	const restore = (ctx: ExtensionContext): void => {
 		sources.clear();
 		for (const entry of ctx.sessionManager.getBranch()) {
@@ -73,33 +72,10 @@ export function registerWebCitations(pi: Pick<ExtensionAPI, "on" | "registerMark
 			for (const text of nestedWebText(entry.message.details)) collectSources(text, sources);
 		}
 	};
-	pi.on("session_start", (_event, ctx) => {
-		restore(ctx);
-		transcriptContext = ctx.mode === "tui" ? ctx : undefined;
-		removePreview?.();
-		removePreview = undefined;
-		if (!transcriptContext) return;
-		ctx.ui.setWidget(WIDGET_KEY, (tui) => {
-			removePreview?.();
-			const dispose = installWebCitationPreviews(tui, sources, () => ctx.ui.theme);
-			removePreview = dispose;
-			return {
-				render: () => [],
-				invalidate() {},
-				dispose() {
-					dispose();
-					if (removePreview === dispose) removePreview = undefined;
-				},
-			};
-		});
-	});
+	pi.on("session_start", (_event, ctx) => restore(ctx));
 	pi.on("session_tree", (_event, ctx) => restore(ctx));
-	pi.on("session_shutdown", (_event, ctx) => {
-		removePreview?.();
-		removePreview = undefined;
-		transcriptContext = undefined;
+	pi.on("session_shutdown", () => {
 		sources.clear();
-		if (ctx.mode === "tui") ctx.ui.setWidget(WIDGET_KEY, undefined);
 	});
 	pi.on("tool_result", (event) => {
 		if (event.isError || event.toolName !== "web__run") return;
@@ -116,19 +92,7 @@ export function registerWebCitations(pi: Pick<ExtensionAPI, "on" | "registerMark
 				.map((id) => {
 					const source = sources.get(id);
 					if (!source) return `[${id}]`;
-					if (!transcriptContext)
-						return `[${source.title.replace(/[\\[\]]/g, "\\$&")}](${source.url.replace(/\(/g, "%28").replace(/\)/g, "%29")})`;
-					return webCitationMarker(
-						renderTranscriptPill(
-							transcriptContext.ui.theme,
-							// Literal table separators must not create Markdown columns; hover keeps the full title.
-							{ icon: "search", label: source.title.replaceAll("|", "·") },
-							Math.min(context.availableWidth, 36),
-							context.messageType === "assistant-thinking",
-							{ surface: "assistant", href: source.url },
-						),
-						id,
-					);
+					return `[${source.title.replace(/[\\[\]]/g, "\\$&")}](${source.url.replace(/\(/g, "%28").replace(/\)/g, "%29")})`;
 				})
 				.join(" ");
 		});

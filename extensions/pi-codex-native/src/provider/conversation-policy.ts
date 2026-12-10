@@ -1,4 +1,4 @@
-import type { CodexNativeSettings } from "../contributions/xsettings.ts";
+import type { CodexNativeSettings } from "../settings.ts";
 
 export function timeRemindersEnabled(
 	settings: Pick<CodexNativeSettings, "reasoningMode" | "currentTimeReminder">,

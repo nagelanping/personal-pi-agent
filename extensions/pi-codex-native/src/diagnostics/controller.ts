@@ -6,7 +6,7 @@ import {
 	type CacheDiagnosticsMode,
 	type CodexNativeSettings,
 	getCodexNativeSettings,
-} from "../contributions/xsettings.ts";
+} from "../settings.ts";
 import { createCodexDiagnosticsStatus, type CodexDiagnosticsStatus } from "./status.ts";
 
 interface ActiveDiagnostics {

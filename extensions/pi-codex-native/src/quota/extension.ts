@@ -1,8 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { ComponentStack, DialogButtonBar, DialogOverlay } from "@luan.sh/pi-libtui";
-import { registerAction } from "@luan.sh/pi-libactions/sdk";
-import { getCodexNativeSettings } from "../contributions/xsettings.ts";
+import { getCodexNativeSettings } from "../settings.ts";
 import { CodexQuotaClient, newRedemptionId } from "./client.ts";
 import { createCodexReserveController } from "./reserve.ts";
 import { canRedeem, formatQuota, quotaText } from "./presentation.ts";
@@ -25,7 +24,10 @@ function pendingRedemption(ctx: ExtensionContext): PendingRedemption | undefined
 		return;
 	return { id: entry.data.id, accountId: entry.data.accountId };
 }
-export function registerQuotaManagement(pi: ExtensionAPI): () => void {
+export function registerQuotaManagement(pi: ExtensionAPI): {
+	open(ctx: ExtensionContext): Promise<void>;
+	dispose(): void;
+} {
 	const client = new CodexQuotaClient();
 	const reserve = createCodexReserveController(pi, client);
 	let showing = false;
@@ -124,11 +126,6 @@ export function registerQuotaManagement(pi: ExtensionAPI): () => void {
 			showing = false;
 		}
 	};
-	const dispose = registerAction({
-		id: "codex.usage.open",
-		description: "Open Codex usage and reset credits",
-		run: open,
-	});
 	pi.on("model_select", (_event, ctx) => {
 		reserve.modelSelected(ctx);
 	});
@@ -138,9 +135,8 @@ export function registerQuotaManagement(pi: ExtensionAPI): () => void {
 	pi.on("agent_end", async (_event, ctx) => {
 		if (getCodexNativeSettings(ctx.sessionManager.getSessionId()).lunaReserve) await reserve.settled(ctx);
 	});
-	const cleanup = () => {
-		dispose();
+	return {
+		open,
+		dispose() {},
 	};
-	pi.on("session_shutdown", cleanup);
-	return cleanup;
 }

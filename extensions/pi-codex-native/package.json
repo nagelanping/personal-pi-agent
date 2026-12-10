@@ -22,9 +22,7 @@
   },
   "dependencies": {
     "@luan.sh/pi-developer-messages": "0.3.9",
-    "@luan.sh/pi-libactions": "0.3.4",
     "@luan.sh/pi-libtui": "0.3.15",
-    "@luan.sh/pi-xsettings": "0.3.7",
     "partial-json": "^0.1.7",
     "proxy-from-env": "^2.1.0",
     "undici": "^8.10.0"

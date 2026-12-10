@@ -5,7 +5,6 @@ import {
 	type ExtensionContext,
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
-import { registerAction } from "@luan.sh/pi-libactions/sdk";
 import { tuiTheme } from "@luan.sh/pi-libtui";
 import { codexCompatibility } from "./compatibility.ts";
 import {
@@ -14,7 +13,7 @@ import {
 	type CodexNativeSettings,
 	codexContextWindowLabel,
 	getCodexNativeSettings,
-} from "./contributions/xsettings.ts";
+} from "./settings.ts";
 import {
 	CONTEXT_WINDOW_PRESETS,
 	type ContextWindowPreset,
@@ -35,7 +34,12 @@ export default function registerContextWindow(
 		SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() }).getCompactionSettings(
 			ctx.model,
 		).reserveTokens,
-): { settingsChanged(settings: Readonly<CodexNativeSettings>): Promise<void>; dispose(): void } {
+): {
+	cycle(ctx: ExtensionContext): Promise<void>;
+	setPreset(ctx: ExtensionContext, preset: ContextWindowPreset): Promise<void>;
+	settingsChanged(settings: Readonly<CodexNativeSettings>): Promise<void>;
+	dispose(): void;
+} {
 	const states = new WeakMap<object, State>();
 	let currentContext: ExtensionContext | undefined;
 	let applying = false;
@@ -60,6 +64,7 @@ export default function registerContextWindow(
 	}
 
 	function updateStatus(ctx: ExtensionContext): void {
+		if (!ctx.hasUI) return;
 		const preset = effectivePreset(ctx);
 		const colors = tuiTheme(ctx.ui.theme);
 		ctx.ui.setStatus(
@@ -88,14 +93,18 @@ export default function registerContextWindow(
 		}
 	}
 
-	async function cycle(ctx: ExtensionContext): Promise<void> {
+	async function setPreset(ctx: ExtensionContext, preset: ContextWindowPreset): Promise<void> {
 		const state = stateFor(ctx);
-		const current = effectivePreset(ctx);
-		state.preset =
-			CONTEXT_WINDOW_PRESETS[(CONTEXT_WINDOW_PRESETS.indexOf(current) + 1) % CONTEXT_WINDOW_PRESETS.length]!;
+		state.preset = preset;
 		state.upgradedPreset = undefined;
 		await apply(ctx);
-		ctx.ui.notify(`Codex context: ${codexContextWindowLabel(effectivePreset(ctx))}`, "info");
+		if (ctx.hasUI) ctx.ui.notify(`Codex context: ${codexContextWindowLabel(effectivePreset(ctx))}`, "info");
+	}
+
+	async function cycle(ctx: ExtensionContext): Promise<void> {
+		const current = effectivePreset(ctx);
+		const next = CONTEXT_WINDOW_PRESETS[(CONTEXT_WINDOW_PRESETS.indexOf(current) + 1) % CONTEXT_WINDOW_PRESETS.length]!;
+		await setPreset(ctx, next);
 	}
 
 	async function beforeCompact(event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
@@ -148,18 +157,15 @@ export default function registerContextWindow(
 		if (currentContext?.sessionManager === ctx.sessionManager) currentContext = undefined;
 		states.delete(ctx.sessionManager as object);
 	});
-	const unregisterAction = registerAction({
-		id: "codex.context.cycle",
-		description: "Cycle the Codex context window",
-		run: cycle,
-	});
 	return {
+		cycle,
+		setPreset,
 		async settingsChanged(settings) {
 			if (!currentContext) return;
 			stateFor(currentContext).preset = settings.contextWindowPreset;
 			stateFor(currentContext).upgradedPreset = undefined;
 			await apply(currentContext);
 		},
-		dispose: unregisterAction,
+		dispose() {},
 	};
 }

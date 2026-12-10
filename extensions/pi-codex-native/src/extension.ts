@@ -5,7 +5,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import registerNativeCompaction from "./compaction/index.ts";
 import { applyCodexCompatibility } from "./compatibility.ts";
 import registerContextWindow from "./context-window.ts";
-import { registerCodexNativeXSettings } from "./contributions/xsettings.ts";
+import { subscribeCodexNativeSettings } from "./settings.ts";
+import { registerCodexSettingsCommand } from "./settings-command.ts";
 import { type CodexDiagnosticsController, createCodexDiagnosticsController } from "./diagnostics/controller.ts";
 import registerFastMode from "./fast-mode.ts";
 import { registerCodexPromptPayloadAdapter } from "./prompt-payload-adapter.ts";
@@ -77,7 +78,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	const unregisterPromptPayloadAdapter = registerCodexPromptPayloadAdapter();
 	const unregisterModelToolPolicy = registerModelToolPolicy(pi);
 	registerAutoReasoning(pi);
-	registerQuotaManagement(pi);
+	const quota = registerQuotaManagement(pi);
 	const webRunTool = createWebRunTool();
 
 	const runtime = registerOpenAICodexProvider(pi);
@@ -105,7 +106,15 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	const fastMode = registerFastMode(pi);
 	registerTextVerbosity(pi);
 	const lifecycle = registerCodexNativeLifecycle(pi, runtime, diagnostics);
-	const unregisterXSettings = registerCodexNativeXSettings(async (settings) => {
+	registerCodexSettingsCommand(pi, {
+		toggleFastMode: (ctx) => fastMode.toggle(ctx),
+		setFastMode: (ctx, enabled) => fastMode.setEnabled(ctx, enabled),
+		getFastModeStatus: (ctx) => fastMode.getStatus(ctx),
+		cycleContextWindow: (ctx) => contextWindow.cycle(ctx),
+		setContextWindowPreset: (ctx, preset) => contextWindow.setPreset(ctx, preset),
+		openQuota: (ctx) => quota.open(ctx),
+	});
+	const unsubscribeSettings = subscribeCodexNativeSettings(async (settings) => {
 		fastMode.settingsChanged(settings);
 		await contextWindow.settingsChanged(settings);
 		await lifecycle.settingsChanged();
@@ -116,6 +125,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 		unregisterModelToolPolicy();
 		fastMode.dispose();
 		contextWindow.dispose();
-		unregisterXSettings();
+		quota.dispose();
+		unsubscribeSettings();
 	});
 }

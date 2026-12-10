@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { tuiTheme } from "@luan.sh/pi-libtui";
-import type { CacheDiagnosticsMode } from "../contributions/xsettings.ts";
+import type { CacheDiagnosticsMode } from "../settings.ts";
 import type {
 	CodexDiagnosticsEvent,
 	CodexDiagnosticsFailure,
