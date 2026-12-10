@@ -4,11 +4,11 @@ description: "Convert Markdown to PDF with math, images, tables and syntax highl
 allowed-tools: Bash(md2pdf *), Bash(pandoc *), Bash(chromium *), Bash(uv *), Bash(pdftoppm *), Bash(pdfinfo *)
 ---
 
-# md2pdf
+## md2pdf
 
 Markdown 转 PDF。脚本位于 `~/.pi/agent/skills/md2pdf/bin/md2pdf`，已软链到 `~/.local/bin/md2pdf`。
 
-## 用法
+### 用法
 
 ```bash
 md2pdf <DOC>.md                             # 默认 chromium 引擎，输出 <DOC>.pdf 到文件相同路径
@@ -19,7 +19,7 @@ md2pdf -o <PATH>/<DOC>.pdf <DOC>.md         # 指定输出，仅限单文件；�
 md2pdf --katex-dir ~/katex/dist <DOC>.md    # 指定 KaTeX 目录，仅对 chromium 生效
 ```
 
-## 两个引擎
+### 双引擎
 
 | 差异     | chromium（默认）                                                      | typst                                                     |
 | -------- | --------------------------------------------------------------------- | --------------------------------------------------------- |
@@ -32,7 +32,7 @@ md2pdf --katex-dir ~/katex/dist <DOC>.md    # 指定 KaTeX 目录，仅对 chrom
 | 表格     | 宽 100%，单元格自动换行                                               | 列宽由 pandoc 生成的 `auto` 决定，长标识会折成多行        |
 | 适用     | 交付物、表格多，或需要改样式                                          | 长文档、在意体积，或只需要页码                            |
 
-## 资源与定制
+### 资源与定制
 
 - `style.css`：chromium 引擎的版式
 - `typst-header.typ`：typst 引擎的版式，经 pandoc `-H` 注入
@@ -42,7 +42,7 @@ md2pdf --katex-dir ~/katex/dist <DOC>.md    # 指定 KaTeX 目录，仅对 chrom
 - 字体：正文 `Noto Serif SC`，标题 `Noto Sans SC`，代码 `Hack` / `Sarasa Mono SC`
 - 改 CSS 或 `typst-header.typ` 后直接重跑，无需重装
 
-## 依赖
+### 依赖
 
 ```bash
 paru -S --needed pandoc-bin typst chromium katex
@@ -52,14 +52,14 @@ paru -S --needed pandoc-bin typst chromium katex
 
 `--page-numbers` 需要 `uv`，首次运行会把 pypdf、reportlab 下载到 uv 缓存。该参数只作用于 chromium 引擎；typst 自带页码，传入值被忽略。
 
-## 检查结果
+### 检查结果
 
 ```bash
 pdfinfo out.pdf | grep -E 'Pages|Page size'
 pdftoppm -r 80 -png out.pdf /tmp/pg && ls /tmp/pg-*.png   # 逐页转图核对
 ```
 
-## 已知限制
+### 已知限制
 
 - AUR 的 `katex` 包会把 `commander` 装进 `/usr/lib/node_modules/katex/node_modules`，不受 pacman 管理，卸载 `katex` 后可能残留
 - Chromium 不支持 CSS `@page` 边距框，无法自行输出页码；页号只能由 pypdf 后处理，因此叠加页码会重写一遍 PDF
