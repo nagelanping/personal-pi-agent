@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +15,7 @@ const EXT_NODE_MODULES = join(EXT_DIR, "node_modules");
 const LEGACY_NPM_NODE_MODULES = "/home/Si/.pi/agent/npm/node_modules";
 
 test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers core hooks, tools, and provider", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "pi-codex-native-load-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-load-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousFetch = globalThis.fetch;
   try {
@@ -131,7 +132,7 @@ test("discoverAndLoadExtensions discovers only ./src/extension.ts and excludes p
     "excluded pi-libtui/src/extension.ts must not exist",
   );
 
-  const temp = mkdtempSync(join(tmpdir(), "pi-codex-native-discover-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-discover-"));
   const emptyCwd = join(temp, "cwd");
   const emptyAgentDir = join(temp, "agent-empty");
   const linkedAgentDir = join(temp, "agent-linked");
@@ -248,7 +249,7 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
 });
 
 test("/codex command persists native settings, scopes reasoningMode to session, and avoids pi-cc-extensions UI conflicts", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "pi-codex-native-settings-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-settings-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
@@ -410,7 +411,7 @@ test("/codex command persists native settings, scopes reasoningMode to session, 
 });
 
 test("/codex fast switches service_tier and footer status live across model changes and session_tree", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "pi-codex-native-fast-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-fast-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
@@ -550,7 +551,7 @@ test("/codex fast switches service_tier and footer status live across model chan
 });
 
 test("native compaction replay failure notifies once and does not throw or spam on subsequent requests", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "pi-codex-native-replay-once-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-replay-once-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
@@ -664,4 +665,273 @@ test("native compaction replay failure notifies once and does not throw or spam 
     else process.env.PI_CODING_AGENT_DIR = previousDir;
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+async function importCodexModule(path) {
+  const { createJiti } = await import(`${PI_ROOT}/dist/core/extensions/jiti-loader.js`);
+  const hostRequire = createRequire(`${PI_ROOT}/package.json`);
+  const jiti = createJiti(EXT_PKG_JSON, {
+    moduleCache: false,
+    alias: {
+      "@earendil-works/pi-coding-agent": `${PI_ROOT}/dist/index.js`,
+      "@earendil-works/pi-ai": `${PI_ROOT}/dist/core/extensions/pi-ai-extension-view.js`,
+      "@earendil-works/pi-ai/providers/all": resolve(PI_ROOT, "../pi-ai/dist/providers/all.js"),
+      "@earendil-works/pi-tui": hostRequire.resolve("@earendil-works/pi-tui"),
+      typebox: hostRequire.resolve("typebox"),
+    },
+  });
+  return jiti.import(join(EXT_DIR, "src", path));
+}
+
+test("Pi session replacement unregisters the outgoing global adapter and model policy", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-replace-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+  const policyKey = Symbol.for("pi-model-tool-policy/v1");
+  const adapterKey = Symbol.for("pi-developer-messages/provider-payload-adapters/v1");
+  const previousPolicy = globalThis[policyKey];
+  const previousAdapters = new Set(globalThis[adapterKey]?.values() ?? []);
+  const ctx = { sessionManager: { getSessionId: () => "outgoing-session" } };
+  for (const reason of ["new", "resume", "fork"]) {
+    const loaded = await loadExtensions([EXT_ENTRY], temp);
+    assert.deepEqual(loaded.errors, []);
+    assert.notEqual(globalThis[policyKey], previousPolicy);
+    const adapter = [...globalThis[adapterKey].values()].find((value) => !previousAdapters.has(value));
+    assert.ok(adapter);
+    for (const handler of loaded.extensions[0].handlers.get("session_shutdown")) {
+      await handler({ type: "session_shutdown", reason }, ctx);
+    }
+    assert.equal(globalThis[policyKey], previousPolicy);
+    assert.deepEqual(new Set(globalThis[adapterKey].values()), previousAdapters);
+  }
+});
+
+test("ordinary OpenAI adapters replace a developer-role base prompt without changing prompt order", async (t) => {
+  const { registerOpenAICompatiblePromptPayloadAdapters, serializeDeveloperMessage } =
+    await importCodexModule("prompt-payload-adapter.ts");
+  const provider = "test-openai-compatible-provider";
+  t.after(registerOpenAICompatiblePromptPayloadAdapters(provider));
+  const registry = globalThis[Symbol.for("pi-developer-messages/provider-payload-adapters/v1")];
+  const managed = { role: "developer", content: serializeDeveloperMessage({ id: "fixture", content: "managed" }) };
+  const base = { role: "developer", content: "original base" };
+  const user = { role: "user", content: "request" };
+  const update = { role: "developer", content: "later instruction" };
+  const entries = [managed, base, user, update];
+  for (const [api, key] of [["openai-completions", "messages"], ["openai-responses", "input"]]) {
+    const adapter = [...registry.values()].find((value) => value.provider === provider && value.api === api);
+    const payload = { [key]: entries };
+    assert.equal(adapter.readSystemPrompt(payload), base.content);
+    assert.deepEqual(adapter.replaceSystemPrompt(payload, "updated base"), {
+      [key]: [managed, { ...base, content: "updated base" }, user, update],
+    });
+    assert.equal(payload[key][1].content, "original base");
+  }
+});
+
+test("native compaction replay and live tail honor Pi context edits", async () => {
+  const { buildSessionProjection } = await import(`${PI_ROOT}/dist/index.js`);
+  const { serializeMessagesToResponsesInput } = await importCodexModule("compaction/serializer.ts");
+  const { rewriteResponsesPayloadWithNativeReplay, serializeLiveTailToResponsesInput } =
+    await importCodexModule("compaction/payload-rewrite.ts");
+  const model = { id: "gpt-5.4", provider: "openai-codex", api: "openai-codex-responses", input: ["text"] };
+  const timestamp = "2026-12-10T00:00:00.000Z";
+  const checkpoint = { type: "compaction", encrypted_content: "test-checkpoint" };
+  const compaction = {
+    type: "compaction", id: "compact", parentId: null, timestamp,
+    summary: "Test summary", firstKeptEntryId: "compact", tokensBefore: 100_000,
+    details: { compactedWindow: [checkpoint] },
+  };
+  const user = (id, parentId, content) => ({
+    type: "message", id, parentId, timestamp,
+    message: { role: "user", timestamp: Date.parse(timestamp), content },
+  });
+  const branch = [
+    compaction,
+    user("discarded", "compact", "Discarded text"),
+    user("edited", "discarded", "Original text"),
+    { type: "context_edit", id: "omit", parentId: "edited", timestamp, targetId: "discarded", replacement: null },
+    { type: "context_edit", id: "replace", parentId: "omit", timestamp, targetId: "edited", replacement: { content: "Edited text" } },
+  ];
+  const expected = [{ role: "user", content: [{ type: "input_text", text: "Edited text" }] }];
+  assert.deepEqual(serializeLiveTailToResponsesInput({ model, branchEntries: branch, boundaryIndex: 0 }), expected);
+  const payload = {
+    model: model.id,
+    instructions: "System prompt",
+    input: serializeMessagesToResponsesInput(model, buildSessionProjection(branch).messages),
+  };
+  const rewrite = rewriteResponsesPayloadWithNativeReplay({ model, payload, branchEntries: branch, compactionEntry: compaction });
+  assert.equal(rewrite.ok, true);
+  assert.deepEqual(rewrite.rewrittenPayload.input, [checkpoint, ...expected]);
+});
+
+test("quota usage survives an optional reset-credit lookup timeout but honors cancellation", async (t) => {
+  const { CodexQuotaClient } = await importCodexModule("quota/client.ts");
+  const timeout = new AbortController();
+  const cancellation = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => timeout.signal);
+  const token = `test.${Buffer.from(JSON.stringify({
+    "https://api.openai.com/auth": { chatgpt_account_id: "test-account" },
+  })).toString("base64url")}.test`;
+  const ctx = {
+    signal: cancellation.signal,
+    modelRegistry: { getProviderAuth: async () => ({ auth: { apiKey: token } }) },
+  };
+  const requests = [];
+  const client = new CodexQuotaClient(async (url, { redirect, signal }) => {
+    requests.push([new URL(url).pathname, redirect]);
+    if (url.endsWith("/usage")) {
+      return Response.json({ rate_limit_reset_credits: { available_count: 2 } });
+    }
+    timeout.abort(new Error("test lookup timeout"));
+    signal.throwIfAborted();
+  });
+  const usage = await client.usage(ctx);
+  assert.equal(usage.resetCredits.availableCount, 2);
+  assert.equal(usage.accountId, "test-account");
+  assert.deepEqual(requests, [
+    ["/backend-api/wham/usage", "error"],
+    ["/backend-api/wham/rate-limit-reset-credits", "error"],
+  ]);
+  const cancelledClient = new CodexQuotaClient(async (url, { signal }) => {
+    if (url.endsWith("/usage")) return Response.json({});
+    cancellation.abort(new Error("custom cancellation"));
+    signal.throwIfAborted();
+  });
+  await assert.rejects(cancelledClient.usage(ctx), /custom cancellation/);
+});
+
+test("settings listeners and reset results use the requested agent profile", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-profile-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { setCodexNativeSetting, resetCodexNativeSettings, subscribeCodexNativeSettings } =
+    await importCodexModule("settings.ts");
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(temp, "default");
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+  });
+  const profile = { agentDir: join(temp, "other") };
+  const snapshots = [];
+  t.after(subscribeCodexNativeSettings((settings) => snapshots.push(settings)));
+  await setCodexNativeSetting("contextWindowPreset", "large", profile);
+  await setCodexNativeSetting("fastModeDefault", true, profile);
+  const reset = await resetCodexNativeSettings("fastModeDefault", profile);
+  assert.deepEqual(snapshots.map((snapshot) => [snapshot.contextWindowPreset, snapshot.fastModeDefault]), [
+    ["large", false], ["large", true], ["large", false],
+  ]);
+  assert.deepEqual(reset, snapshots.at(-1));
+});
+
+test("cache diagnostics abandon queued writes after the first write failure", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-log-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { createCodexDiagnosticsLog } = await import(pathToFileURL(join(EXT_DIR, "src/diagnostics/logger.ts")));
+  const errors = [];
+  const log = await createCodexDiagnosticsLog({
+    sessionId: "test-session", cwd: temp, agentDir: temp, onError: (error) => errors.push(error),
+  });
+  const probe = await open(log.path, "r");
+  const failure = new Error("test write failure");
+  const appendFile = t.mock.method(Object.getPrototypeOf(probe), "appendFile", async () => { throw failure; });
+  await probe.close();
+  const event = { type: "request", lane: "response", transport: "websocket", continuation: "delta", attempt: 1 };
+  log.record(event);
+  log.record(event);
+  await log.close();
+  assert.equal(appendFile.mock.callCount(), 1);
+  assert.deepEqual(errors, [failure]);
+});
+
+test("a pre-cancelled web tool call exits before resolving the native binary", async () => {
+  const { createWebRunTool } = await importCodexModule("tools/web-run/definition.ts");
+  const signal = AbortSignal.abort(new Error("web tool cancelled"));
+  await assert.rejects(
+    createWebRunTool().execute("tool", {}, signal, undefined, { model: undefined }),
+    /web tool cancelled/,
+  );
+});
+
+test("disabling Luna Reserve suppresses automatic return checks", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-reserve-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { registerQuotaManagement } = await importCodexModule("quota/extension.ts");
+  const handlers = new Map();
+  registerQuotaManagement({ on: (name, handler) => handlers.set(name, handler) });
+  const oldDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = temp;
+  t.after(() => {
+    if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldDir;
+  });
+  writeFileSync(join(temp, "pi-codex-native.json"), JSON.stringify({ lunaReserve: false }));
+  let authReads = 0;
+  const ctx = {
+    model: {
+      id: "gpt-reserve", provider: "openai-codex", api: "openai-codex-responses",
+      baseUrl: "https://chatgpt.com/backend-api",
+    },
+    sessionManager: {
+      getSessionId: () => "reserve-session",
+      getLeafId: () => "reserve-return",
+      getBranch: () => [{
+        type: "custom", customType: "codex-reserve-return",
+        data: { accountKey: "test-account", provider: "openai-codex", modelId: "gpt-5.6-luna", thinkingLevel: "low" },
+      }],
+    },
+    modelRegistry: { getProviderAuth: async () => { authReads++; return undefined; } },
+    ui: { notify() {} },
+  };
+  await handlers.get("before_agent_start")({}, ctx);
+  assert.equal(authReads, 0);
+});
+
+test("a failed Pi compaction clears its pending native fallback checkpoint", async (t) => {
+  const { default: registerNativeCompaction } = await importCodexModule("compaction/extension.ts");
+  const handlers = new Map();
+  registerNativeCompaction({
+    on: (name, handler) => handlers.set(name, handler),
+    events: { emit() {} },
+    getActiveTools: () => [],
+    getAllTools: () => [],
+    getThinkingLevel: () => "off",
+  }, undefined, () => ({ fallbackCompaction: true }));
+  const timestamp = "2026-12-10T00:00:00.000Z";
+  const model = {
+    id: "gpt-5.4", provider: "openai-codex", api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api",
+    input: ["text"],
+  };
+  const checkpoint = { type: "compaction", encrypted_content: "test-checkpoint" };
+  const branch = [{
+    type: "compaction", id: "cmp", parentId: null, timestamp, firstKeptEntryId: "cmp", summary: "Test summary",
+    details: {
+      strategy: "openai-responses-compaction-v2", provider: model.provider, api: model.api, model: model.id,
+      baseUrl: model.baseUrl, createdAt: timestamp, compactedWindow: [checkpoint],
+    },
+  }];
+  const ctx = {
+    model,
+    hasUI: true,
+    ui: { notify: (message) => notifications.push(message) },
+    sessionManager: { getSessionId: () => "failed-fallback", getBranch: () => branch, getLeafId: () => "cmp" },
+    modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "mock" }), getRegisteredNativeProvider: () => undefined },
+    getContextUsage: () => ({ tokens: 100_000 }),
+    getSystemPrompt: () => "Test system prompt",
+  };
+  const notifications = [];
+  t.after(() => handlers.get("session_shutdown")({}, ctx));
+  const event = { signal: new AbortController().signal };
+  const payload = {
+    model: model.id,
+    instructions: "You are a context summarization assistant.",
+    input: [{ role: "user", content: [{ type: "input_text", text: "Test summary request" }] }],
+  };
+  const request = { payload };
+  const result = await handlers.get("session_before_compact")(event, ctx);
+  assert.equal(result, undefined, notifications.join("\n"));
+  const injected = await handlers.get("before_provider_request")(request, ctx);
+  assert.deepEqual(injected.input, [checkpoint, ...payload.input]);
+  assert.equal(await handlers.get("session_before_compact")(event, ctx), undefined);
+  await handlers.get("session_compact_failed")({}, ctx);
+  assert.equal(await handlers.get("before_provider_request")(request, ctx), undefined);
 });

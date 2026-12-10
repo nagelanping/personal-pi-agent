@@ -119,8 +119,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 		await contextWindow.settingsChanged(settings);
 		await lifecycle.settingsChanged();
 	});
-	pi.on("session_shutdown", (event) => {
-		if (event.reason !== "reload" && event.reason !== "quit") return;
+	pi.on("session_shutdown", () => {
 		unregisterPromptPayloadAdapter();
 		unregisterModelToolPolicy();
 		fastMode.dispose();

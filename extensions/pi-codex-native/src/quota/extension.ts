@@ -130,7 +130,7 @@ export function registerQuotaManagement(pi: ExtensionAPI): {
 		reserve.modelSelected(ctx);
 	});
 	pi.on("before_agent_start", async (_event, ctx) => {
-		await reserve.beforeTurn(ctx);
+		if (getCodexNativeSettings(ctx.sessionManager.getSessionId()).lunaReserve) await reserve.beforeTurn(ctx);
 	});
 	pi.on("agent_end", async (_event, ctx) => {
 		if (getCodexNativeSettings(ctx.sessionManager.getSessionId()).lunaReserve) await reserve.settled(ctx);

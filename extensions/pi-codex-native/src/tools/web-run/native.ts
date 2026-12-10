@@ -17,8 +17,10 @@ export function boundedWebRunDiagnostic(value: string): string {
 
 export function runWebRunBinary(binary: string, input: WebRunParameters, signal?: AbortSignal): Promise<string> {
 	return new Promise((resolve, reject) => {
+		const request = JSON.stringify(input);
 		const child = spawn(binary, ["-"], { stdio: ["pipe", "pipe", "pipe"], signal });
 		let stdout = "";
+		let stdoutBytes = 0;
 		let stderr = "";
 		let settled = false;
 		const finish = (callback: () => void) => {
@@ -30,7 +32,9 @@ export function runWebRunBinary(binary: string, input: WebRunParameters, signal?
 		child.stdout.setEncoding("utf8");
 		child.stderr.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => {
-			if (Buffer.byteLength(stdout) + Buffer.byteLength(chunk) > MAX_STDOUT_BYTES) {
+			if (settled) return;
+			stdoutBytes += Buffer.byteLength(chunk);
+			if (stdoutBytes > MAX_STDOUT_BYTES) {
 				child.kill();
 				finish(() => reject(new Error(`web_run stdout exceeded ${MAX_STDOUT_BYTES} bytes`)));
 			} else stdout += chunk;
@@ -50,6 +54,6 @@ export function runWebRunBinary(binary: string, input: WebRunParameters, signal?
 			child.kill();
 			finish(() => reject(error));
 		});
-		child.stdin.end(JSON.stringify(input));
+		child.stdin.end(request);
 	});
 }

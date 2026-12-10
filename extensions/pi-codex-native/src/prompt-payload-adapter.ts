@@ -74,16 +74,20 @@ function messageContent(item: unknown): string | undefined {
 	return typeof record?.content === "string" ? record.content : undefined;
 }
 
-function replaceBasePrompt(items: unknown[], role: string, prompt: string): unknown[] {
-	let replaced = false;
-	return items.map((item) => {
+function basePromptIndex(items: unknown[]): number {
+	return items.findIndex((item) => {
 		const record = payloadRecord(item);
-		if (!replaced && record?.role === role && typeof record.content === "string") {
-			replaced = true;
-			return { ...record, content: prompt };
-		}
-		return item;
+		return (
+			typeof record?.content === "string" &&
+			(record.role === "system" || (record.role === "developer" && !isManagedDeveloperMessage(record.content)))
+		);
 	});
+}
+
+function replaceBasePrompt(items: unknown[], prompt: string): unknown[] {
+	const index = basePromptIndex(items);
+	if (index < 0) return [{ role: "system", content: prompt }, ...items];
+	return items.map((item, i) => (i === index ? { ...payloadRecord(item), content: prompt } : item));
 }
 
 function chatAdapter(provider: string): SystemPromptPayloadAdapter {
@@ -93,21 +97,12 @@ function chatAdapter(provider: string): SystemPromptPayloadAdapter {
 		readSystemPrompt(payload) {
 			const messages = payloadRecord(payload)?.messages;
 			if (!Array.isArray(messages)) return undefined;
-			const system = messages.find((item) => {
-				const role = payloadRecord(item)?.role;
-				return role === "system" || role === "developer";
-			});
-			return messageContent(system);
+			return messageContent(messages[basePromptIndex(messages)]);
 		},
 		replaceSystemPrompt(payload, systemPrompt) {
 			const record = payloadRecord(payload);
 			if (!record || !Array.isArray(record.messages)) return payload;
-			const messages = replaceBasePrompt(record.messages, "system", systemPrompt);
-			if (
-				messages.some((item) => payloadRecord(item)?.role === "system" && payloadRecord(item)?.content === systemPrompt)
-			)
-				return { ...record, messages };
-			return { ...record, messages: [{ role: "system", content: systemPrompt }, ...messages] };
+			return { ...record, messages: replaceBasePrompt(record.messages, systemPrompt) };
 		},
 		replaceDeveloperMessages(payload, messages) {
 			const record = payloadRecord(payload);
@@ -135,23 +130,14 @@ function responsesAdapter(provider: string): SystemPromptPayloadAdapter {
 		readSystemPrompt(payload) {
 			const record = payloadRecord(payload);
 			if (typeof record?.instructions === "string") return record.instructions;
-			const system = Array.isArray(record?.input)
-				? record.input.find((item) => {
-						const role = payloadRecord(item)?.role;
-						return role === "system" || role === "developer";
-					})
-				: undefined;
-			return messageContent(system);
+			return Array.isArray(record?.input) ? messageContent(record.input[basePromptIndex(record.input)]) : undefined;
 		},
 		replaceSystemPrompt(payload, systemPrompt) {
 			const record = payloadRecord(payload);
 			if (!record) return payload;
 			if ("instructions" in record) return { ...record, instructions: systemPrompt };
 			if (!Array.isArray(record.input)) return payload;
-			const input = replaceBasePrompt(record.input, "system", systemPrompt);
-			if (input.some((item) => payloadRecord(item)?.role === "system" && payloadRecord(item)?.content === systemPrompt))
-				return { ...record, input };
-			return { ...record, input: [{ role: "system", content: systemPrompt }, ...input] };
+			return { ...record, input: replaceBasePrompt(record.input, systemPrompt) };
 		},
 		replaceDeveloperMessages(payload, messages) {
 			const record = payloadRecord(payload);

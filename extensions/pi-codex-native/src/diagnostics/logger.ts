@@ -153,7 +153,9 @@ export async function createCodexDiagnosticsLog(options: {
 		record(event) {
 			if (failed || closed) return;
 			pending = pending
-				.then(() => handle.appendFile(formatEvent(event), "utf8"))
+				.then(() => {
+					if (!failed) return handle.appendFile(formatEvent(event), "utf8");
+				})
 				.catch((error: unknown) => {
 					failed = true;
 					try {

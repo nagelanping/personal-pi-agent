@@ -77,6 +77,7 @@ export class CodexQuotaClient {
 			method: body ? "POST" : "GET",
 			headers,
 			signal,
+			redirect: "error",
 			...(body ? { body } : {}),
 		});
 		if (!response.ok) throw new Error(`Codex ${body ? "reset" : "usage"} request failed (HTTP ${response.status})`);
@@ -91,7 +92,7 @@ export class CodexQuotaClient {
 				parseCodexRateLimitResetCreditsPayload(await this.read("rate-limit-reset-credits", headers, signal)) ??
 				result.resetCredits;
 		} catch {
-			signal.throwIfAborted();
+			ctx.signal?.throwIfAborted();
 		}
 		if (typeof claims.accountId === "string") result.accountId = claims.accountId;
 		return result;

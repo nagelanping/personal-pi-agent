@@ -468,8 +468,8 @@ async function notifyListeners(settings: Readonly<CodexNativeSettings>): Promise
 	}
 }
 
-export function getCodexNativeSettings(sessionId?: string): CodexNativeSettings {
-	const base = loadGlobalSettings();
+export function getCodexNativeSettings(sessionId?: string, agentDir?: string): CodexNativeSettings {
+	const base = loadGlobalSettings(agentDir);
 	const scoped = sessionId ? sessionOverrides.get(sessionId) : undefined;
 	if (!scoped) return { ...base };
 	return resolveRecord({ ...base, ...scoped });
@@ -491,13 +491,13 @@ export async function setCodexNativeSetting<K extends CodexNativeSettingKey>(
 		}
 		const current = sessionOverrides.get(options.sessionId) ?? {};
 		sessionOverrides.set(options.sessionId, { ...current, [key]: parsed.value });
-		await notifyListeners(getCodexNativeSettings(options.sessionId));
+		await notifyListeners(getCodexNativeSettings(options.sessionId, options.agentDir));
 		return { ok: true, value: parsed.value, scope };
 	}
 
 	const next = { ...loadGlobalSettings(options.agentDir), [key]: parsed.value };
 	writeGlobalSettings(next, options.agentDir);
-	await notifyListeners(getCodexNativeSettings(options.sessionId));
+	await notifyListeners(getCodexNativeSettings(options.sessionId, options.agentDir));
 	return { ok: true, value: parsed.value, scope };
 }
 
@@ -523,7 +523,7 @@ export async function resetCodexNativeSettings(
 		if (options.sessionId) sessionOverrides.delete(options.sessionId);
 		writeGlobalSettings({ ...DEFAULT_CODEX_NATIVE_SETTINGS }, options.agentDir);
 	}
-	const updated = getCodexNativeSettings(options.sessionId);
+	const updated = getCodexNativeSettings(options.sessionId, options.agentDir);
 	await notifyListeners(updated);
 	return updated;
 }

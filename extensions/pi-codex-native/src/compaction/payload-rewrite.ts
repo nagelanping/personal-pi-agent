@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { type SessionEntry, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, type SessionEntry } from "@earendil-works/pi-coding-agent";
 const AUTO_COMPACT_STOP_MESSAGE =
 	"The previous request exceeded the model context window. The conversation was compacted. Continue from the compacted context.";
 import type { ResponsesCompatibleRequestPayload } from "./runtime.ts";
@@ -263,10 +263,6 @@ export function filterNativeCompactionContextMessages(messages: readonly AgentMe
 	return messages.filter(isNativeCompactionContextMessage);
 }
 
-function toReplayAgentMessage(entry: SessionEntry): AgentMessage | undefined {
-	return filterNativeCompactionContextMessages(sessionEntryToContextMessages(entry))[0];
-}
-
 function isPromptEnvelopeItem(item: unknown): item is ResponsesInputMessageItem {
 	if (!isResponsesInputMessageItem(item)) return false;
 	if (isPreambleRole(item.role)) return true;
@@ -320,17 +316,13 @@ function extractFreshAuthoritativePreamble(
 	}
 }
 
-function collectReplayMessages(entries: readonly SessionEntry[]): AgentMessage[] {
-	const messages: AgentMessage[] = [];
-
-	for (const entry of entries) {
-		const message = toReplayAgentMessage(entry);
-		if (message) {
-			messages.push(message);
-		}
-	}
-
-	return messages;
+function projectedMessagesById(branchEntries: readonly SessionEntry[]): ReadonlyMap<string, AgentMessage[]> {
+	return new Map(
+		buildSessionProjection([...branchEntries]).entries.map(({ sourceEntry, messages }) => [
+			sourceEntry.id,
+			filterNativeCompactionContextMessages(messages),
+		]),
+	);
 }
 
 function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry): AgentMessage {
@@ -370,9 +362,12 @@ function findCompactionBoundaryIndex(entries: readonly SessionEntry[], compactio
 
 export function serializeLiveTailToResponsesInput<TApi extends Api>(args: {
 	model: Model<TApi>;
-	entries: readonly SessionEntry[];
+	branchEntries: readonly SessionEntry[];
+	boundaryIndex: number;
 }): ResponsesInputItem[] {
-	return serializeMessagesToResponsesInput(args.model, collectReplayMessages(args.entries));
+	const messages = projectedMessagesById(args.branchEntries);
+	const tail = args.branchEntries.slice(args.boundaryIndex + 1);
+	return serializeMessagesToResponsesInput(args.model, tail.flatMap((entry) => messages.get(entry.id) ?? []));
 }
 
 function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
@@ -389,11 +384,10 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		};
 	}
 
-	const firstKeptEntryIndex = findEntryIndexByIdBeforeBoundary(
-		args.branchEntries,
-		args.compactionEntry.firstKeptEntryId,
-		boundaryIndex,
-	);
+	const firstKeptEntryIndex =
+		args.compactionEntry.firstKeptEntryId === args.compactionEntry.id
+			? boundaryIndex
+			: findEntryIndexByIdBeforeBoundary(args.branchEntries, args.compactionEntry.firstKeptEntryId, boundaryIndex);
 	if (firstKeptEntryIndex === undefined) {
 		return {
 			ok: false,
@@ -427,8 +421,9 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 
 	const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
 	const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
-	const preCompactionKeptMessages = collectReplayMessages(preCompactionEntries);
-	const postCompactionTailMessages = collectReplayMessages(postCompactionEntries);
+	const projectedMessages = projectedMessagesById(args.branchEntries);
+	const preCompactionKeptMessages = preCompactionEntries.flatMap((entry) => projectedMessages.get(entry.id) ?? []);
+	const postCompactionTailMessages = postCompactionEntries.flatMap((entry) => projectedMessages.get(entry.id) ?? []);
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const serializedPiHistoryInput = serializeMessagesToResponsesInput(args.model, [
 		compactionSummaryMessage,

@@ -172,7 +172,12 @@ async function injectPendingFallback(
 	}
 	if (!isPiCompactionRequest(request)) return undefined;
 	const resolution = await resolveNativeCompactionEnvironment(ctx, hooks, request);
-	if (!resolution.ok || !matchesRuntime(pending, resolution.runtime)) return undefined;
+	if (
+		pendingFallbacks.get(ctx.sessionManager) !== pending ||
+		!resolution.ok ||
+		!matchesRuntime(pending, resolution.runtime)
+	)
+		return undefined;
 
 	let insertAt = 0;
 	while (insertAt < request.input.length) {
@@ -261,7 +266,8 @@ function compactionInput(
 					...withoutStalePromptEnvelope(compactedWindow),
 					...serializeLiveTailToResponsesInput({
 						model: runtime.currentModel,
-						entries: ctx.sessionManager.getBranch().slice(latest.index + 1),
+						branchEntries: ctx.sessionManager.getBranch(),
+						boundaryIndex: latest.index,
 					}),
 				],
 			},
@@ -553,6 +559,9 @@ export default function registerNativeCompaction(
 	pi.on("session_compact", (_event, ctx) => {
 		pendingFallbacks.delete(ctx.sessionManager);
 		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
+	});
+	pi.on("session_compact_failed", (_event, ctx) => {
+		pendingFallbacks.delete(ctx.sessionManager);
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
