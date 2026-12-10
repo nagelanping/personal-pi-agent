@@ -52,10 +52,7 @@ function formatSettingDisplayValue(key: CodexNativeSettingKey, value: CodexNativ
 	return String(value);
 }
 
-function buildSettingItems(
-	settings: CodexNativeSettings,
-	onStringEdit: (key: CodexNativeSettingKey, value: string) => void,
-): SettingItem[] {
+function buildSettingItems(settings: CodexNativeSettings): SettingItem[] {
 	return CODEX_NATIVE_SETTING_KEYS.map((key) => {
 		const def = CODEX_NATIVE_SETTING_DEFINITIONS[key];
 		const currentValue = formatSettingDisplayValue(key, settings[key]);
@@ -119,7 +116,6 @@ function buildSettingItems(
 								errorMessage = validationError;
 								return;
 							}
-							onStringEdit(key, candidate);
 							done(candidate);
 							return;
 						}
@@ -149,7 +145,7 @@ async function openSettingsPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext)
 
 	await ctx.ui.custom<void>((tui, theme, _keys, done) => {
 		const settings = getCodexNativeSettings(sessionId);
-		const items = buildSettingItems(settings, applyChange);
+		const items = buildSettingItems(settings);
 		const list = new SettingsList(
 			items,
 			Math.min(12, items.length),

@@ -91,8 +91,6 @@ export function registerAutoReasoning(pi: ExtensionAPI): void {
 		refresh(ctx);
 		begin(ctx);
 	});
-	pi.on("agent_end", (_event, ctx) => settle(ctx));
-	pi.on("session_shutdown", (_event, ctx) => {
-		settle(ctx);
-	});
+	pi.on("agent_settled", (_event, ctx) => settle(ctx));
+	pi.on("session_shutdown", (_event, ctx) => settle(ctx));
 }
