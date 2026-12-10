@@ -1,0 +1,2 @@
+# compact-cache is loaded through settings.packages after payload rewriters.
+/compact-cache/

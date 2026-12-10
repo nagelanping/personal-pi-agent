@@ -63,12 +63,16 @@ export function log(fields: Record<string, unknown>): void {
   }
 }
 
+// Older snapshots may contain the payload from before other extensions rewrote it.
+const SNAPSHOT_VERSION = 1;
+
 const snapFile = (key: string): string =>
   join(SNAP_DIR, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
 
 export function persist(key: string, snap: Snapshot): void {
   try {
     const body = JSON.stringify({
+      version: SNAPSHOT_VERSION,
       at: snap.at,
       model: snap.model,
       thinking: snap.thinking,
@@ -97,8 +101,12 @@ export function loadSnap(key: string): Snapshot | undefined {
   try {
     const raw = JSON.parse(
       readFileSync(snapFile(key), "utf8"),
-    ) as Partial<Snapshot>;
-    if (!isRecord(raw.payload) || typeof raw.at !== "number") return undefined;
+    ) as Partial<Snapshot> & { version?: number };
+    if (
+      raw.version !== SNAPSHOT_VERSION ||
+      !isRecord(raw.payload) ||
+      typeof raw.at !== "number"
+    ) return undefined;
     const model = String(raw.model ?? "");
     // The filename replaces `/` and `|` with `_`, so two keys can land on the same file.
     // Refuse a snapshot that belongs to a different model instead of replaying it.

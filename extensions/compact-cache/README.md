@@ -9,9 +9,24 @@
 
 本文按本机 Pi 1.9.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
 
-## 目录结构
+## 加载配置
 
-Pi 1.9.0 通过 `extensions/*/index.ts` 自动发现并支持 `/reload`（无需 `package.json` 或第三方依赖）：
+在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/compact-cache/index.ts"`，使快照采集晚于 `pi-cache-optimizer` 等改写 payload 的扩展。`extensions/.ignore` 将 `compact-cache` 排除出自动发现，以免 Pi 先加载自动发现的入口。配置生效后可用 `/reload` 重载。
+
+### 子代理继承
+
+本机使用 `@gotgenes/pi-subagents` 26.0.2。该版本默认从原始分支继承历史；[本地补丁](compat/pi-subagents-26.0.2.patch) 改为从 Pi 的会话投影读取用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。后台子代理通知仍作为折叠边界，避免吞掉尚未领取的结果提示。
+
+从 `~/.pi/agent` 在未修改的 26.0.2 安装上应用补丁：
+
+```sh
+git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
+  extensions/compact-cache/compat/pi-subagents-26.0.2.patch
+```
+
+重装同一版本后需重新应用。升级到其他版本前，先验证其 `inherit_context` 行为，不直接套用补丁。
+
+## 目录结构
 
 | 文件 | 职责 |
 | --- | --- |
@@ -105,7 +120,7 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 
 快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
 
-默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{at, model, thinking, payload}`，避免每次请求同步序列化大 payload。超过 32M 字符不写，启动时清理 7 天未更新的文件。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；未重写的已有快照保留原权限。
+默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。无版本字段的旧快照可能采集于 payload 改写之前，不用于回放。超过 32M 字符不写，启动时清理 7 天未更新的文件。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。
 
 快照不收集请求头，追加摘要由模型注册表为本次请求解析鉴权与请求头。快照的 payload 仍含对话内容。本扩展的 `before_provider_request` 须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
 
@@ -152,4 +167,5 @@ native 保留两次尝试：
 COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
 PI_CACHE_RETENTION=long COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
 node --test extensions/compact-cache/tests/compact-cache-compat.test.mjs
+bun test extensions/compact-cache/tests/subagent-inheritance.test.ts
 ```

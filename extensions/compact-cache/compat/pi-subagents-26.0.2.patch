@@ -1,0 +1,106 @@
+--- a/src/session/context.ts
++++ b/src/session/context.ts
+@@ -1,4 +1 @@
+-/**
+- * context.ts — Extract parent conversation context for subagent inheritance.
+- */
+-
++/** Build the text that a child receives when inherit_context is enabled. */
+@@ -6 +3 @@
+-import type { SessionContext } from "#src/types";
++import type { SessionContext, SessionMessage } from "#src/types";
+@@ -8,11 +5 @@
+-/**
+- * Minimal structural types for session branch entries consumed by buildParentContext.
+- * `getBranch()` returns `unknown[]` in SessionContext (ISP), so we cast to these
+- * local shapes instead of coupling to the SDK's SessionEntry type.
+- */
+-type MessageEntry = {
+-  type: "message";
+-  message: { role: string; content: string | { type: string }[] };
+-};
+-type CompactionEntry = { type: "compaction"; summary?: string };
+-type BranchEntry = MessageEntry | CompactionEntry | { type: string };
++const MAX_HISTORY_CHARS = 24_000;
+@@ -20 +6,0 @@
+-/** Type predicate: narrow an unknown content block to TextContent. */
+@@ -25 +10,0 @@
+-/** Extract text from a message content block array. */
+@@ -27,14 +12 @@
+-  return content
+-    .filter(isTextContent)
+-    .map((c) => c.text)
+-    .join("\n");
+-}
+-
+-/** Format a message entry (user/assistant); returns undefined for roles to skip. */
+-function formatMessageEntry(entry: MessageEntry): string | undefined {
+-  const msg = entry.message;
+-  const text = typeof msg.content === "string" ? msg.content : extractText(msg.content);
+-  if (!text.trim()) return undefined;
+-  if (msg.role === "user") return `[User]: ${text.trim()}`;
+-  if (msg.role === "assistant") return `[Assistant]: ${text.trim()}`;
+-  return undefined; // skip toolResult and other roles
++  return content.filter(isTextContent).map((c) => c.text).join("\n");
+@@ -43,9 +15,7 @@
+-/** Format a compaction entry; returns undefined when no summary is present. */
+-function formatCompactionEntry(entry: CompactionEntry): string | undefined {
+-  return entry.summary ? `[Summary]: ${entry.summary}` : undefined;
+-}
+-
+-/** Dispatch a branch entry to the appropriate formatter. */
+-function formatBranchEntry(entry: BranchEntry): string | undefined {
+-  if (entry.type === "message") return formatMessageEntry(entry as MessageEntry);
+-  if (entry.type === "compaction") return formatCompactionEntry(entry as CompactionEntry);
++function formatMessage(message: SessionMessage): string | undefined {
++  if (message.role === "compactionSummary") {
++    return message.summary ? `[Summary]: ${message.summary}` : undefined;
++  }
++  if (message.role !== "user" && message.role !== "assistant") return undefined;
++  const text = typeof message.content === "string" ? message.content : extractText(message.content);
++  if (text.trim()) return `[${message.role === "user" ? "User" : "Assistant"}]: ${text.trim()}`;
+@@ -55,5 +24,0 @@
+-/**
+- * Build a text representation of the parent conversation context.
+- * Used when inherit_context is true to give the subagent visibility
+- * into what has been discussed/done so far.
+- */
+@@ -61,8 +26,16 @@
+-  const entries = ctx.sessionManager.getBranch();
+-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- getBranch() may return undefined at runtime despite its type
+-  if (!entries || entries.length === 0) return "";
+-
+-  const parts = (entries as BranchEntry[])
+-    .map(formatBranchEntry)
+-    .filter((p): p is string => p !== undefined);
+-
++  const { messages } = ctx.sessionManager.buildSessionProjection();
++  const parts: string[] = [];
++  let remaining = MAX_HISTORY_CHARS;
++  let truncated = false;
++  for (let i = messages.length - 1; i >= 0; i--) {
++    const part = formatMessage(messages[i]);
++    if (!part) continue;
++    const available = remaining - (parts.length ? 2 : 0);
++    if (part.length > available) {
++      truncated = true;
++      if (available > 0) parts.push(part.slice(-available).replace(/^[\uDC00-\uDFFF]/, ""));
++      break;
++    }
++    parts.push(part);
++    remaining = available - part.length;
++  }
+@@ -70 +43 @@
+-
++  const history = parts.reverse().join("\n\n");
+@@ -72 +45 @@
+-The following is the conversation history from the parent session that spawned you.
++The following is conversation history from the parent session that spawned you.
+@@ -75 +48 @@
+-${parts.join("\n\n")}
++${truncated ? "[Earlier context omitted]\n\n" : ""}${history}
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -116 +116 @@
+-    getBranch(): unknown[];
++    buildSessionProjection(): { messages: readonly SessionMessage[] };

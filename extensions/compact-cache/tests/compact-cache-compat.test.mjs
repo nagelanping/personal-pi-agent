@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -34,11 +34,30 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     delete process.env.PI_CACHE_RETENTION;
     globalThis.fetch = () => { throw new Error("network forbidden"); };
     const { discoverAndLoadExtensions, loadExtensions } = await import(`${root}/dist/core/extensions/loader.js`);
+    const { ExtensionRunner } = await import(`${root}/dist/core/extensions/runner.js`);
+    const { DefaultPackageManager } = await import(`${root}/dist/core/package-manager.js`);
+    const { SettingsManager } = await import(`${root}/dist/core/settings-manager.js`);
     const { buildSessionProjection } = await import(`${root}/dist/core/session-manager.js`);
     const { prepareCompaction } = await import(`${root}/dist/core/compaction/compaction.js`);
     const extDir = fileURLToPath(new URL("..", import.meta.url));
     const path = fileURLToPath(new URL("../index.ts", import.meta.url));
     const configPath = fileURLToPath(new URL("../config.ts", import.meta.url));
+    const agentDir = fileURLToPath(new URL("../../../", import.meta.url));
+    const rewriterPath = join(temp, "rewriter.mjs");
+    writeFileSync(rewriterPath, `
+      export default (pi) => pi.on("before_provider_request", ({ payload }) =>
+        ({ ...payload, prompt_cache_key: "from-payload-rewriter" }));
+    `);
+    const settingsManager = SettingsManager.fromStorage({
+      withLock(scope, read) {
+        read(scope === "global" ? JSON.stringify({ packages: [rewriterPath, path] }) : "{}");
+      },
+    });
+    const resources = await new DefaultPackageManager({ cwd: temp, agentDir, settingsManager }).resolve();
+    const orderedPaths = resources.extensions.filter(e => e.enabled && [rewriterPath, path].includes(e.path));
+    assert.deepEqual(orderedPaths.map(e => [e.path, e.metadata.origin]), [
+      [rewriterPath, "package"], [path, "package"],
+    ]);
     const configuredNative =
       readFileSync(configPath, "utf8").match(/^\s*(?:export\s+)?const\s+NATIVE_SUMMARY_MODEL\s*=\s*"([^"]*)"/m)?.[1] ?? "";
     const slash = configuredNative.indexOf("/");
@@ -50,10 +69,11 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.deepEqual(discovered.errors, []);
     assert.equal(discovered.extensions.length, 1);
     assert.equal(discovered.extensions[0].resolvedPath, path);
-    const loaded = await loadExtensions([path], temp);
+    const loaded = await loadExtensions(orderedPaths.map(e => e.path), temp);
     assert.deepEqual(loaded.errors, []);
-    assert.equal(loaded.extensions.length, 1);
-    const handlers = loaded.extensions[0].handlers;
+    assert.equal(loaded.extensions.length, 2);
+    const compactCache = loaded.extensions[1];
+    const handlers = compactCache.handlers;
     const call = async (name, event, ctx) => {
       let result;
       for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
@@ -163,8 +183,11 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.equal(calls.length, 2);
     await call("session_compact_failed", { reason: "manual", aborted: false, fromExtension: true, willRetry: false }, ctx);
     abortedResponse = false;
-    const payload = { messages: [{ role: "user", content: "cached request" }], max_tokens: 5000 };
-    await call("before_provider_request", { payload }, ctx);
+    const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, temp, ctx.sessionManager, registry);
+    runner.createContext = () => ctx;
+    const initialPayload = { messages: [{ role: "user", content: "cached request" }], max_tokens: 5000 };
+    const payload = await runner.emitBeforeProviderRequest(initialPayload);
+    assert.deepEqual(payload, { ...initialPayload, prompt_cache_key: "from-payload-rewriter" });
     await call("after_provider_response", { status: 200, headers: {} }, ctx);
     // A request that ended without a successful HTTP response must stay unconfirmed.
     await call("before_provider_headers", { headers: { "x-mock": "unfinished" } }, ctx);
@@ -284,6 +307,14 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.equal(calls[0].options.cacheRetention, "short", "same-session resume replays persisted payload");
     await call("session_shutdown", { reason: "quit" }, ctx);
     append = false;
+    const { version, ...legacySnapshot } = savedSnapshot;
+    assert.equal(version, 1);
+    writeFileSync(snapshotPath, JSON.stringify(legacySnapshot));
+    await call("session_start", { reason: "resume" }, ctx);
+    calls.length = 0;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "legacy pre-rewrite snapshot is ignored");
     // Missing-directory Fork uses resume; neither path may inherit the parent's snapshot.
     for (const reason of ["fork", "resume"]) {
       const forkCtx = {
@@ -300,8 +331,8 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     }
 
     // ── Incremental context folding & recall integration ──
-    const tools = loaded.extensions[0].tools;
-    const commands = loaded.extensions[0].commands;
+    const tools = compactCache.tools;
+    const commands = compactCache.commands;
     assert.ok(tools.has("context_status"), "context_status tool registered");
     assert.ok(tools.has("fold_context"), "fold_context tool registered");
     assert.ok(tools.has("recall_context"), "recall_context tool registered");
@@ -750,7 +781,7 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       assert.ok(!codexRecallRes.isError);
       assert.match(codexRecallRes.content[0].text, /root cause was X/);
 
-      const foldCommand = loaded.extensions[0].commands.get("fold");
+      const foldCommand = compactCache.commands.get("fold");
       assert.ok(foldCommand);
       await foldCommand.handler("", codexFoldCtx);
       assert.equal(codexNotifications.length, 1);
