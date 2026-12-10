@@ -55,6 +55,7 @@ export function parsePatch(input: string): Hunk[] {
   const finish = (index: number) => {
     if (current?.kind !== "update") return;
     const last = current.chunks.at(-1);
+    if (!last && current.movePath !== undefined) return;
     if (!last || (!last.oldLines.length && !last.newLines.length))
       fail(
         index,
@@ -63,8 +64,8 @@ export function parsePatch(input: string): Hunk[] {
   };
   for (let index = 1; index < lines.length - 1; index++) {
     const line = lines[index]!;
-    const marker = current?.kind === "update" ? line.trimEnd() : line.trim();
-    const header = /^\*\*\* (Add|Delete|Update) File: (.+)$/.exec(marker);
+    const directive = current?.kind === "update" ? line : line.trimStart();
+    const header = /^\*\*\* (Add|Delete|Update) File: (.+)$/.exec(directive);
     if (header) {
       finish(index);
       const path = header[2]!;
@@ -89,6 +90,7 @@ export function parsePatch(input: string): Hunk[] {
     }
     if (hunk.kind === "delete")
       fail(index, "Unexpected text after Delete File.");
+    const marker = line.trimEnd();
     let chunk = hunk.chunks.at(-1);
     if (chunk?.eof) {
       if (marker === "") continue;
@@ -98,9 +100,9 @@ export function parsePatch(input: string): Hunk[] {
     if (
       !chunk &&
       hunk.movePath === undefined &&
-      marker.startsWith("*** Move to: ")
+      line.startsWith("*** Move to: ")
     ) {
-      hunk.movePath = marker.slice("*** Move to: ".length);
+      hunk.movePath = line.slice("*** Move to: ".length);
       if (!hunk.movePath || hunk.movePath.includes("\0"))
         fail(index, "Invalid Move path.");
       continue;

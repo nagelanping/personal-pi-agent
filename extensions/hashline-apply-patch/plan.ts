@@ -68,7 +68,9 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
         ? undefined
         : hunk.kind === "add"
           ? hunk.contents
-          : applyChunks(source.raw!, source.logicalPath, hunk.chunks);
+          : hunk.chunks.length === 0
+            ? source.raw
+            : applyChunks(source.raw!, source.logicalPath, hunk.chunks);
     if (contents?.includes("\0"))
       throw new Error("Patch contents cannot contain NUL bytes.");
     if (

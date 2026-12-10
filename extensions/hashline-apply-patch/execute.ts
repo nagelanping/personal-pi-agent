@@ -195,8 +195,8 @@ export async function executePatch(
           if (process.platform === "win32" && change.source.info)
             await access(change.source.path, constants.W_OK);
         }
-        if (change.contents !== undefined) {
-          const target = change.destination ?? change.source;
+        const target = change.destination ?? change.source;
+        if (change.contents !== undefined && change.contents !== target.raw) {
           if (target.raw !== undefined && target.info !== undefined)
             await access(target.path, constants.W_OK);
           await checkWritableParent(target.path);

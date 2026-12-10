@@ -675,6 +675,56 @@ test("@file is a literal path distinct from file for Add, Update, Move, Delete a
   expect(await h.get("file")).toBe("untouched\n");
 });
 
+unixTest("patch paths preserve spaces at both ends of filenames", async () => {
+  const h = await harness();
+  const source = " draft notes.txt ";
+  const target = " final notes.txt ";
+  await h.patch(`*** Add File: ${source}\n+draft`);
+  expect(await h.get(source)).toBe("draft\n");
+  await h.patch(`*** Update File: ${source}\n@@\n-draft\n+reviewed`);
+  expect(await h.get(source)).toBe("reviewed\n");
+  await h.patch(`*** Update File: ${source}\n*** Move to: ${target}\n@@\n-reviewed\n+final`);
+  expect(await h.get(target)).toBe("final\n");
+  await h.patch(`*** Delete File: ${target}`);
+  expect(await readdir(h.cwd)).toEqual([]);
+});
+
+test("Move without content changes preserves exact bytes and source undo", async () => {
+  const h = await harness();
+  const original = Buffer.from("\uFEFFfirst\r\nsecond\nlast");
+  const source = join(h.cwd, "notes.txt");
+  const target = join(h.cwd, "moved.txt");
+  await writeFile(source, original);
+  await h.patch("*** Update File: notes.txt\n*** Move to: moved.txt");
+  expect(await readFile(target)).toEqual(original);
+  await expect(lstat(source)).rejects.toMatchObject({ code: "ENOENT" });
+  expect((await h.undo("notes.txt")).isError).not.toBe(true);
+  expect(await readFile(source)).toEqual(original);
+});
+
+unixTest("identical contents need no target write permission", async () => {
+  const h = await harness();
+  const dir = join(h.cwd, "archive");
+  await mkdir(dir);
+  const target = "archive/notes.txt";
+  await h.put(target, "saved\n");
+  await h.put("notes.txt", "draft\n");
+  await chmod(join(h.cwd, target), 0o444);
+  await chmod(dir, 0o555);
+  try {
+    const before = await lstat(join(h.cwd, target));
+    await h.patch(`*** Add File: ${target}\n+saved`);
+    await h.patch(`*** Update File: notes.txt\n*** Move to: ${target}\n@@\n-draft\n+saved`);
+    const after = await lstat(join(h.cwd, target));
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(await h.get(target)).toBe("saved\n");
+    await expect(lstat(join(h.cwd, "notes.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await chmod(dir, 0o755);
+  }
+});
+
 test("empty Add creates an empty file with no undo", async () => {
   const h = await harness();
   const result = await h.patch("*** Add File: empty.txt");
