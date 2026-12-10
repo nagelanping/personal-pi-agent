@@ -64,7 +64,7 @@ export function log(fields: Record<string, unknown>): void {
 }
 
 // Older snapshots may contain the payload from before other extensions rewrote it.
-const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_VERSION = 2;
 
 const snapFile = (key: string): string =>
   join(SNAP_DIR, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
@@ -300,6 +300,10 @@ const STRUCTURAL_KEYS = new Set([
   "instructions",
 ]);
 
+// The fresh summary payload has not passed through the optimizer. Preserve its
+// accepted cache policy, including fields it deliberately removed.
+const CACHE_POLICY_KEYS = new Set(["prompt_cache_key", "prompt_cache_retention"]);
+
 /**
  * Snapshot body must match the new prefix, allowing cache-marker text wrapping. Keeps the
  * snapshot prefix and appends the new tail, or throws a marked error (onPayload turns it into stopReason "error").
@@ -352,12 +356,10 @@ export function replay(
     merged.inferenceConfig = inferenceConfig;
   }
   if (!takeParamsFromNext) return merged;
-  // Parameters (thinking, temperature, ...) do not participate in the cache prefix, so the
-  // new payload wins there while `tools`/`system`/`messages` stay byte-identical.
   for (const name of Object.keys(merged))
-    if (!STRUCTURAL_KEYS.has(name)) delete merged[name];
+    if (!STRUCTURAL_KEYS.has(name) && !CACHE_POLICY_KEYS.has(name)) delete merged[name];
   for (const [name, value] of Object.entries(nextPayload))
-    if (!STRUCTURAL_KEYS.has(name)) merged[name] = value;
+    if (!STRUCTURAL_KEYS.has(name) && !CACHE_POLICY_KEYS.has(name)) merged[name] = value;
   return merged;
 }
 

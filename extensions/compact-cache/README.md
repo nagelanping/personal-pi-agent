@@ -11,7 +11,7 @@
 
 ## 加载配置
 
-在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/compact-cache/index.ts"`，使快照采集晚于 `pi-cache-optimizer` 等改写 payload 的扩展。`extensions/.ignore` 将 `compact-cache` 排除出自动发现，以免 Pi 先加载自动发现的入口。配置生效后可用 `/reload` 重载。
+Pi 可以自动发现 `compact-cache`。同时使用 `pi-cache-optimizer` 时，在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/compact-cache/index.ts"`，使快照采集排在优化器之后。不要用 `-e` 重复加载该入口。若启动时定位到优化器排在采集器之后，扩展会报错并停用快照采集和回放，折叠、召回和原生压缩仍可用。修改配置后执行 `/reload`。
 
 ### 子代理继承
 
@@ -24,7 +24,7 @@ git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
   extensions/compact-cache/compat/pi-subagents-26.0.2.patch
 ```
 
-`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 npm 版 `pi-subagents` 26.0.2，`compact-cache` 会在会话启动时核对补丁，未检测到补丁时报告扩展错误，但不停止会话。缺少补丁时，应避免使用 `inherit_context`。重装同一版本后需重新应用补丁，再执行 `/reload`。其他版本不纳入此检查，升级时须重新验证其 `inherit_context` 行为。
+`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents` 26.0.2（通过 `packages` 或 `-e`），`compact-cache` 会在启动时检查补丁；即使工具白名单排除了 `subagent`，检查仍会运行。未检测到补丁时，Pi 报告扩展错误并继续启动。缺少补丁时，应避免使用 `inherit_context`。如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出传给上方 `git apply` 命令，并加上 `--reverse`，再应用当前补丁。重装同一版本后需重新应用补丁，再执行 `/reload`。其他版本不纳入检查，升级时须重新验证继承行为。
 
 ## 目录结构
 
@@ -120,7 +120,7 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 
 快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
 
-默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。无版本字段的旧快照可能采集于 payload 改写之前，不用于回放。超过 32M 字符不写，启动时清理 7 天未更新的文件。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。
+默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放 `version: 2` 的快照，避免复用可能在 payload 改写前采集的旧数据。超过 32M 字符不写，启动时清理 7 天未更新的文件。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。
 
 快照不收集请求头，追加摘要由模型注册表为本次请求解析鉴权与请求头。快照的 payload 仍含对话内容。本扩展的 `before_provider_request` 须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
 

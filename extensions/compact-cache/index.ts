@@ -101,6 +101,7 @@ export default function compactCache(pi: ExtensionAPI): void {
   /** Payloads seen but not yet confirmed by a 200: rejected requests are not usable replay candidates. */
   const candidates = new Map<string, Snapshot>();
   const dirty = new Set<string>();
+  let replayEnabled = false;
   let pending: Stat | undefined;
 
   const { clearPendingFolds } = registerFold(pi, {
@@ -135,6 +136,20 @@ export default function compactCache(pi: ExtensionAPI): void {
     clearPendingFolds();
     pruneSnaps();
     nativeChoice(ctx);
+    // Pi 1.9 exposes extension commands in the same order as request handlers.
+    const commands = pi.getCommands().filter((command) => command.source === "extension");
+    const optimizer = commands.findIndex((command) =>
+      /^cache-optimizer(?::\d+)?$/.test(command.name),
+    );
+    const fold = commands.findIndex((command) =>
+      /^fold(?::\d+)?$/.test(command.name) &&
+      /[/\\]compact-cache[/\\]index\.ts$/.test(command.sourceInfo?.path ?? ""),
+    );
+    replayEnabled = optimizer < 0 || (fold >= 0 && optimizer < fold);
+    if (!replayEnabled)
+      throw new Error(
+        "compact-cache: snapshot replay is disabled. Load compact-cache after pi-cache-optimizer in settings.packages and remove any early -e entry.",
+      );
   });
 
   // Branch and model switches need no cleanup: snapshots are keyed by model, and `replay`
@@ -184,7 +199,7 @@ export default function compactCache(pi: ExtensionAPI): void {
   });
 
   pi.on("before_provider_request", (e, ctx) => {
-    if (isNativeCodex(ctx.model)) return;
+    if (!replayEnabled || isNativeCodex(ctx.model)) return;
     const key = `${ctx.sessionManager.getSessionId()}|${modelKey(ctx.model)}`;
     // An ignored request can still have a response. Do not confirm a previous candidate.
     candidates.delete(key);
@@ -284,7 +299,7 @@ export default function compactCache(pi: ExtensionAPI): void {
         finalEffort = undefined;
       const differs = modelKey(target) !== modelKey(cur);
       const snapKey = `${ctx.sessionManager.getSessionId()}|${modelKey(cur)}`;
-      const snap = snaps.get(snapKey) ?? loadSnap(snapKey);
+      const snap = replayEnabled ? (snaps.get(snapKey) ?? loadSnap(snapKey)) : undefined;
       const ttl = ttlMs(cur);
       stat.limit =
         ttl === undefined

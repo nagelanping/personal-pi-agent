@@ -7,29 +7,40 @@ const PACKAGE_SOURCE = "npm:@gotgenes/pi-subagents";
 const PATCHED_VERSION = "26.0.2";
 // SHA-256 of src/session/context.ts after applying the patch in compat/.
 const PATCHED_CONTEXT_HASH =
-  "6093d8c27254efaac3d93a2ba94d404ec31dc762691b0c921ae4941d1399480e";
+  "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7";
 
 export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
   pi.on("session_start", () => {
-    const provider = pi.getAllTools().find(({ name, sourceInfo: { source } }) =>
-      name === "subagent" &&
-      (source === PACKAGE_SOURCE || source.startsWith(`${PACKAGE_SOURCE}@`)),
-    );
-    if (!provider) return;
+    // Commands remain registered even when the session restricts its tools.
+    for (const { name, source, sourceInfo } of pi.getCommands()) {
+      if (source !== "extension" || !/^subagents:settings(?::\d+)?$/.test(name) || !sourceInfo)
+        continue;
+      const declared = sourceInfo.source === PACKAGE_SOURCE ||
+        sourceInfo.source.startsWith(`${PACKAGE_SOURCE}@`);
+      if (!declared && sourceInfo.source !== "cli") continue;
 
-    const srcDir = dirname(provider.sourceInfo.path);
-    const manifest = join(srcDir, "..", "package.json");
-    const { version } = JSON.parse(readFileSync(manifest, "utf8"));
-    if (version !== PATCHED_VERSION) return;
+      const srcDir = dirname(sourceInfo.path);
+      let manifest: { name?: string; version?: string };
+      try {
+        manifest = JSON.parse(readFileSync(join(srcDir, "..", "package.json"), "utf8"));
+      } catch (error) {
+        // A CLI command with the same name may not belong to an npm package.
+        if (!declared && error instanceof Error && "code" in error && error.code === "ENOENT")
+          continue;
+        throw error;
+      }
+      if (manifest.name !== "@gotgenes/pi-subagents" || manifest.version !== PATCHED_VERSION)
+        continue;
 
-    const contextFile = join(srcDir, "session", "context.ts");
-    const hash = createHash("sha256").update(readFileSync(contextFile)).digest("hex");
-    if (hash !== PATCHED_CONTEXT_HASH) {
-      throw new Error(
-        `compact-cache: @gotgenes/pi-subagents ${version} context patch not detected. ` +
-        "Do not use inherit_context until the patch is applied and Pi reloaded. " +
-        "See extensions/compact-cache/README.md.",
-      );
+      const contextFile = join(srcDir, "session", "context.ts");
+      const hash = createHash("sha256").update(readFileSync(contextFile)).digest("hex");
+      if (hash !== PATCHED_CONTEXT_HASH) {
+        throw new Error(
+          `compact-cache: @gotgenes/pi-subagents ${manifest.version} context patch not detected. ` +
+          "Do not use inherit_context until the patch is applied and Pi reloaded. " +
+          "See extensions/compact-cache/README.md.",
+        );
+      }
     }
   });
 }

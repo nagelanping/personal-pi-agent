@@ -65,7 +65,7 @@
 - * Used when inherit_context is true to give the subagent visibility
 - * into what has been discussed/done so far.
 - */
-@@ -61,8 +26,16 @@
+@@ -61,8 +26,20 @@
 -  const entries = ctx.sessionManager.getBranch();
 -  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- getBranch() may return undefined at runtime despite its type
 -  if (!entries || entries.length === 0) return "";
@@ -84,19 +84,23 @@
 +    const available = remaining - (parts.length ? 2 : 0);
 +    if (part.length > available) {
 +      truncated = true;
-+      if (available > 0) parts.push(part.slice(-available).replace(/^[\uDC00-\uDFFF]/, ""));
++      const label = part.slice(0, part.indexOf("]: ") + 3);
++      const tailLength = available - label.length;
++      if (tailLength > 0) {
++        parts.push(label + part.slice(-tailLength).replace(/^[\uDC00-\uDFFF]/, ""));
++      }
 +      break;
 +    }
 +    parts.push(part);
 +    remaining = available - part.length;
 +  }
-@@ -70 +43 @@
+@@ -70 +47 @@
 -
 +  const history = parts.reverse().join("\n\n");
-@@ -72 +45 @@
+@@ -72 +49 @@
 -The following is the conversation history from the parent session that spawned you.
 +The following is conversation history from the parent session that spawned you.
-@@ -75 +48 @@
+@@ -75 +52 @@
 -${parts.join("\n\n")}
 +${truncated ? "[Earlier context omitted]\n\n" : ""}${history}
 --- a/src/types.ts

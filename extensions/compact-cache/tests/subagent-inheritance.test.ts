@@ -30,16 +30,21 @@ test("inheritance uses replacements, omissions and the active compaction boundar
 });
 
 test("inheritance bounds long history and retains recent text", () => {
-  const { add, inherit } = fixture();
+  const { add, inherit, sessionManager } = fixture();
   assert.equal(inherit(), "");
   add("never inherited");
-  add("😀".repeat(20_000));
+  sessionManager.appendMessage({
+    role: "assistant",
+    content: [{ type: "text", text: "😀".repeat(20_000) }],
+    timestamp: 0,
+  });
   add("latest message");
   const inherited = inherit();
   assert.match(inherited, /\[Earlier context omitted\]/);
   assert.match(inherited, /latest message/);
   assert.doesNotMatch(inherited, /never inherited/);
   const history = inherited.split("[Earlier context omitted]\n\n")[1].split("\n\n---\n")[0];
-  assert.ok(history.length <= 24_000);
+  assert.match(history, /^\[Assistant\]: 😀/);
+  assert.equal(history.length, 23_999, "the partial emoji at the cut is discarded");
   assert.equal(history, history.toWellFormed());
 });

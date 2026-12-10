@@ -45,8 +45,11 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     const agentDir = fileURLToPath(new URL("../../../", import.meta.url));
     const rewriterPath = join(temp, "rewriter.mjs");
     writeFileSync(rewriterPath, `
-      export default (pi) => pi.on("before_provider_request", ({ payload }) =>
-        ({ ...payload, prompt_cache_key: "from-payload-rewriter" }));
+      export default (pi) => {
+        pi.registerCommand("cache-optimizer", { handler: async () => {} });
+        pi.on("before_provider_request", ({ payload }) =>
+          ({ ...payload, prompt_cache_key: "from-payload-rewriter" }));
+      };
     `);
     const settingsManager = SettingsManager.fromStorage({
       withLock(scope, read) {
@@ -131,8 +134,12 @@ test("compact-cache compatibility with Pi 1.9", async () => {
           const replayed = options.onPayload({
             messages: [...payload.messages, { role: "user", content: "summary instruction" }],
             max_tokens: 1234,
+            prompt_cache_key: "unoptimized-key",
+            prompt_cache_retention: "24h",
           });
           assert.equal(replayed.max_tokens, 1234);
+          assert.equal(replayed.prompt_cache_key, "from-payload-rewriter");
+          assert.equal(Object.hasOwn(replayed, "prompt_cache_retention"), false);
           assert.deepEqual(replayed.messages.slice(0, payload.messages.length), payload.messages);
         } else {
           assert.equal(options.cacheRetention, "none");
@@ -159,6 +166,10 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     const extensionErrors = [];
     runner.onError(error => extensionErrors.push(error));
     const start = () => runner.emit({ type: "session_start", reason: "startup" });
+    const extensionCommands = runner.getRegisteredCommands().map(command => ({
+      name: command.invocationName, source: "extension", sourceInfo: command.sourceInfo,
+    }));
+    loaded.runtime.getCommands = () => extensionCommands;
     loaded.runtime.getAllTools = () => [];
     await start();
     assert.deepEqual(extensionErrors, [], "subagents is optional");
@@ -166,25 +177,30 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     const subagentsDir = join(temp, "subagents");
     const subagentContext = join(subagentsDir, "src", "session", "context.ts");
     mkdirSync(join(subagentsDir, "src", "session"), { recursive: true });
-    loaded.runtime.getAllTools = () => [{
-      name: "subagent",
-      sourceInfo: { source: "npm:@gotgenes/pi-subagents", path: join(subagentsDir, "src", "index.ts") },
-    }];
+    const subagentCommand = source => ({
+      name: "subagents:settings", source: "extension",
+      sourceInfo: { source, path: join(subagentsDir, "src", "index.ts") },
+    });
     const manifest = join(subagentsDir, "package.json");
-    writeFileSync(manifest, '{"version":"26.0.2"}');
+    const writeManifest = version =>
+      writeFileSync(manifest, JSON.stringify({ name: "@gotgenes/pi-subagents", version }));
+    writeManifest("26.0.2");
     writeFileSync(subagentContext, "unpatched context");
-    await start();
-    assert.match(extensionErrors.pop()?.error ?? "", /26\.0\.2 context patch not detected/);
+    for (const source of ["npm:@gotgenes/pi-subagents", "cli"]) {
+      loaded.runtime.getCommands = () => [...extensionCommands, subagentCommand(source)];
+      await start();
+      assert.match(extensionErrors.pop()?.error ?? "", /26\.0\.2 context patch not detected/);
+    }
     writeFileSync(subagentContext, readFileSync(join(
       agentDir, "npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts",
     )));
     await start();
     assert.deepEqual(extensionErrors, [], "patched source is accepted");
-    writeFileSync(manifest, '{"version":"99.0.0"}');
+    writeManifest("99.0.0");
     rmSync(subagentContext);
     await start();
     assert.deepEqual(extensionErrors, [], "other versions are not checked against the 26.0.2 patch");
-    loaded.runtime.getAllTools = () => [];
+    loaded.runtime.getCommands = () => extensionCommands;
     let result = await call("session_before_compact", event(), ctx);
     assert.ok(result?.compaction, JSON.stringify({ result, notifications }));
     assert.equal(calls.length, 1);
@@ -335,14 +351,6 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.equal(calls[0].options.cacheRetention, "short", "same-session resume replays persisted payload");
     await call("session_shutdown", { reason: "quit" }, ctx);
     append = false;
-    const { version, ...legacySnapshot } = savedSnapshot;
-    assert.equal(version, 1);
-    writeFileSync(snapshotPath, JSON.stringify(legacySnapshot));
-    await call("session_start", { reason: "resume" }, ctx);
-    calls.length = 0;
-    result = await call("session_before_compact", event("-c"), ctx);
-    assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "legacy pre-rewrite snapshot is ignored");
     // Missing-directory Fork uses resume; neither path may inherit the parent's snapshot.
     for (const reason of ["fork", "resume"]) {
       const forkCtx = {
@@ -356,6 +364,27 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       assert.equal(calls.length, 1);
       assert.equal(calls[0].options.cacheRetention, "none", `${reason} cannot replay parent snapshot`);
       await call("session_shutdown", { reason: "quit" }, forkCtx);
+    }
+    loaded.runtime.getCommands = () => [...extensionCommands].reverse();
+    await start();
+    assert.match(extensionErrors.pop()?.error ?? "", /snapshot replay is disabled/);
+    await call("before_provider_request", { payload: initialPayload }, ctx);
+    await call("after_provider_response", { status: 200, headers: {} }, ctx);
+    await call("agent_settled", {}, ctx);
+    assert.deepEqual(JSON.parse(readFileSync(snapshotPath, "utf8")), savedSnapshot);
+    calls.length = 0;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "misordered sessions cannot replay");
+    loaded.runtime.getCommands = () => extensionCommands;
+    assert.equal(savedSnapshot.version, 2);
+    for (const version of [undefined, 1]) {
+      writeFileSync(snapshotPath, JSON.stringify({ ...savedSnapshot, version }));
+      await call("session_start", { reason: "resume" }, ctx);
+      calls.length = 0;
+      result = await call("session_before_compact", event("-c"), ctx);
+      assert.ok(result?.compaction);
+      assert.equal(calls[0].options.cacheRetention, "none", "legacy snapshot is ignored");
     }
 
     // ── Incremental context folding & recall integration ──
