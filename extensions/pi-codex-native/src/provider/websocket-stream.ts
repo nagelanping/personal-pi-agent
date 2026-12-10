@@ -6,6 +6,7 @@ import {
 	assertSuccessfulCodexOutput,
 	assertSuccessfulCodexStatus,
 	mapCodexEvents,
+	observeCodexStreamEvents,
 	processMappedCodexResponsesStream,
 } from "./stream-events.ts";
 import type {
@@ -81,6 +82,7 @@ export async function processWebSocketStream<TApi extends Api>(
 	};
 
 	try {
+		options?.signal?.throwIfAborted();
 		if (diagnostics && recordDiagnostics) {
 			recordDiagnostics({
 				type: "request",
@@ -95,12 +97,18 @@ export async function processWebSocketStream<TApi extends Api>(
 				previousResponseId: Boolean(requestBody.previous_response_id),
 			});
 		}
-		socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
 		await processMappedCodexResponsesStream(
 			startWebSocketOutputOnFirstEvent(
 				mapCodexEvents(
-					parseWebSocket(socket, options?.signal, idleTimeoutMs, (value) => turnState?.capture(value)),
+					parseWebSocket(
+						socket,
+						options?.signal,
+						idleTimeoutMs,
+						(value) => turnState?.capture(value),
+						() => socket.send(JSON.stringify({ type: "response.create", ...requestBody })),
+					),
 					output,
+					observeCodexStreamEvents(options, model),
 				),
 				() => {
 					if (!streamStarted) {
@@ -166,6 +174,10 @@ export async function prewarmWebSocket(
 ): Promise<void> {
 	const recordDiagnostics = noThrowCodexDiagnosticsSink(diagnostics);
 	const websocketConnectTimeoutMs = normalizeTimeoutMs(options.websocketConnectTimeoutMs, "websocketConnectTimeoutMs");
+	const idleTimeoutMs = normalizeTimeoutMs(
+		options.timeoutMs ?? options.websocketConnectTimeoutMs ?? DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS,
+		"timeoutMs",
+	);
 	const { socket, entry, release, reused } = await acquireWebSocket(
 		url,
 		headers,
@@ -179,11 +191,8 @@ export async function prewarmWebSocket(
 	const responseItems: unknown[] = [];
 	let responseId: string | undefined;
 	let responseStatus: string | undefined;
-	const idleTimeoutMs = normalizeTimeoutMs(
-		options.timeoutMs ?? options.websocketConnectTimeoutMs ?? DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS,
-		"timeoutMs",
-	);
 	try {
+		options.signal?.throwIfAborted();
 		recordDiagnostics?.({
 			type: "request",
 			lane: "prewarm",
@@ -194,9 +203,14 @@ export async function prewarmWebSocket(
 			socketReused: reused,
 			previousResponseId: Boolean(body.previous_response_id),
 		});
-		socket.send(JSON.stringify({ type: "response.create", ...body, generate: false }));
 		for await (const event of mapCodexEvents(
-			parseWebSocket(socket, options.signal, idleTimeoutMs, (value) => turnState?.capturePrewarm(value)),
+			parseWebSocket(
+				socket,
+				options.signal,
+				idleTimeoutMs,
+				(value) => turnState?.capturePrewarm(value),
+				() => socket.send(JSON.stringify({ type: "response.create", ...body, generate: false })),
+			),
 		)) {
 			if (event.type === "response.created" && event.response?.id) responseId = event.response.id;
 			if (event.type === "response.output_item.done" && event.item) responseItems.push(event.item);
@@ -205,6 +219,7 @@ export async function prewarmWebSocket(
 				responseStatus = event.response?.status;
 			}
 		}
+		options.signal?.throwIfAborted();
 		assertSuccessfulCodexStatus(responseStatus);
 		if (entry && responseId) {
 			entry.continuation = { lastRequestBody: body, lastResponseId: responseId, lastResponseItems: responseItems };

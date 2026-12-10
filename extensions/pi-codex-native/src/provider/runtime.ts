@@ -143,6 +143,7 @@ export class CodexProviderRuntime {
 	private readonly now: () => number;
 	private readonly recoveryWindows = new Map<string, string>();
 	private readonly sessions = new Map<string, CodexRuntimeState>();
+	private readonly sessionControllers = new Map<string | undefined, AbortController>();
 	private readonly models: readonly CodexModel[] = getCodexModels();
 	private readonly listeners = new Set<CodexDiagnosticsSink>();
 	private readonly requestAuth = new Map<string, RetainedRequestAuth>();
@@ -229,6 +230,8 @@ export class CodexProviderRuntime {
 	shutdownSession(ctx: ExtensionContext): void {
 		const sessionId = sessionIdFor(ctx);
 		if (!sessionId) return;
+		this.sessionControllers.get(sessionId)?.abort();
+		this.sessionControllers.delete(sessionId);
 		this.cancelPrewarm(sessionId);
 		closeOpenAICodexWebSocketSessions(sessionId);
 		this.requestAuth.delete(sessionId);
@@ -242,6 +245,8 @@ export class CodexProviderRuntime {
 	shutdown(): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		for (const controller of this.sessionControllers.values()) controller.abort();
+		this.sessionControllers.clear();
 		for (const sessionId of this.prewarms.keys()) this.cancelPrewarm(sessionId);
 		this.prewarms.clear();
 		this.prewarmGenerations.clear();
@@ -324,8 +329,10 @@ export class CodexProviderRuntime {
 		options?: RuntimeApiStreamOptions,
 	): AssistantMessageEventStream {
 		const sessionId = options?.sessionId;
-		const state = sessionId ? this.ensureSession(sessionId) : undefined;
-		if (sessionId && options?.apiKey) {
+		const lifetimeSignal = this.sessionSignal(sessionId);
+		const signal = options?.signal ? AbortSignal.any([options.signal, lifetimeSignal]) : lifetimeSignal;
+		const state = sessionId && !signal.aborted ? this.ensureSession(sessionId) : undefined;
+		if (state && sessionId && options?.apiKey) {
 			this.requestAuth.set(sessionId, {
 				apiKey: options.apiKey,
 				...(options.headers ? { headers: options.headers } : {}),
@@ -375,6 +382,7 @@ export class CodexProviderRuntime {
 					},
 				);
 				const nextBody = await requestOptions?.onPayload?.(body, requestModel);
+				requestOptions?.signal?.throwIfAborted();
 				if (nextBody !== undefined) body = nextBody as ResponsesBody;
 				if (requestOptions?.canonicalCompaction) {
 					const entries = manager?.getBranch() ?? [];
@@ -421,7 +429,6 @@ export class CodexProviderRuntime {
 				if (sessionId) this.reasoningRequests.set(sessionId, reasoning.entries);
 				if (sessionId && persistent.added) this.recordPersistentContext?.(sessionId, persistent.added);
 				if (sessionId) this.persistentRequests.set(sessionId, persistent.state);
-				requestOptions?.signal?.throwIfAborted();
 				if (requestContext.tools?.some((tool) => tool.name === "new_context"))
 					verifyRecoveryRequest(sessionId, body.input ?? []);
 				if (!body.previous_response_id) {
@@ -459,11 +466,21 @@ export class CodexProviderRuntime {
 						}
 					: undefined,
 		};
-		return createCodexTransportStream(model, context, options, deps);
+		return createCodexTransportStream(model, context, { ...options, signal }, deps);
 	}
 
 	streamSimple(model: Model<Api>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 		return this.stream(model, context, options as RuntimeApiStreamOptions | undefined);
+	}
+
+	private sessionSignal(sessionId: string | undefined): AbortSignal {
+		if (this.stopped) return AbortSignal.abort();
+		let controller = this.sessionControllers.get(sessionId);
+		if (!controller) {
+			controller = new AbortController();
+			this.sessionControllers.set(sessionId, controller);
+		}
+		return controller.signal;
 	}
 
 	private ensureSession(sessionId: string): CodexRuntimeState {

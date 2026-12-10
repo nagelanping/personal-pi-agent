@@ -96,6 +96,16 @@ export function createSSEHeaderTimeout(timeoutMs: number): {
 	};
 }
 
+export function parseStreamEvent(data: string): StreamEventShape | undefined {
+	try {
+		const event: unknown = JSON.parse(data);
+		if (event !== null && typeof event === "object" && !Array.isArray(event)) return event as StreamEventShape;
+	} catch {
+		// Ignore malformed frames; the stream still needs a valid terminal event.
+	}
+	return undefined;
+}
+
 export async function* parseSSE(
 	response: Response,
 	signal?: AbortSignal,
@@ -135,14 +145,13 @@ export async function* parseSSE(
 			if (signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
-			if (done) break;
-
-			buffer += decoder.decode(value, { stream: true });
-			const trailingCarriageReturn = buffer.endsWith("\r");
+			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+			const trailingCarriageReturn = !done && buffer.endsWith("\r");
 			const complete = trailingCarriageReturn ? buffer.slice(0, -1) : buffer;
 			buffer = complete.replace(/\r\n/g, "\n").replace(/\r/g, "\n") + (trailingCarriageReturn ? "\r" : "");
 			let idx = buffer.indexOf("\n\n");
 			while (idx !== -1) {
+				signal?.throwIfAborted();
 				const chunk = buffer.slice(0, idx);
 				buffer = buffer.slice(idx + 2);
 				const dataLines = chunk
@@ -152,15 +161,13 @@ export async function* parseSSE(
 				if (dataLines.length > 0) {
 					const data = dataLines.join("\n").trim();
 					if (data && data !== "[DONE]") {
-						try {
-							yield JSON.parse(data) as StreamEventShape;
-						} catch {
-							// Codex ignores malformed individual events and keeps the live stream.
-						}
+						const event = parseStreamEvent(data);
+						if (event) yield event;
 					}
 				}
 				idx = buffer.indexOf("\n\n");
 			}
+			if (done) break;
 		}
 	} finally {
 		signal?.removeEventListener("abort", onAbort);

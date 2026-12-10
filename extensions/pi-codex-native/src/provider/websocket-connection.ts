@@ -257,7 +257,9 @@ export async function connectWebSocket(
 	connectTimeoutMs = DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS,
 	env?: ProviderEnv,
 ): Promise<WebSocketLike> {
+	signal?.throwIfAborted();
 	const WebSocketCtor = await getWebSocketConstructor(url, env);
+	signal?.throwIfAborted();
 	if (!WebSocketCtor) {
 		throw new Error("WebSocket transport is not available in this runtime");
 	}

@@ -1,5 +1,6 @@
 import type { StreamEventShape, WebSocketLike } from "./types.ts";
 import { DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS } from "./constants.ts";
+import { parseStreamEvent } from "./sse.ts";
 import {
 	extractWebSocketCloseError,
 	extractWebSocketError,
@@ -27,10 +28,12 @@ export async function* parseWebSocket(
 	signal: AbortSignal | undefined,
 	idleTimeoutMs?: number,
 	onTurnState?: (value: string) => void,
+	onReady?: () => void,
 ): AsyncIterable<StreamEventShape> {
 	const queue: StreamEventShape[] = [];
 	let pending: (() => void) | null = null;
 	let done = false;
+	let disposed = false;
 	let failed: Error | null = null;
 	let closeError: Error | null = null;
 	let sawCompletion = false;
@@ -52,16 +55,12 @@ export async function* parseWebSocket(
 		wake();
 		messageChain = messageChain
 			.then(async () => {
+				if (disposed || signal?.aborted || sawCompletion || idleTimedOut) return;
 				if (!event || typeof event !== "object" || !("data" in event)) return;
 				const text = await decodeWebSocketData((event as { data?: unknown | undefined }).data);
-				if (!text) return;
-				let parsed: StreamEventShape;
-				try {
-					parsed = JSON.parse(text) as StreamEventShape;
-				} catch {
-					// Codex ignores malformed individual events and keeps the live stream.
-					return;
-				}
+				if (!text || disposed || signal?.aborted || idleTimedOut) return;
+				const parsed = parseStreamEvent(text);
+				if (!parsed) return;
 				const turnState = extractCodexTurnStateFromWebSocketEvent(parsed);
 				if (turnState) onTurnState?.(turnState);
 				const type = typeof parsed.type === "string" ? parsed.type : "";
@@ -126,6 +125,8 @@ export async function* parseWebSocket(
 	signal?.addEventListener("abort", onAbort);
 
 	try {
+		signal?.throwIfAborted();
+		onReady?.();
 		while (true) {
 			if (signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -158,6 +159,7 @@ export async function* parseWebSocket(
 			throw new Error("WebSocket stream closed before response.completed");
 		}
 	} finally {
+		disposed = true;
 		if (socketErrorTimer) clearTimeout(socketErrorTimer);
 		socket.removeEventListener("message", onMessage);
 		socket.removeEventListener("error", onError);

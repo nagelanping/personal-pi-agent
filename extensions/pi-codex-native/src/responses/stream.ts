@@ -430,10 +430,10 @@ export async function processResponsesStream<TApi extends Api>(
 			} else if (item.type === "function_call") {
 				const state = outputStates.get(event.output_index);
 				const namespace = item.namespace;
-				const args =
-					state?.kind === "function_call" && state.block.partialJson
-						? parseStreamingJson(state.block.partialJson, partialParse)
-						: parseStreamingJson(item.arguments || "{}", partialParse);
+				const args = parseStreamingJson(
+					item.arguments || (state?.kind === "function_call" ? state.block.partialJson ?? "" : ""),
+					partialParse,
+				);
 				let toolCall: ToolCallBlock;
 				if (state?.kind === "function_call") {
 					state.block.arguments = args;
@@ -500,9 +500,6 @@ export async function processResponsesStream<TApi extends Api>(
 			const mappedStop = mapStopReason(response?.status, incompleteReason);
 			output.stopReason = mappedStop.stopReason;
 			if (mappedStop.errorMessage !== undefined) output.errorMessage = mappedStop.errorMessage;
-			if (output.content.some((block) => block.type === "toolCall") && output.stopReason === "stop") {
-				output.stopReason = "toolUse";
-			}
 		} else if (event.type === "error") {
 			const details = [event.code, event.message].filter(Boolean).join(": ");
 			throw new Error(details || "Unknown error");
@@ -518,6 +515,9 @@ export async function processResponsesStream<TApi extends Api>(
 					: "Unknown error (no error details in response)";
 			throw new Error(msg);
 		}
+	}
+	if (output.stopReason === "stop" && output.content.some((block) => block.type === "toolCall")) {
+		output.stopReason = "toolUse";
 	}
 }
 

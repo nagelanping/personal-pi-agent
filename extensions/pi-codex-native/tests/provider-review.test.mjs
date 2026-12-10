@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const piPackages = "/home/Si/.bun/install/global/node_modules/@earendil-works";
+const { createJiti } = await import(`${piPackages}/pi-coding-agent/dist/core/extensions/jiti-loader.js`);
+const load = createJiti(import.meta.url, {
+  fsCache: false,
+  alias: {
+    "@earendil-works/pi-ai/providers/all": `${piPackages}/pi-ai/dist/providers/all.js`,
+    "@earendil-works/pi-ai": `${piPackages}/pi-ai/dist/index.js`,
+    "@earendil-works/pi-coding-agent": `${piPackages}/pi-coding-agent/dist/index.js`,
+  },
+});
+const source = (path) => load.import(fileURLToPath(new URL(`../src/${path}.ts`, import.meta.url)));
+const { createCodexTransportStream } = await source("provider/transport-recovery");
+const { CodexProviderRuntime } = await source("provider/runtime");
+const { acquireWebSocket, closeOpenAICodexWebSocketSessions } = await source("provider/websocket-session-cache");
+const { parseSSE } = await source("provider/sse");
+const { openAIRequestAdapter } = await source("openai-request-adapter");
+
+const model = {
+  api: "openai-codex-responses", provider: "openai-codex", id: "gpt-5.4", name: "Codex test",
+  reasoning: true, input: ["text"], baseUrl: "https://codex.invalid", contextWindow: 10000, maxTokens: 1000,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
+const apiKey = `test.${Buffer.from(JSON.stringify({
+  "https://api.openai.com/auth": { chatgpt_account_id: "test-account" },
+})).toString("base64url")}.test`;
+const defaults = { apiKey, transport: "sse", maxRetries: 0 };
+const completed = { type: "response.done", response: { status: "completed", id: "resp_test" } };
+const encode = (event) => `data: ${JSON.stringify(event)}\n\n`;
+const toResponse = (...events) => new Response(events.map(encode).join(""));
+const run = (options) => createCodexTransportStream(model, { messages: [] }, { ...defaults, ...options }, {
+  prepareRequestBody: async () => ({ model: model.id, input: [] }),
+});
+const collect = async (events) => {
+  const collected = [];
+  for await (const event of events) collected.push(event);
+  return collected;
+};
+
+test("SSE cancellation still reaches the HTTP body after headers, including on non-2xx", { timeout: 2000 }, async () => {
+  for (const status of [200, 400]) {
+    const abort = new AbortController();
+    const hooked = Promise.withResolvers();
+    let requestSignal;
+    const stream = run({
+      signal: abort.signal,
+      fetch: async (_url, { signal }) => {
+        requestSignal = signal;
+        return new Response(new ReadableStream({
+          start(controller) {
+            signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+          },
+        }), { status });
+      },
+      onResponse(response) {
+        assert.equal(response.status, status);
+        hooked.resolve();
+      },
+    });
+    await hooked.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    abort.abort();
+    assert.equal(requestSignal.aborted, true);
+    assert.equal((await stream.result()).stopReason, "aborted");
+  }
+});
+
+test("response callback failure cancels the unread body without a resend", { timeout: 2000 }, async () => {
+  let requests = 0;
+  let cancelled = false;
+  const output = await run({
+    maxRetries: 1,
+    fetch: async () => {
+      requests++;
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+    },
+    onResponse() { throw new Error("response observer failed"); },
+  }).result();
+  assert.equal(output.stopReason, "error");
+  assert.match(output.errorMessage, /response observer failed/);
+  assert.equal(requests, 1);
+  assert.equal(cancelled, true);
+});
+
+test("raw SSE observer is awaited before normalization and also sees failures", { timeout: 2000 }, async () => {
+  const observed = [];
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const stream = run({
+    fetch: async () => toResponse(completed),
+    async onProviderStreamEvent(event, eventModel) {
+      assert.equal(eventModel, model);
+      observed.push(event.type);
+      pending.resolve();
+      await release.promise;
+    },
+  });
+  const iterator = stream[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).value.type, "start");
+  await pending.promise;
+  assert.deepEqual(observed, ["response.done"]);
+  release.resolve();
+  assert.equal((await iterator.next()).value.type, "done");
+  assert.equal((await iterator.next()).done, true);
+
+  const output = await run({
+    fetch: async () => toResponse({ type: "response.failed", response: { error: { code: "invalid_request", message: "test failure" } } }),
+    onProviderStreamEvent(event) { observed.push(event.type); },
+  }).result();
+  assert.equal(output.stopReason, "error");
+  assert.match(output.errorMessage, /test failure/);
+  assert.deepEqual(observed, ["response.done", "response.failed"]);
+});
+
+test("SSE skips malformed frames and reads the final CR-delimited event at EOF", async () => {
+  const chunks = ["data: null\r\n\r", "\ndata: [1]\r\rdata: not json\r\r", 'data: {"type":"response.done"}\r', "\r"];
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+      controller.close();
+    },
+  }));
+  assert.deepEqual(await collect(parseSSE(response)), [{ type: "response.done" }]);
+  assert.equal(response.body.locked, false);
+});
+
+test("completed tool args use the final item; unfinished tool calls do not set toolUse", async () => {
+  const call = { type: "function_call", id: "fc_test", call_id: "call_test", name: "read", arguments: "" };
+  const added = { type: "response.output_item.added", output_index: 0, item: call };
+  const delta = { type: "response.function_call_arguments.delta", output_index: 0, delta: '{"value":1}' };
+  const done = { type: "response.output_item.done", output_index: 0, item: { ...call, arguments: '{"value":2}' } };
+  const full = await run({ fetch: async () => toResponse(added, delta, done, completed) }).result();
+  assert.equal(full.stopReason, "toolUse");
+  assert.deepEqual(full.content[0].arguments, { value: 2 });
+  const unfinished = await run({ fetch: async () => toResponse(added, delta, completed) }).result();
+  assert.equal(unfinished.stopReason, "stop");
+  assert.deepEqual(unfinished.content, []);
+});
+
+test("session shutdown aborts an in-flight request before it can send after onPayload", { timeout: 2000 }, async () => {
+  const runtime = new CodexProviderRuntime();
+  const requested = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const sessionId = "provider-review-shutdown";
+  const stream = runtime.stream(model, { messages: [] }, {
+    ...defaults, sessionId,
+    async onPayload() { requested.resolve(); await resume.promise; },
+    fetch: async () => assert.fail("closed session must not send a request"),
+  });
+  await requested.promise;
+  runtime.shutdownSession({ sessionManager: { getSessionId: () => sessionId } });
+  resume.resolve();
+  assert.equal((await stream.result()).stopReason, "aborted");
+  assert.equal(runtime.getRuntimeState(sessionId), undefined);
+});
+
+test("simultaneous WebSocket handshakes retain only one socket for the route", { timeout: 2000 }, async (t) => {
+  const sockets = [];
+  const created = Promise.withResolvers();
+  class FakeSocket extends EventTarget {
+    readyState = 0;
+    constructor() {
+      super();
+      sockets.push(this);
+      if (sockets.length === 2) created.resolve();
+    }
+    open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
+    close() { this.readyState = 3; }
+  }
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const sessionId = "provider-review-handshake";
+  t.after(() => closeOpenAICodexWebSocketSessions(sessionId));
+  const acquire = () => acquireWebSocket("wss://codex.invalid", new Headers(), sessionId, "test", undefined, 1000, { NO_PROXY: "*" });
+  const first = acquire();
+  const second = acquire();
+  await created.promise;
+  for (const socket of sockets) socket.open();
+  const acquisitions = await Promise.all([first, second]);
+  assert.equal(acquisitions.filter((value) => value.entry).length, 1);
+  for (const value of acquisitions) value.release({ keep: true });
+  assert.equal(sockets.filter((socket) => socket.readyState === 1).length, 1);
+  const reused = await acquire();
+  assert.equal(reused.reused, true);
+  reused.release();
+});
+
+test("WebSocket listens before sending and observes the raw terminal frame", { timeout: 2000 }, async (t) => {
+  class FakeSocket extends EventTarget {
+    readyState = 0;
+    constructor() {
+      super();
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      });
+    }
+    send(data) {
+      assert.equal(JSON.parse(data).type, "response.create");
+      this.dispatchEvent(new MessageEvent("message", { data: "null" }));
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(completed) }));
+    }
+    close() { this.readyState = 3; }
+  }
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const options = {
+    transport: "websocket", timeoutMs: 100, env: { NO_PROXY: "*" },
+    fetch: async () => assert.fail("unexpected SSE fallback"),
+  };
+  const observed = [];
+  const events = await collect(run({
+    ...options,
+    onProviderStreamEvent(event) { observed.push(event); },
+  }));
+  assert.deepEqual(observed, [completed]);
+  assert.deepEqual(events.map((event) => event.type), ["start", "done"]);
+
+  let calls = 0;
+  const failure = await run({
+    ...options, maxRetries: 1,
+    onProviderStreamEvent() { calls++; throw new Error("stream observer failed"); },
+  }).result();
+  assert.equal(calls, 1);
+  assert.equal(failure.stopReason, "error");
+  assert.match(failure.errorMessage, /stream observer failed/);
+});
+test("verbosity merges only in its API layout without replacing another hook's text value", () => {
+  const responses = openAIRequestAdapter(model);
+  const payload = { text: { format: { type: "json_schema" } } };
+  assert.deepEqual(responses.applyVerbosity(payload, "high"), { text: { ...payload.text, verbosity: "high" } });
+  assert.equal(payload.text.verbosity, undefined);
+  const altered = { text: null };
+  assert.equal(responses.applyVerbosity(altered, "high"), altered);
+  const completions = openAIRequestAdapter({ api: "openai-completions" });
+  assert.deepEqual(completions.applyVerbosity({ temperature: 1 }, "medium"), { temperature: 1, verbosity: "medium" });
+});

@@ -105,6 +105,7 @@ export async function acquireWebSocket(
 	}
 
 	const routeKey = await websocketRouteKey(url, headers, accountId, env);
+	signal?.throwIfAborted();
 	let routeEntries = websocketSessionCache.get(sessionId);
 	const cached = routeEntries?.get(routeKey);
 	if (cached) {
@@ -146,8 +147,16 @@ export async function acquireWebSocket(
 	}
 
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-	const entry: SessionWebSocketCacheEntry = { socket, busy: true };
+	if (signal?.aborted) {
+		closeWebSocketSilently(socket, 1000, "aborted");
+		signal.throwIfAborted();
+	}
 	routeEntries = websocketSessionCache.get(sessionId);
+	// Another connection may have claimed this route while this handshake was pending.
+	if (routeEntries?.has(routeKey)) {
+		return { socket, reused: false, release: () => closeWebSocketSilently(socket) };
+	}
+	const entry: SessionWebSocketCacheEntry = { socket, busy: true };
 	if (!routeEntries) {
 		routeEntries = new Map();
 		websocketSessionCache.set(sessionId, routeEntries);

@@ -27,6 +27,7 @@ export function openAIRequestAdapter(model: Model<Api> | undefined): OpenAIReque
 				const body = record(payload);
 				if (!body) return payload;
 				const text = record(body.text);
+				if (body.text !== undefined && !text) return payload;
 				return { ...body, text: { ...text, verbosity } };
 			},
 		};

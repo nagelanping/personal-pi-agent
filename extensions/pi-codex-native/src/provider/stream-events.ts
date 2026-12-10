@@ -209,9 +209,10 @@ function extractCodexEventError(event: StreamEventShape): { code?: string | unde
 export async function* mapCodexEvents(
 	events: AsyncIterable<StreamEventShape>,
 	output?: AssistantMessage,
+	observe?: (event: StreamEventShape) => Promise<void>,
 ): AsyncIterable<StreamEventShape> {
-	let sawTerminalResponse = false;
 	for await (const event of events) {
+		if (observe) await observe(event);
 		const type = typeof event.type === "string" ? event.type : undefined;
 		if (!type) continue;
 
@@ -249,7 +250,6 @@ export async function* mapCodexEvents(
 		}
 
 		if (type === "response.done" || type === "response.completed" || type === "response.incomplete") {
-			sawTerminalResponse = true;
 			const response = event.response;
 			if (output && typeof response?.["end_turn"] === "boolean") output.endTurn = response["end_turn"];
 			yield {
@@ -263,9 +263,25 @@ export async function* mapCodexEvents(
 		yield event;
 	}
 
-	if (!sawTerminalResponse) {
-		throw new Error("Stream closed before response.completed");
-	}
+	throw new Error("Stream closed before response.completed");
+}
+
+export function observeCodexStreamEvents(
+	options: OpenAICodexStreamOptions | undefined,
+	model: Model<Api>,
+): ((event: StreamEventShape) => Promise<void>) | undefined {
+	const observe = options?.onProviderStreamEvent;
+	if (!observe) return undefined;
+	const signal = options?.signal;
+	return async (event) => {
+		signal?.throwIfAborted();
+		try {
+			await observe(event, model);
+		} catch (error) {
+			throw new CodexProtocolError(`Codex provider stream event callback failed: ${error}`, { cause: error });
+		}
+		signal?.throwIfAborted();
+	};
 }
 
 function normalizeCodexStatus(status: string | undefined): string | undefined {
@@ -306,5 +322,11 @@ export async function processCodexResponsesStream<TApi extends Api>(
 	model: Model<TApi>,
 	options: OpenAICodexStreamOptions | undefined,
 ): Promise<void> {
-	await processMappedCodexResponsesStream(mapCodexEvents(events, output), output, stream, model, options);
+	await processMappedCodexResponsesStream(
+		mapCodexEvents(events, output, observeCodexStreamEvents(options, model)),
+		output,
+		stream,
+		model,
+		options,
+	);
 }

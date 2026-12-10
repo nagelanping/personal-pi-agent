@@ -39,7 +39,6 @@ import {
 } from "./headers.ts";
 import { codexDiagnosticsFailure, noThrowCodexDiagnosticsSink } from "./diagnostic-failure.ts";
 import {
-	combineAbortSignals,
 	compressRequestBodyZstd,
 	createSSEHeaderTimeout,
 	normalizeTimeoutMs,
@@ -208,19 +207,19 @@ async function openCodexSSE<TApi extends Api>(
 		let response: Response;
 		try {
 			const headerTimeout = createSSEHeaderTimeout(DEFAULT_SSE_HEADER_TIMEOUT_MS);
-			const combinedSignal = combineAbortSignals([options?.signal, headerTimeout.signal]);
+			// Only the header deadline ends here; caller cancellation must still reach the body.
+			const signal = options?.signal ? AbortSignal.any([options.signal, headerTimeout.signal]) : headerTimeout.signal;
 			try {
 				response = await requestFetch(resolveCodexUrl(model.baseUrl), {
 					method: "POST",
 					headers: withCodexTurnStateHeader(baseHeaders, turnState),
 					body: toRequestBody(body),
-					signal: combinedSignal.signal,
+					signal,
 				});
 			} catch (error) {
 				const timeoutError = headerTimeout.error();
 				throw timeoutError && !options?.signal?.aborted ? timeoutError : error;
 			} finally {
-				combinedSignal.cleanup();
 				headerTimeout.clear();
 			}
 		} catch (error) {
@@ -235,14 +234,21 @@ async function openCodexSSE<TApi extends Api>(
 			throw lastError;
 		}
 
-		if (response.ok) turnState?.capture(response.headers.get(CODEX_TURN_STATE_HEADER));
-		await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
-		if (response.ok) return response;
+		try {
+			options?.signal?.throwIfAborted();
+			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			options?.signal?.throwIfAborted();
+		} catch (error) {
+			if (response.body) void response.body.cancel().catch(() => {});
+			if (options?.signal?.aborted) throw error;
+			throw new CodexProtocolError(`Codex provider response callback failed: ${error}`, { cause: error });
+		}
+		if (response.ok) {
+			turnState?.capture(response.headers.get(CODEX_TURN_STATE_HEADER));
+			return response;
+		}
 
-		const errorText = await response.text();
-		const info = await parseErrorResponse(
-			new Response(errorText, { status: response.status, statusText: response.statusText }),
-		);
+		const info = await parseErrorResponse(response);
 		const message = info.friendlyMessage || info.message;
 		if (info.code === "server_is_overloaded" || info.code === "slow_down") {
 			throw createCodexHttpError(message, info.code, response.status);
@@ -291,6 +297,7 @@ export function createCodexTransportStream<TApi extends Api>(
 			diagnostics({ type: "failure", lane, transport, failure: codexDiagnosticsFailure(error) });
 		};
 		try {
+			effectiveOptions.signal?.throwIfAborted();
 			const apiKey = effectiveOptions?.apiKey;
 			if (!apiKey) {
 				throw new Error(`No API key for provider: ${model.provider}`);
@@ -299,6 +306,7 @@ export function createCodexTransportStream<TApi extends Api>(
 			const accountId = extractAccountId(apiKey);
 			const canonicalSessionToken = captureCanonicalSessionToken(effectiveOptions?.sessionId);
 			const reconstructedBody = await deps.prepareRequestBody(model, context, effectiveOptions);
+			effectiveOptions.signal?.throwIfAborted();
 			const body = reconstructedBody;
 			const canonicalHistory: CanonicalHistoryDecision | undefined = effectiveOptions?.canonicalCompaction
 				? "compaction"
