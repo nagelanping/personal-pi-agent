@@ -24,7 +24,7 @@ git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
   extensions/compact-cache/compat/pi-subagents-26.0.2.patch
 ```
 
-重装同一版本后需重新应用。升级到其他版本前，先验证其 `inherit_context` 行为，不直接套用补丁。
+`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 npm 版 `pi-subagents` 26.0.2，`compact-cache` 会在会话启动时核对补丁，未检测到补丁时报告扩展错误，但不停止会话。缺少补丁时，应避免使用 `inherit_context`。重装同一版本后需重新应用补丁，再执行 `/reload`。其他版本不纳入此检查，升级时须重新验证其 `inherit_context` 行为。
 
 ## 目录结构
 

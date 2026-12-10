@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -154,7 +154,37 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       type: "session_before_compact", preparation, branchEntries: entries, customInstructions,
       signal, reason, willRetry: reason === "overflow",
     });
-    await call("session_start", { reason: "startup" }, ctx);
+    const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, temp, ctx.sessionManager, registry);
+    runner.createContext = () => ctx;
+    const extensionErrors = [];
+    runner.onError(error => extensionErrors.push(error));
+    const start = () => runner.emit({ type: "session_start", reason: "startup" });
+    loaded.runtime.getAllTools = () => [];
+    await start();
+    assert.deepEqual(extensionErrors, [], "subagents is optional");
+
+    const subagentsDir = join(temp, "subagents");
+    const subagentContext = join(subagentsDir, "src", "session", "context.ts");
+    mkdirSync(join(subagentsDir, "src", "session"), { recursive: true });
+    loaded.runtime.getAllTools = () => [{
+      name: "subagent",
+      sourceInfo: { source: "npm:@gotgenes/pi-subagents", path: join(subagentsDir, "src", "index.ts") },
+    }];
+    const manifest = join(subagentsDir, "package.json");
+    writeFileSync(manifest, '{"version":"26.0.2"}');
+    writeFileSync(subagentContext, "unpatched context");
+    await start();
+    assert.match(extensionErrors.pop()?.error ?? "", /26\.0\.2 context patch not detected/);
+    writeFileSync(subagentContext, readFileSync(join(
+      agentDir, "npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts",
+    )));
+    await start();
+    assert.deepEqual(extensionErrors, [], "patched source is accepted");
+    writeFileSync(manifest, '{"version":"99.0.0"}');
+    rmSync(subagentContext);
+    await start();
+    assert.deepEqual(extensionErrors, [], "other versions are not checked against the 26.0.2 patch");
+    loaded.runtime.getAllTools = () => [];
     let result = await call("session_before_compact", event(), ctx);
     assert.ok(result?.compaction, JSON.stringify({ result, notifications }));
     assert.equal(calls.length, 1);
@@ -183,8 +213,6 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.equal(calls.length, 2);
     await call("session_compact_failed", { reason: "manual", aborted: false, fromExtension: true, willRetry: false }, ctx);
     abortedResponse = false;
-    const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, temp, ctx.sessionManager, registry);
-    runner.createContext = () => ctx;
     const initialPayload = { messages: [{ role: "user", content: "cached request" }], max_tokens: 5000 };
     const payload = await runner.emitBeforeProviderRequest(initialPayload);
     assert.deepEqual(payload, { ...initialPayload, prompt_cache_key: "from-payload-rewriter" });

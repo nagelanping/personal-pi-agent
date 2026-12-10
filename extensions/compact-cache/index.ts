@@ -52,6 +52,7 @@ import {
   resolveNativeChoice,
   supportedEfforts,
 } from "./summary.ts";
+import { registerSubagentPatchCheck } from "./subagent-compat.ts";
 
 // Re-export public helpers & types for compatibility with direct imports.
 export {
@@ -95,6 +96,7 @@ export {
 // ───────────────────────────── Extension ─────────────────────────────
 
 export default function compactCache(pi: ExtensionAPI): void {
+  registerSubagentPatchCheck(pi);
   const snaps = new Map<string, Snapshot>();
   /** Payloads seen but not yet confirmed by a 200: rejected requests are not usable replay candidates. */
   const candidates = new Map<string, Snapshot>();
