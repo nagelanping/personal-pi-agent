@@ -24,7 +24,6 @@ export type Files = { readFiles: string[]; modifiedFiles: string[] };
 
 export interface Snapshot {
   payload: Payload;
-  headers?: Record<string, string | null>;
   at: number;
   model: string;
   thinking: string;

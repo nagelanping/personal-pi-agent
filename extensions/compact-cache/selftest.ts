@@ -230,10 +230,20 @@ export function runSelftest(): void {
     "unique anchor",
   );
   assert(
+    pickAnchor({ content: "aba" }, [{ content: "ababa" }]) === undefined,
+    "overlapping occurrences do not make a unique anchor",
+  );
+  assert(
     fillPrompt("A$&", "").includes(">>> A$&\n"),
     "anchor filled literally",
   );
   const focused = fillPrompt("A", "look at the logs");
+  const literalAnchor = fillPrompt("literal {{focus_block}} anchor", "review notes");
+  assert(
+    literalAnchor.includes(">>> literal {{focus_block}} anchor\n") &&
+      literalAnchor.includes("**Additional focus requested by the user:** review notes"),
+    "focus substitution cannot rewrite the retained excerpt",
+  );
   assert(
     focused.indexOf("Additional focus") > 0 &&
       focused.indexOf("Additional focus") < focused.indexOf("\n## Goal\n"),
@@ -430,6 +440,10 @@ export function runSelftest(): void {
   // ── warm-up / auxiliary requests ──
   assert(isAuxiliaryRequest({ max_output_tokens: 1 }), "warm-up cap 1");
   assert(
+    isAuxiliaryRequest({ inferenceConfig: { maxTokens: 1 } }),
+    "Bedrock warm-up uses a nested output cap",
+  );
+  assert(
     isAuxiliaryRequest({ max_output_tokens: 16 }),
     "warm-up cap raised to 16",
   );
@@ -509,6 +523,38 @@ export function runSelftest(): void {
   assert(
     warmed.max_output_tokens === undefined,
     "warm-up cap never leaks into the replay",
+  );
+  const bedrock = replay(
+    {
+      messages: [{ role: "user", content: "a" }],
+      inferenceConfig: { maxTokens: 1000, temperature: 0.5 },
+    },
+    {
+      messages: [{ role: "user", content: "a" }, { role: "user", content: "b" }],
+      inferenceConfig: { maxTokens: 8000 },
+    },
+    false,
+    "bedrock-converse-stream",
+  );
+  assert(
+    eq(bedrock.inferenceConfig, { temperature: 0.5, maxTokens: 8000 }),
+    "Bedrock takes the new output cap without changing unrelated parameters",
+  );
+  const bedrockTools = { tools: [{ toolSpec: { name: "original" } }] };
+  assert(
+    eq(
+      replay(
+        { messages: [{ role: "user", content: "a" }], toolConfig: bedrockTools },
+        {
+          messages: [{ role: "user", content: "a" }, { role: "user", content: "b" }],
+          toolConfig: { tools: [] },
+        },
+        true,
+        "bedrock-converse-stream",
+      ).toolConfig,
+      bedrockTools,
+    ),
+    "Bedrock keeps the saved tool declarations when taking new generation parameters",
   );
   const capped = replay(
     { messages: [{ role: "user", content: "a" }] },

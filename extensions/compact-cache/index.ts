@@ -99,7 +99,6 @@ export default function compactCache(pi: ExtensionAPI): void {
   /** Payloads seen but not yet confirmed by a 200: rejected requests are not usable replay candidates. */
   const candidates = new Map<string, Snapshot>();
   const dirty = new Set<string>();
-  const pendingHeaders = new Map<string, Record<string, string | null>>();
   let pending: Stat | undefined;
 
   const { clearPendingFolds } = registerFold(pi, {
@@ -131,7 +130,6 @@ export default function compactCache(pi: ExtensionAPI): void {
     snaps.clear();
     candidates.clear();
     dirty.clear();
-    pendingHeaders.clear();
     clearPendingFolds();
     pruneSnaps();
     nativeChoice(ctx);
@@ -145,16 +143,17 @@ export default function compactCache(pi: ExtensionAPI): void {
     snaps.clear();
     candidates.clear();
     dirty.clear();
-    pendingHeaders.clear();
     clearPendingFolds();
   });
 
-  pi.on("agent_settled", flush);
+  pi.on("agent_settled", () => {
+    candidates.clear();
+    flush();
+  });
 
   pi.on("session_compact", (_e, ctx) => {
     candidates.clear();
     clearPendingFolds();
-    pendingHeaders.delete(ctx.sessionManager.getSessionId());
     if (!pending) return;
     log({ ev: "compaction", ...pending });
     const line = statLine(pending);
@@ -182,17 +181,12 @@ export default function compactCache(pi: ExtensionAPI): void {
     pending = undefined;
   });
 
-  pi.on("before_provider_headers", (e, ctx) => {
-    pendingHeaders.set(ctx.sessionManager.getSessionId(), e.headers);
-  });
-
   pi.on("before_provider_request", (e, ctx) => {
     if (isNativeCodex(ctx.model)) return;
-    const sid = ctx.sessionManager.getSessionId();
-    const headers = pendingHeaders.get(sid);
-    pendingHeaders.delete(sid);
+    const key = `${ctx.sessionManager.getSessionId()}|${modelKey(ctx.model)}`;
+    // An ignored request can still have a response. Do not confirm a previous candidate.
+    candidates.delete(key);
     if (
-      !headers ||
       !isRecord(e.payload) ||
       !bodyKey(e.payload) ||
       isAuxiliaryRequest(e.payload)
@@ -200,11 +194,8 @@ export default function compactCache(pi: ExtensionAPI): void {
       return;
     // Saved by reference, and this handler must run after every other payload handler
     // (pi-cache-optimizer returns a copy instead of mutating), or the replay diverges.
-    // Keyed by model too: a subagent request must not overwrite the main model's snapshot.
-    const key = `${sid}|${modelKey(ctx.model)}`;
     const snap: Snapshot = {
       payload: e.payload,
-      headers: { ...headers },
       at: Date.now(),
       model: modelKey(ctx.model),
       thinking: String(ctx.thinkingLevel ?? ""),

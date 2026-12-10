@@ -95,19 +95,19 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 快照回放的规则：
 
 - 比对 provider payload 的 `messages` 或 `input` 消息前缀：仅在对应 API（`anthropic-messages` / `openai-completions`）允许携带缓存断点的直接内容块上忽略 `cache_control` 并将单文本块与字符串视为等价；工具参数及嵌套数据严格逐字段比对。`openai-responses` 的 `input` 采用严格规范化比对。
-- 比对时剔除开头的 system/developer；发送时恢复快照里的前导消息、顶层 system/instructions 和 tools。
+- 比对时剔除开头的 system/developer；发送时恢复快照里的前导消息、顶层 system/instructions 和工具声明（`tools` 或 Bedrock 的 `toolConfig`）。
 - 验证成功后保留快照原始前缀，只追加新尾部；比对失败会在 `onPayload` 阶段终止请求并降级。
 - 输出额度永远取新请求，并受摘要预算限制。显式 effort 或会话档位变化时，其他非结构参数也取新请求，清除新请求省略的旧值。
 
 ## 快照生命周期
 
-请求先进入候选区，HTTP 200 后成为可回放快照。200 只代表请求被接受，不能证明流已成功结束或缓存已建立。输出上限不超过 16 的预热请求和 Pi 摘要请求不参与快照采集。
+请求先进入候选区，HTTP 200 后成为可回放快照。200 只代表请求被接受，不表示流已成功结束或缓存已建立。识别出的预热和 Pi 摘要请求不参与采集；同键的新请求开始或 `agent_settled` 触发时丢弃未确认的候选。
 
 快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
 
-默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{at, model, thinking, payload}`，避免每次请求同步序列化大 payload。超过 32M 字符不写，启动时清理 7 天未更新的文件。
+默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{at, model, thinking, payload}`，避免每次请求同步序列化大 payload。超过 32M 字符不写，启动时清理 7 天未更新的文件。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；未重写的已有快照保留原权限。
 
-请求头仅保存在内存，不落盘；payload 仍含对话内容。本扩展的 `before_provider_request` 必须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
+快照不收集请求头，追加摘要由模型注册表为本次请求解析鉴权与请求头。快照的 payload 仍含对话内容。本扩展的 `before_provider_request` 须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
 
 ### TTL 猜测
 

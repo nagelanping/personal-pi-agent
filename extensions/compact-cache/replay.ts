@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -5,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -73,8 +75,15 @@ export function persist(key: string, snap: Snapshot): void {
       payload: snap.payload,
     });
     if (body.length > MAX_SNAP_CHARS) return;
-    mkdirSync(SNAP_DIR, { recursive: true });
-    writeFileSync(snapFile(key), body);
+    mkdirSync(SNAP_DIR, { recursive: true, mode: 0o700 });
+    const file = snapFile(key);
+    const staging = join(SNAP_DIR, `.snapshot-${randomUUID()}.tmp`);
+    try {
+      writeFileSync(staging, body, { flag: "wx", mode: 0o600 });
+      renameSync(staging, file);
+    } finally {
+      rmSync(staging, { force: true });
+    }
   } catch (error) {
     // A failed write only costs the cross-restart replay, so the in-memory snapshot
     // stays usable; warn instead of failing the request.
@@ -278,6 +287,7 @@ const STRUCTURAL_KEYS = new Set([
   "messages",
   "input",
   "tools",
+  "toolConfig",
   "system",
   "instructions",
 ]);
@@ -318,6 +328,21 @@ export function replay(
     delete merged[name];
     if (nextPayload[name] !== undefined) merged[name] = nextPayload[name];
   }
+  if (
+    api === "bedrock-converse-stream" &&
+    (isRecord(merged.inferenceConfig) || isRecord(nextPayload.inferenceConfig))
+  ) {
+    const inferenceConfig = {
+      ...(isRecord(merged.inferenceConfig) ? merged.inferenceConfig : {}),
+    };
+    delete inferenceConfig.maxTokens;
+    if (
+      isRecord(nextPayload.inferenceConfig) &&
+      nextPayload.inferenceConfig.maxTokens !== undefined
+    )
+      inferenceConfig.maxTokens = nextPayload.inferenceConfig.maxTokens;
+    merged.inferenceConfig = inferenceConfig;
+  }
   if (!takeParamsFromNext) return merged;
   // Parameters (thinking, temperature, ...) do not participate in the cache prefix, so the
   // new payload wins there while `tools`/`system`/`messages` stay byte-identical.
@@ -337,9 +362,14 @@ function systemText(payload: Payload): string {
 }
 
 export function isAuxiliaryRequest(payload: Payload): boolean {
-  const cap = OUTPUT_LIMIT_KEYS.find((name) => payload[name] !== undefined);
-  if (cap !== undefined && Number(payload[cap]) <= WARMUP_MAX_TOKENS)
-    return true;
+  const capKey = OUTPUT_LIMIT_KEYS.find((name) => payload[name] !== undefined);
+  const cap =
+    capKey !== undefined
+      ? payload[capKey]
+      : isRecord(payload.inferenceConfig)
+        ? payload.inferenceConfig.maxTokens
+        : undefined;
+  if (typeof cap === "number" && cap <= WARMUP_MAX_TOKENS) return true;
   return systemText(payload).includes("context summarization assistant");
 }
 

@@ -92,12 +92,15 @@ function boundaryBlock(anchor: string | undefined): string {
 
 export function fillPrompt(anchor: string | undefined, focus: string): string {
   // Replacer functions: anchors are user text and may contain `$&` etc.
-  const focusBlock = focus
-    ? `**Additional focus requested by the user:** ${focus}`
-    : "";
-  return COMPACTION_PROMPT.replace("{{retention_boundary}}", () =>
-    boundaryBlock(anchor),
-  ).replace("{{focus_block}}", () => focusBlock);
+  return COMPACTION_PROMPT.replace(
+    /{{(?:retention_boundary|focus_block)}}/g,
+    (placeholder) =>
+      placeholder === "{{retention_boundary}}"
+        ? boundaryBlock(anchor)
+        : focus
+          ? `**Additional focus requested by the user:** ${focus}`
+          : "",
+  );
 }
 
 const GOAL_HEADING = /^(?:#{1,3}[ \t]*Goal\b|\*\*[ \t]*Goal[ \t]*\*\*)/im;
@@ -292,15 +295,9 @@ function toolLines(message: unknown): string[] {
   });
 }
 
-function countOf(text: string, needle: string): number {
-  let count = 0;
-  for (
-    let at = text.indexOf(needle);
-    at >= 0;
-    at = text.indexOf(needle, at + needle.length)
-  )
-    count++;
-  return count;
+function occursOnce(text: string, needle: string): boolean {
+  const first = text.indexOf(needle);
+  return first >= 0 && text.indexOf(needle, first + 1) < 0;
 }
 
 /** Verbatim excerpt of the first retained message; lengthened until it is unique in the context. */
@@ -321,7 +318,7 @@ export function pickAnchor(
     const firstTrimmed = rawLines[firstNonEmpty].trim();
     for (const width of ANCHOR_WIDTHS) {
       const candidate = firstTrimmed.slice(0, width);
-      if (text.includes(candidate) && countOf(corpus, candidate) === 1)
+      if (text.includes(candidate) && occursOnce(corpus, candidate))
         return candidate;
       if (candidate.length === firstTrimmed.length) break;
     }
@@ -333,14 +330,14 @@ export function pickAnchor(
       if (
         candidate &&
         text.includes(candidate) &&
-        countOf(corpus, candidate) === 1
+        occursOnce(corpus, candidate)
       )
         return candidate;
     }
   }
 
   for (const tool of tools) {
-    if (tool && countOf(corpus, tool) === 1) return tool;
+    if (tool && occursOnce(corpus, tool)) return tool;
   }
   return undefined;
 }
@@ -365,6 +362,8 @@ export async function appendSummary(
   const retainedIndex = proj.entries.findIndex(
     (e) => e.sourceEntry.id === event.preparation.firstKeptEntryId,
   );
+  if (retainedIndex < 0 && event.preparation.firstKeptEntryId)
+    return "no-retention-anchor";
   const firstRetained =
     retainedIndex < 0
       ? undefined
@@ -415,9 +414,6 @@ export async function appendSummary(
             replay(snap.payload, p, takeParams, model.api),
             outputTokens,
           ),
-        transformHeaders: snap.headers
-          ? () => ({ ...snap.headers })
-          : undefined,
       },
     )
     .result();

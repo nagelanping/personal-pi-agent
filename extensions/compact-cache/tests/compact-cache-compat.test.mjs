@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 test("compact-cache compatibility with Pi 1.9", async () => {
   const root = "/home/Si/.bun/install/global/node_modules/@earendil-works/pi-coding-agent";
-  const temp = mkdtempSync(join(tmpdir(), "compact-cache-compat-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-context-compact-cache-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousRetention = process.env.PI_CACHE_RETENTION;
   const previousFetch = globalThis.fetch;
@@ -72,6 +72,7 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.doesNotMatch(JSON.stringify(preparation.messagesToSummarize), /old request/);
     const notifications = [];
     const calls = [];
+    let projectionEntries = entries;
     let failFirst = false;
     let abortedResponse = false;
     let append = false;
@@ -108,7 +109,7 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     };
     const ctx = {
       model, thinkingLevel: "high", modelRegistry: registry,
-      sessionManager: { getSessionId: () => "mock-session", buildSessionProjection: () => buildSessionProjection(entries) },
+      sessionManager: { getSessionId: () => "mock-session", buildSessionProjection: () => buildSessionProjection(projectionEntries) },
       ui: { notify: (...args) => notifications.push(args), setWidget() {}, setStatus() {} },
     };
     const event = (customInstructions = "-nc", signal = new AbortController().signal, reason = "manual") => ({
@@ -145,9 +146,13 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     await call("session_compact_failed", { reason: "manual", aborted: false, fromExtension: true, willRetry: false }, ctx);
     abortedResponse = false;
     const payload = { messages: [{ role: "user", content: "cached request" }], max_tokens: 5000 };
-    await call("before_provider_headers", { headers: { "x-mock": "safe" } }, ctx);
     await call("before_provider_request", { payload }, ctx);
     await call("after_provider_response", { status: 200, headers: {} }, ctx);
+    // A request that ended without a successful HTTP response must stay unconfirmed.
+    await call("before_provider_headers", { headers: { "x-mock": "unfinished" } }, ctx);
+    await call("before_provider_request", {
+      payload: { messages: [{ role: "user", content: "unfinished request" }], max_tokens: 5000 },
+    }, ctx);
     // Pi 1.5.1 warming requests must not replace the replayable normal request.
     await call("before_provider_headers", { headers: { "x-mock": "warming" } }, ctx);
     await call("before_provider_request", {
@@ -161,7 +166,7 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].options.cacheRetention, "short");
     assert.deepEqual(result.compaction.usage, usage);
-    assert.equal(calls[0].options.transformHeaders()["x-mock"], "safe");
+    assert.equal(calls[0].options.transformHeaders, undefined, "append resolves fresh request headers");
     calls.length = 0;
     result = await call("session_before_compact", event("-c -e high"), ctx);
     assert.ok(result?.compaction, "append validates effort against the current model, not the native default");
@@ -211,6 +216,12 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.ok(result?.compaction);
     assert.equal(calls[0].options.cacheRetention, "none", "ambiguous retained boundary uses native");
     entries.pop();
+    projectionEntries = entries.slice(0, 3);
+    calls.length = 0;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "missing retained entry uses native");
+    projectionEntries = entries;
     preparation.tokensBefore = model.contextWindow - 36864 + 1;
     calls.length = 0;
     result = await call("session_before_compact", event(`-c ${"x".repeat(80000)}`), ctx);
@@ -239,6 +250,22 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     await call("agent_start", {}, ctx);
     await call("agent_settled", {}, ctx);
     await call("session_shutdown", { reason: "quit" }, ctx);
+    const snapshotDir = join(temp, "compact-cache");
+    const [snapshotName] = readdirSync(snapshotDir);
+    const snapshotPath = join(snapshotDir, snapshotName);
+    const savedSnapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
+    assert.deepEqual(savedSnapshot.payload, payload);
+    assert.equal(savedSnapshot.headers, undefined);
+    if (process.platform !== "win32")
+      assert.equal(statSync(snapshotPath).mode & 0o077, 0, "snapshot has no group or world permissions");
+    await call("session_start", { reason: "resume" }, ctx);
+    calls.length = 0;
+    append = true;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "short", "same-session resume replays persisted payload");
+    await call("session_shutdown", { reason: "quit" }, ctx);
+    append = false;
     // Missing-directory Fork uses resume; neither path may inherit the parent's snapshot.
     for (const reason of ["fork", "resume"]) {
       const forkCtx = {
