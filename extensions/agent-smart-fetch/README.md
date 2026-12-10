@@ -15,7 +15,7 @@ Local Pi extension extracted from `nagelanping/agent-smart-fetch` for browser-gr
 - `smart_fetch(url, browser?, os?, headers?, maxChars?, timeoutMs?, format?, removeImages?, includeReplies?, proxy?, verbose?)`
 - `smart_batch_fetch(requests, verbose?)`
 
-Supported output formats: `markdown` (default), `html`, `text`, `json`, `raw`.
+Supported output formats: `markdown` (default), `html`, `text`, `json`, `raw`. In `raw` mode the tool skips extraction, but the response body is still subject to `maxChars`.
 
 ## Settings (`~/.pi/agent/settings.json` or `.pi/settings.json`)
 

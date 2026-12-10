@@ -4,9 +4,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createWriteStream } from "node:fs";
-import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -231,119 +229,39 @@ async function cleanupPartialFile(filePath: string): Promise<void> {
   }
 }
 
+async function cancelResponseBody(response: FetchResponseLike): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body may already have failed. Keep the original request error.
+  }
+}
+
 async function streamResponseToFile(
   response: FetchResponseLike,
   filePath: string,
 ): Promise<number> {
-  await mkdir(parse(filePath).dir, { recursive: true });
-  let fileSize = 0;
-
-  if (response.body) {
-    const output = createWriteStream(filePath, { flags: "wx", mode: 0o600 });
-    const reader = response.body.getReader();
-    let opened = false;
-
-    try {
-      await new Promise<void>((resolve, reject) => {
-        output.once("open", () => {
-          opened = true;
-          resolve();
-        });
-        output.once("error", reject);
-      });
-
-      const finished = new Promise<void>((resolve, reject) => {
-        output.once("finish", () => resolve());
-        output.once("error", reject);
-      });
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-
-        if (value) {
-          fileSize += value.byteLength;
-          if (!output.write(Buffer.from(value))) {
-            await once(output, "drain");
-          }
-        }
-      }
-      output.end();
-      await finished;
-      await chmod(filePath, 0o600);
-      return fileSize;
-    } catch (error) {
-      output.destroy();
-      try {
-        await reader.cancel(
-          error instanceof Error ? error.message : String(error),
-        );
-      } catch {
-        // ignore cancellation failures during cleanup
-      }
-      if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "EEXIST"
-      ) {
-        throw error;
-      }
-      if (opened) {
-        await cleanupPartialFile(filePath);
-      }
-      throw error;
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  if (response.readable) {
-    const source = response.readable();
-    source.on("data", (chunk: string | ArrayBufferView) => {
-      fileSize +=
-        typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
-    });
-    try {
-      await pipeline(
-        source,
-        createWriteStream(filePath, { flags: "wx", mode: 0o600 }),
-      );
-      await chmod(filePath, 0o600);
-      return fileSize;
-    } catch (error) {
-      if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "EEXIST"
-      ) {
-        throw error;
-      }
-      await cleanupPartialFile(filePath);
-      throw error;
-    }
-  }
-
-  const body = response.arrayBuffer
-    ? new Uint8Array(await response.arrayBuffer())
-    : new TextEncoder().encode(await response.text());
-  fileSize = body.byteLength;
+  // Reserve the filename before touching the single-use response body.
+  const file = await open(filePath, "wx", 0o600);
   try {
-    await writeFile(filePath, body, { mode: 0o600, flag: "wx" });
-    await chmod(filePath, 0o600);
-    return fileSize;
-  } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      error.code === "EEXIST"
-    ) {
-      throw error;
+    try {
+      await file.chmod(0o600);
+      const source = response.body ?? response.readable?.();
+      if (source) {
+        const output = file.createWriteStream();
+        await pipeline(source, output);
+        return output.bytesWritten;
+      }
+
+      const body = response.arrayBuffer
+        ? new Uint8Array(await response.arrayBuffer())
+        : new TextEncoder().encode(await response.text());
+      await file.writeFile(body);
+      return body.byteLength;
+    } finally {
+      await file.close();
     }
+  } catch (error) {
     await cleanupPartialFile(filePath);
     throw error;
   }
@@ -1259,6 +1177,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         parseContentLengthHeader(response.headers.get("content-length"));
 
       if (!response.ok) {
+        await cancelResponseBody(response);
         return {
           error: `Server returned HTTP ${response.status} ${response.statusText} for ${opts.url}.`,
           code: "http_error",
@@ -1292,15 +1211,20 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
           contentDisposition,
           browser,
           os,
-        );
-        if (!isError(fileResult)) {
-          emitStatus(hooks, "done");
-          emitProgress(hooks, {
-            status: "done",
-            progress: 1,
-            phase: "file_done",
-          });
+        ).catch(async (error: unknown) => {
+          await cancelResponseBody(response);
+          throw error;
+        });
+        if (isError(fileResult)) {
+          await cancelResponseBody(response);
+          return fileResult;
         }
+        emitStatus(hooks, "done");
+        emitProgress(hooks, {
+          status: "done",
+          progress: 1,
+          phase: "file_done",
+        });
         return fileResult;
       }
 

@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -25,7 +33,7 @@ function createExtensionJiti(createJiti: (base: string, opts: Record<string, unk
 }
 
 test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch cleanly", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "agent-smart-fetch-load-"));
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-fetch-load-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousFetch = globalThis.fetch;
 
@@ -78,7 +86,7 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
 
     const fetchSchema = smartFetch.parameters as {
       required?: string[];
-      properties?: Record<string, { anyOf?: Array<{ const?: string }> }>;
+      properties?: Record<string, { description?: string; anyOf?: Array<{ const?: string }> }>;
     };
     assert.ok(fetchSchema.required?.includes("url"));
     for (const key of [
@@ -99,6 +107,8 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
     const formats =
       fetchSchema.properties?.format?.anyOf?.map((v) => v.const) ?? [];
     assert.deepEqual(formats, ["markdown", "html", "text", "json", "raw"]);
+    assert.match(fetchSchema.properties?.format?.description ?? "", /raw.*subject to maxChars/);
+    assert.match(fetchSchema.properties?.maxChars?.description ?? "", /smartFetchDefaultMaxChars/);
 
     // Execute with unsupported protocol (must fail cleanly offline)
     const invalidRes = await smartFetch.execute(
@@ -109,6 +119,7 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
       { cwd: temp },
     );
     assert.equal(invalidRes.details?.error, true);
+    assert.equal(invalidRes.isError, true);
     assert.match(invalidRes.content[0]?.text ?? "", /Only http\/https URLs supported/);
 
     const stubTheme = {
@@ -167,6 +178,16 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
       .render(80);
     assert.match(batchCallLines.join("\n"), /smart_batch_fetch/);
     assert.match(batchCallLines.join("\n"), /2 urls/);
+
+    const failedBatch = await smartBatch.execute(
+      "call-2",
+      { requests: [{ url: "not a URL" }] },
+      undefined,
+      undefined,
+      { cwd: temp },
+    );
+    assert.equal(failedBatch.isError, true);
+    assert.match(failedBatch.content[0]?.text ?? "", /> Failed: 1/);
   } finally {
     globalThis.fetch = previousFetch;
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -372,6 +393,12 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
   });
   assert.equal(core.isError(rawResult), false);
   assert.equal(rawResult.content, sampleHtml);
+  const limitedRaw = await offlineFetch({
+    url: "https://example.com/articles/offline-test",
+    format: "raw",
+    maxChars: 16,
+  });
+  assert.equal(limitedRaw.content, core.truncateContent(sampleHtml, 16));
 
   // Formatting helpers
   assert.equal(
@@ -423,6 +450,76 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
   assert.equal(resolvedSettings.verboseByDefault, true);
   assert.equal(resolvedSettings.maxChars, 12000);
   assert.equal(resolvedSettings.os, "linux");
+});
+
+test("attachment downloads preserve existing files and remove interrupted downloads", async (t) => {
+  const { createJiti } = await import(
+    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
+  );
+  const jiti = createExtensionJiti(createJiti);
+  const { createDefuddleFetch } = (await jiti.import(join(EXT_DIR, "src/core/extract.ts"))) as {
+    createDefuddleFetch: (deps: Record<string, unknown>) =>
+      (opts: { url: string; tempDir: string }) => Promise<Record<string, unknown>>;
+  };
+  const tempDir = mkdtempSync(join(tmpdir(), "pi-ext-review-fetch-download-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const existingPath = join(tempDir, "report.pdf");
+  writeFileSync(existingPath, "previous report");
+
+  const url = "https://example.invalid/report.pdf";
+  const bytes = new TextEncoder().encode("current report");
+  const makeFetch = (response: Response) => createDefuddleFetch({
+    fetch: async () => Object.defineProperty(response, "url", { value: url }),
+  });
+  const options = { url, tempDir };
+  const headers = { "content-type": "application/pdf" };
+  const response = new Response(bytes, { headers });
+  const result = await makeFetch(response)(options);
+  const newPath = join(tempDir, "report-1.pdf");
+  assert.equal(result.kind, "file", String(result.error ?? ""));
+  assert.equal(result.filePath, newPath);
+  assert.equal(result.fileSize, bytes.byteLength);
+  assert.equal(statSync(newPath).mode & 0o777, 0o600);
+  assert.deepEqual(readFileSync(newPath), Buffer.from(bytes));
+  assert.equal(readFileSync(existingPath, "utf8"), "previous report");
+
+  const interrupted = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+    },
+    pull(controller) {
+      controller.error(new Error("download interrupted"));
+    },
+  });
+  const failed = await makeFetch(new Response(interrupted, { headers }))(options);
+  assert.equal(failed.code, "download_error");
+  assert.match(String(failed.error), /download interrupted/);
+  assert.equal(interrupted.locked, false);
+  assert.deepEqual(readdirSync(tempDir).sort(), ["report-1.pdf", "report.pdf"]);
+
+  let unsavedCancelled = false;
+  const unsaved = new ReadableStream({
+    cancel() {
+      unsavedCancelled = true;
+    },
+  });
+  const notSaved = await makeFetch(new Response(unsaved, { headers }))({
+    url,
+    tempDir: existingPath,
+  });
+  assert.equal(notSaved.code, "download_error");
+  assert.equal(unsavedCancelled, true);
+
+  let cancelled = false;
+  const unread = new ReadableStream({
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const missing = await makeFetch(new Response(unread, { status: 404 }))(options);
+  assert.equal(missing.code, "http_error");
+  assert.equal(missing.statusCode, 404);
+  assert.equal(cancelled, true);
 });
 
 test("security sanitization strips stealth hidden prompt injections, invisible unicode, XML breakouts, and SSRF redirects", async () => {

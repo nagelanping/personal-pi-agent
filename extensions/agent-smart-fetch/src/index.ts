@@ -571,6 +571,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
         if (isError(result)) {
           const errorText = buildFetchErrorResponseText(result);
           return {
+            isError: true,
             content: [{ type: "text", text: errorText }],
             details: {
               error: true,
@@ -609,6 +610,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
         const message = error instanceof Error ? error.message : String(error);
         const errorText = `Error: Unexpected smart_fetch failure for ${typeof params.url === "string" ? params.url : "URL"}.\n\n${message}`;
         return {
+          isError: true,
           content: [{ type: "text", text: errorText }],
           details: {
             error: true,
@@ -752,6 +754,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
         };
 
         return {
+          isError: batchResult.failed > 0 && batchResult.succeeded === 0,
           content: [
             {
               type: "text",

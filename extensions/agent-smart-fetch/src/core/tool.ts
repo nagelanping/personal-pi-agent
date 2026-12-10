@@ -24,6 +24,7 @@ import type {
   FetchResult,
   FetchToolConfig,
   FetchToolDefaults,
+  OutputFormat,
 } from "./types";
 
 function resolveBatchConcurrency(value: number | undefined): number {
@@ -56,12 +57,12 @@ export function createBaseFetchToolParameterProperties(
     url: Type.String({ description: "URL to fetch (http/https only)" }),
     browser: Type.Optional(
       Type.String({
-        description: `Browser profile for TLS fingerprinting. Default: "${defaults.browser}". Examples: chrome_145, firefox_147, safari_26, edge_145, opera_127`,
+        description: `Browser profile for TLS fingerprinting. Uses smartFetchDefaultBrowser or "${defaults.browser}". Examples: chrome_145, firefox_147, safari_26, edge_145, opera_127`,
       }),
     ),
     os: Type.Optional(
       Type.String({
-        description: `OS profile for fingerprinting. Default: "${defaults.os}". Options: windows, macos, linux, android, ios`,
+        description: `OS profile for fingerprinting. Uses smartFetchDefaultOs or "${defaults.os}". Options: windows, macos, linux, android, ios`,
       }),
     ),
     headers: Type.Optional(
@@ -72,12 +73,12 @@ export function createBaseFetchToolParameterProperties(
     ),
     maxChars: Type.Optional(
       Type.Number({
-        description: `Maximum characters to return. Default: ${defaults.maxChars}`,
+        description: `Character limit for the response body. Uses smartFetchDefaultMaxChars or ${defaults.maxChars}.`,
       }),
     ),
     timeoutMs: Type.Optional(
       Type.Number({
-        description: `Request timeout in milliseconds. Default: ${defaults.timeoutMs}`,
+        description: `Request timeout in milliseconds. Uses smartFetchDefaultTimeoutMs or ${defaults.timeoutMs}.`,
       }),
     ),
     format: Type.Optional(
@@ -91,19 +92,19 @@ export function createBaseFetchToolParameterProperties(
         ],
         {
           description:
-            'Output format. "markdown" (default), "html" (cleaned HTML), "text" (plain text, no formatting), "json" (pretty-printed JSON), or "raw" (full raw server response without extraction or truncation, for further parsing)',
+            'Output format. "markdown" (default), "html" (cleaned HTML), "text" (plain text, no formatting), "json" (pretty-printed JSON), or "raw" (response body without extraction, subject to maxChars).',
         },
       ),
     ),
     removeImages: Type.Optional(
       Type.Boolean({
-        description: "Strip image references from output. Default: false",
+        description: `Strip image references from output. Uses smartFetchDefaultRemoveImages or ${defaults.removeImages}.`,
       }),
     ),
     includeReplies: Type.Optional(
       Type.Union([Type.Boolean(), Type.Literal("extractors")], {
         description:
-          "Include replies/comments: 'extractors' for site-specific only (default), true for all, false for none",
+          `Include replies/comments: 'extractors' for site-specific only, true for all, false for none. Uses smartFetchDefaultIncludeReplies or ${JSON.stringify(defaults.includeReplies)}.`,
       }),
     ),
     proxy: Type.Optional(
@@ -142,8 +143,7 @@ function buildFetchOptionsFromParams(
     os: (params.os as string) ?? defaults.os,
     headers: params.headers as Record<string, string> | undefined,
     maxChars: (params.maxChars as number) ?? defaults.maxChars,
-    format:
-      (params.format as "markdown" | "html" | "text" | "json") ?? "markdown",
+    format: (params.format as OutputFormat) ?? "markdown",
     removeImages: (params.removeImages as boolean) ?? defaults.removeImages,
     includeReplies:
       (params.includeReplies as boolean | "extractors") ??
