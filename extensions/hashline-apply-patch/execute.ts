@@ -22,10 +22,8 @@ import { genDiff } from "../../npm/node_modules/pi-hashline-edit-pro/src/replace
 import {
   assertRemovalSource,
   assertUnchanged,
-  canonical,
   checkWritableParent,
   createFile,
-  pathKey,
   snapshot,
 } from "./fs-state.ts";
 import { linesOf } from "./patch.ts";
@@ -34,6 +32,32 @@ import type { Snapshot } from "./types.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const HASHLINE_READ_REQUIRED = "apply_patch requires the active hashline read tool.";
+
+export function hasHashlineRead(
+  tools: readonly { name: string; outputSchema?: unknown }[],
+): boolean {
+  const schema = tools.find((tool) => tool.name === "read")?.outputSchema;
+  if (!isRecord(schema)) return false;
+  const variants: unknown[] = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : [schema];
+  return variants.some((variant) => {
+    if (!isRecord(variant) || !isRecord(variant.properties)) return false;
+    const { kind, lines } = variant.properties;
+    return (
+      isRecord(kind) &&
+      kind.const === "read" &&
+      isRecord(lines) &&
+      lines.type === "array"
+    );
+  });
 }
 
 async function readAnchors(
@@ -144,6 +168,7 @@ export async function executePatch(
   try {
     return await withQueues([...originals.keys()].sort(), async () => {
       signal?.throwIfAborted();
+      if (!hasHashlineRead(ctx.tools)) throw new Error(HASHLINE_READ_REQUIRED);
       const store = await loadHashStore();
       const originalHashes = new Map<string, string[]>();
       for (const source of originals.values()) {
@@ -186,15 +211,7 @@ export async function executePatch(
         mode?: number,
       ) => {
         signal?.throwIfAborted();
-        const current = await snapshot(expected.path, expected.logicalPath);
-        if (
-          current.raw !== expected.raw ||
-          pathKey(await canonical(expected.logicalPath)) !==
-            pathKey(expected.path)
-        )
-          throw new Error(
-            `File changed before patch commit: ${expected.logicalPath}`,
-          );
+        const current = await assertUnchanged(expected);
         if (contents === current.raw) {
           completed.push(`${status} ${current.logicalPath}`);
           return;
@@ -231,31 +248,49 @@ export async function executePatch(
             } catch (inspectionError) {
               failed = undefined;
               uncertain.push(
-                `${current.logicalPath}: ${inspectionError instanceof Error ? inspectionError.message : String(inspectionError)}`,
+                `${current.logicalPath}: ${errorMessage(inspectionError)}`,
               );
             }
           }
           if (failed) {
-            if (failed.raw === current.raw) {
-              if (previousUndo) upsertUndo(store, current.path, previousUndo);
-              else deleteUndo(store, current.path);
-            } else {
-              saveUndo(
-                store,
-                original,
-                originalHashes.get(current.path) ?? [],
-                failed.raw,
-              );
-              if (original.raw === undefined) deleteUndo(store, current.path);
+            const changed = failed.raw !== current.raw;
+            if (changed)
               completed.push(
                 `${status} ${current.logicalPath} (changed despite error)`,
+              );
+            try {
+              if (changed && original.raw !== undefined) {
+                saveUndo(
+                  store,
+                  original,
+                  originalHashes.get(current.path) ?? [],
+                  failed.raw,
+                );
+              } else if (!changed && previousUndo) {
+                upsertUndo(store, current.path, previousUndo);
+              } else {
+                deleteUndo(store, current.path);
+              }
+            } catch (undoError) {
+              throw new AggregateError(
+                [error, undoError],
+                `${errorMessage(error)}\nCould not reconcile undo for ${current.logicalPath}: ${errorMessage(undoError)}`,
               );
             }
           }
           throw error;
         }
-        if (original.raw === undefined) deleteUndo(store, current.path);
         completed.push(`${status} ${current.logicalPath}`);
+        if (original.raw === undefined) {
+          try {
+            deleteUndo(store, current.path);
+          } catch (error) {
+            throw new Error(
+              `Could not clear stale undo for ${current.logicalPath}: ${errorMessage(error)}`,
+              { cause: error },
+            );
+          }
+        }
         const final = await snapshot(current.path, current.logicalPath);
         if (final.raw !== contents)
           throw new Error(
@@ -264,12 +299,13 @@ export async function executePatch(
         finals.set(current.path, final);
       };
       for (const change of changes) {
-        const currentSource = finals.get(change.source.path)!;
-        await assertUnchanged({
-          ...currentSource,
+        const source = {
+          ...finals.get(change.source.path)!,
           logicalPath: change.source.logicalPath,
-        });
+        };
         if (change.destination) {
+          const currentSource = await assertUnchanged(source);
+          await assertRemovalSource(currentSource);
           const target = finals.get(change.destination.path)!;
           await mutate(
             { ...target, logicalPath: change.destination.logicalPath },
@@ -280,13 +316,13 @@ export async function executePatch(
               : currentSource.info.mode & 0o7777,
           );
           await mutate(
-            { ...currentSource, logicalPath: change.source.logicalPath },
+            currentSource,
             undefined,
             "D",
           );
         } else
           await mutate(
-            { ...currentSource, logicalPath: change.source.logicalPath },
+            source,
             change.contents,
             change.kind === "add" ? "A" : change.kind === "delete" ? "D" : "M",
           );
@@ -359,7 +395,7 @@ export async function executePatch(
       ? `\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\n${uncertain.join("\n")}`
       : "";
     throw new Error(
-      `${error instanceof Error ? error.message : String(error)}\n${progress}${unknown}\nInspect the affected paths before retrying. Existing files have per-path undo_last_change; new files must be removed separately.`,
+      `${errorMessage(error)}\n${progress}${unknown}\nInspect the affected paths before retrying. Existing files may have per-path undo_last_change; new files must be removed separately.`,
       { cause: error },
     );
   }

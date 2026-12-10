@@ -79,6 +79,7 @@ async function harness() {
       handlers.set(name, list);
     },
     getActiveTools: () => active,
+    getAllTools: () => [...tools.values()],
     setActiveTools: (names: string[]) => {
       active = names;
     },
@@ -95,6 +96,9 @@ async function harness() {
       id: "gpt-6.1-sol",
     },
     hasUI: false,
+    get tools() {
+      return [...tools.values()];
+    },
     sessionManager: { getSessionId: () => cwd },
     executeTool: async (
       name: string,
@@ -710,6 +714,19 @@ test("EOF sentinel matches only the suffix and never searches behind the chunk c
   expect(await h.get("sample.txt")).toBe("keep\nLAST\n");
   await h.undo("sample.txt");
   expect(await h.get("sample.txt")).toBe("keep\nlast");
+});
+
+test("a required blank line must match an actual line", async () => {
+  for (const eof of ["", "\n*** End of File"]) {
+    const h = await harness();
+    await h.put("sample.txt", "keep\n");
+    const replaceBlank = `*** Update File: sample.txt\n@@\n-\n+replacement${eof}`;
+    await expect(h.patch(replaceBlank)).rejects.toThrow("Failed to find expected lines");
+    expect(await h.get("sample.txt")).toBe("keep\n");
+    await h.put("sample.txt", "keep\n\n");
+    await h.patch(replaceBlank);
+    expect(await h.get("sample.txt")).toBe("keep\nreplacement\n");
+  }
 });
 
 test("whitespace and Unicode fallback retains actual context text and endings", async () => {

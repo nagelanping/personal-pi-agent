@@ -7,7 +7,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { createApplyPatchTool } from "../../npm/node_modules/pi-gpt-enhance/src/apply-patch-tool.ts";
-import { executePatch } from "./execute.ts";
+import { executePatch, hasHashlineRead } from "./execute.ts";
 
 export { executePatch } from "./execute.ts";
 export { parsePatch } from "./patch.ts";
@@ -18,6 +18,7 @@ export default function hashlineApplyPatch(pi: ExtensionAPI): void {
   pi.registerTool({
     ...tool,
     label: "Hashline Apply Patch",
+    defaultActive: false,
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -41,7 +42,8 @@ export default function hashlineApplyPatch(pi: ExtensionAPI): void {
       (model.api === "openai-responses" ||
         model.api === "openai-codex-responses") &&
       /^(?:openai\/)?gpt-/.test(model.id) &&
-      active.includes("read");
+      active.includes("read") &&
+      hasHashlineRead(pi.getAllTools());
     if (eligible && !active.includes(tool.name))
       pi.setActiveTools([...active, tool.name]);
     else if (!eligible && active.includes(tool.name))

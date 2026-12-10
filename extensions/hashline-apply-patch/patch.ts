@@ -206,7 +206,8 @@ export function applyChunks(raw: string, path: string, chunks: Chunk[]): string 
     let old = chunk.oldLines;
     let added = chunk.newLines;
     let at = seek(lines, old, cursor, chunk.eof);
-    if (at === undefined && old.at(-1) === "") {
+    // A trailing blank can be optional, but it cannot be the entire match.
+    if (at === undefined && old.length > 1 && old.at(-1) === "") {
       old = old.slice(0, -1);
       if (added.at(-1) === "") added = added.slice(0, -1);
       at = seek(lines, old, cursor, chunk.eof);

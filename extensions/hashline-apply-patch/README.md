@@ -16,7 +16,7 @@
 - 保持 `~/.pi/agent/gpt-enhance.json` 的 `applyPatch: false`，避免工具冲突。
 - Pi 自动发现 `~/.pi/agent/extensions/hashline-apply-patch/index.ts`；若在 `~/.pi/agent/settings.json` 显式列出扩展路径，指向 `./extensions/hashline-apply-patch/index.ts`（或 `./extensions/hashline-apply-patch`）。
 - 执行 `/reload`。工具标签为 `Hashline Apply Patch`。
-- 仅在 `openai-responses` / `openai-codex-responses` 的 `gpt-*` 模型下启用，需 `read` 活动。
+- 默认不启用。扩展仅在 `openai-responses` / `openai-codex-responses` 的 `gpt-*` 模型下启用工具，并要求 `read` 已激活且声明 hashline 的结构化行结果。即使手动启用 `apply_patch`，缺少可调用的 hashline `read` 时也会在写入前拒绝补丁。
 
 提交普通文件文本，不要复制工具输出前缀：
 
@@ -81,7 +81,7 @@
 
 **补丁并非原子事务。** 权限变化、I/O 故障或锚点刷新失败可能导致部分操作完成。错误将列出已完成的操作。重试前需检查路径状态，按需撤销或删除新文件。
 
-写入函数抛错后，扩展重新检查文件。正文未变时保留此前的 undo；正文已变时按实际结果保存恢复快照，并报告 `changed despite error`。若结果无法读取，则报告状态未知并保留预备 undo；此时须先检查文件，预备 undo 可能因结果不匹配而拒绝恢复。
+写入函数抛错后，扩展重新检查文件。正文未变时恢复此前的 undo；正文已变时按实际结果保存恢复快照，并报告 `changed despite error`。若 SQLite 更新也失败，错误会同时说明写入故障和 undo 故障。若结果无法读取，则报告状态未知并保留预备 undo；此时须先检查文件，预备 undo 可能因结果不匹配而拒绝恢复。
 
 ## 保留的限制
 

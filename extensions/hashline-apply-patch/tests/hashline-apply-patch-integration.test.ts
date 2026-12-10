@@ -48,11 +48,14 @@ function latch() {
   return { promise, release };
 }
 
-async function harness(configure: ExtensionFactory = () => {}) {
+async function harness(
+  configure: ExtensionFactory = () => {},
+  paths = extensionPaths,
+) {
   const cwd = await mkdtemp(join(root, "case-"));
   const events = host.createEventBus();
   const extensions = await loadExtensions(
-    extensionPaths,
+    paths,
     cwd,
     events,
   );
@@ -174,6 +177,20 @@ test("real executeTool outcome contains result; patch anchors remain usable by a
   expect(calls.every((event) => event.parentToolCallId === h.parentId)).toBe(
     true,
   );
+});
+
+test("Pi's plain read is rejected before an Add publishes a new file", async () => {
+  const h = await harness(undefined, extensionPaths.slice(1));
+  expect(h.ctx.tools.some((tool) => tool.name === "read")).toBe(true);
+  const outcome = await h.ctx.executeTool("apply_patch", {
+    input: "*** Begin Patch\n*** Add File: new.txt\n+contents\n*** End Patch",
+  });
+  expect(outcome.isError).toBe(true);
+  expect(outcome.result.content).toContainEqual({
+    type: "text",
+    text: expect.stringContaining("requires the active hashline read tool"),
+  });
+  await expect(h.get("new.txt")).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 test("a registered outer apply_patch call runs nested reads and returns usable anchors", async () => {

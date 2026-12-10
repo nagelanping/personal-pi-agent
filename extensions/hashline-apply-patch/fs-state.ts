@@ -78,7 +78,7 @@ export async function assertRemovalSource(source: Snapshot): Promise<void> {
     throw new Error(`File changed before Delete/Move: ${source.logicalPath}`);
 }
 
-export async function assertUnchanged(source: Snapshot): Promise<void> {
+export async function assertUnchanged(source: Snapshot): Promise<Snapshot> {
   const current = await snapshot(source.path, source.logicalPath);
   if (
     pathKey(await canonical(source.logicalPath)) !== pathKey(source.path) ||
@@ -92,6 +92,7 @@ export async function assertUnchanged(source: Snapshot): Promise<void> {
     throw new Error(
       `File changed during patch preparation: ${source.logicalPath}. Read it again.`,
     );
+  return current;
 }
 
 export async function createFile(
@@ -105,8 +106,8 @@ export async function createFile(
     dirname(target.path),
     `.pi-apply-patch-${randomUUID()}`,
   );
+  const handle = await open(temporary, "wx", 0o600);
   try {
-    const handle = await open(temporary, "wx", 0o600);
     try {
       await handle.writeFile(contents, "utf8");
       await handle.chmod(mode);
