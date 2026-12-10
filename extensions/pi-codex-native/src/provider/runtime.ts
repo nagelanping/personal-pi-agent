@@ -13,6 +13,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGrammarToolInputProperties } from "../constrained-sampling.ts";
+import { assertCompactionReplayAllowed } from "../compaction/request-guard.ts";
 import { recoveryWindow, verifyRecoveryRequest } from "../contributions/context-recovery.ts";
 import { getCodexNativeSettings, type CodexNativeSettings } from "../settings.ts";
 import {
@@ -32,7 +33,7 @@ import {
 } from "./headers.ts";
 import { type CodexModel, getCodexModels } from "./models.ts";
 import { buildRequestBody } from "./request-body.ts";
-import { combineAbortSignals } from "./sse.ts";
+import { awaitWithAbort, combineAbortSignals } from "./sse.ts";
 import { type CodexTransportRecoveryDependencies, createCodexTransportStream } from "./transport-recovery.ts";
 import { type CodexTurnState, createCodexTurnState } from "./turn-state.ts";
 import type {
@@ -312,8 +313,10 @@ export class CodexProviderRuntime {
 		};
 
 		try {
-			await this.prewarmTransport(url, body, headers, accountId, options, state.turnState, this.getDiagnostics());
+			const prewarmTurnState = createCodexTurnState();
+			await this.prewarmTransport(url, body, headers, accountId, options, prewarmTurnState, this.getDiagnostics());
 			if (this.isCurrentPrewarm(input.sessionId, operation)) {
+				state.turnState.capturePrewarm(prewarmTurnState.current());
 				state.model = modelKey(input.model);
 				state.prewarmIdentity = identity;
 				state.plan = this.planFor(input.model, "websocket-cached", false);
@@ -332,6 +335,12 @@ export class CodexProviderRuntime {
 		const lifetimeSignal = this.sessionSignal(sessionId);
 		const signal = options?.signal ? AbortSignal.any([options.signal, lifetimeSignal]) : lifetimeSignal;
 		const state = sessionId && !signal.aborted ? this.ensureSession(sessionId) : undefined;
+		const window = state && recoveryWindow(sessionId);
+		if (window && sessionId && this.recoveryWindows.get(sessionId) !== window.id) {
+			// Retire the old lane before createCodexTransportStream captures the new request token.
+			this.resetTransportAfterCompaction(sessionId);
+			this.recoveryWindows.set(sessionId, window.id);
+		}
 		if (state && sessionId && options?.apiKey) {
 			this.requestAuth.set(sessionId, {
 				apiKey: options.apiKey,
@@ -351,11 +360,6 @@ export class CodexProviderRuntime {
 		const diagnostics = () => this.getDiagnostics();
 		const deps: CodexTransportRecoveryDependencies = {
 			prepareRequestBody: async (requestModel, requestContext, requestOptions) => {
-				const window = recoveryWindow(sessionId);
-				if (window && sessionId && this.recoveryWindows.get(sessionId) !== window.id) {
-					this.resetTransportAfterCompaction(sessionId);
-					this.recoveryWindows.set(sessionId, window.id);
-				}
 				const manager = sessionId ? this.sessionManagers.get(sessionId) : undefined;
 				const settings = this.getSettings(sessionId);
 				const allowed = (tool: { name: string }) =>
@@ -381,9 +385,12 @@ export class CodexProviderRuntime {
 						grammarToolInputProperties,
 					},
 				);
-				const nextBody = await requestOptions?.onPayload?.(body, requestModel);
+				const nextBody = requestOptions?.onPayload
+					? await awaitWithAbort(requestOptions.signal, () => requestOptions.onPayload?.(body, requestModel))
+					: undefined;
 				requestOptions?.signal?.throwIfAborted();
 				if (nextBody !== undefined) body = nextBody as ResponsesBody;
+				assertCompactionReplayAllowed(body);
 				if (requestOptions?.canonicalCompaction) {
 					const entries = manager?.getBranch() ?? [];
 					const trigger = body.input.at(-1);
@@ -447,16 +454,20 @@ export class CodexProviderRuntime {
 							const operation = this.beginPrewarm(sessionId);
 							const combinedSignal = combineAbortSignals([input.options.signal, operation.controller.signal]);
 							try {
+								const prewarmTurnState = createCodexTurnState();
 								await this.prewarmTransport(
 									input.url,
 									input.body,
 									input.headers,
 									input.accountId,
 									{ ...input.options, signal: combinedSignal.signal },
-									state.turnState,
+									prewarmTurnState,
 									this.getDiagnostics(),
 								);
-								if (this.isCurrentPrewarm(sessionId, operation)) state.prewarmIdentity = identity;
+								if (this.isCurrentPrewarm(sessionId, operation) && !combinedSignal.signal.aborted) {
+									state.turnState.capture(prewarmTurnState.current());
+									state.prewarmIdentity = identity;
+								}
 							} catch {
 								// Prewarm is an optimization. The request still uses the normal retry path.
 							} finally {

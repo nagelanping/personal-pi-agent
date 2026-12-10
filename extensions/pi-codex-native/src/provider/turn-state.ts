@@ -36,8 +36,9 @@ export function createCodexTurnState(): CodexTurnState {
 		current: () => value,
 		capture,
 		capturePrewarm(next) {
+			if (value !== undefined || !next?.trim()) return;
 			capture(next);
-			if (value !== undefined) prewarmed = true;
+			prewarmed = true;
 		},
 		beginTurn() {
 			if (prewarmed) {

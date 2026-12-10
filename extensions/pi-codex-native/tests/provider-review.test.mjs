@@ -17,6 +17,8 @@ const load = createJiti(import.meta.url, {
 const source = (path) => load.import(fileURLToPath(new URL(`../src/${path}.ts`, import.meta.url)));
 const { createCodexTransportStream } = await source("provider/transport-recovery");
 const { CodexProviderRuntime } = await source("provider/runtime");
+const { resolveCodexWebSocketUrl } = await source("provider/headers");
+const { canonicalCompactionRequestBody } = await source("provider/session-continuity");
 const { acquireWebSocket, closeOpenAICodexWebSocketSessions } = await source("provider/websocket-session-cache");
 const { parseSSE } = await source("provider/sse");
 const { openAIRequestAdapter } = await source("openai-request-adapter");
@@ -85,6 +87,58 @@ test("response callback failure cancels the unread body without a resend", { tim
   assert.match(output.errorMessage, /response observer failed/);
   assert.equal(requests, 1);
   assert.equal(cancelled, true);
+});
+
+test("SSE error body idle timeout cancels the reader without retrying a 400", { timeout: 2000 }, async () => {
+  let requests = 0;
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"error":')); },
+    cancel() { cancelled = true; return new Promise(() => {}); },
+  }), { status: 400 });
+  const output = await run({
+    timeoutMs: 10,
+    maxRetries: 1,
+    fetch: async () => { requests++; return response; },
+  }).result();
+  assert.equal(output.stopReason, "error");
+  assert.match(output.errorMessage, /idle timeout after 10ms/);
+  assert.equal(requests, 1);
+  assert.equal(cancelled, true);
+  assert.equal(response.body.locked, false);
+});
+
+test("cancellation ends the stream without waiting for pending callbacks", { timeout: 2000 }, async () => {
+  for (const hook of ["onPayload", "onResponse", "onProviderStreamEvent"]) {
+    const runtime = new CodexProviderRuntime({ getSettings: () => ({}) });
+    const entered = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const controller = new AbortController();
+    let requests = 0;
+    let cancelled = false;
+    try {
+      const stream = runtime.stream(model, { messages: [] }, {
+        ...defaults,
+        signal: controller.signal,
+        async fetch() {
+          requests++;
+          return new Response(new ReadableStream({
+            start(body) { body.enqueue(new TextEncoder().encode(encode(completed))); },
+            cancel() { cancelled = true; },
+          }));
+        },
+        [hook]() { entered.resolve(); return pending.promise; },
+      });
+      await entered.promise;
+      controller.abort();
+      assert.equal((await stream.result()).stopReason, "aborted", hook);
+      assert.equal(requests, hook === "onPayload" ? 0 : 1, hook);
+      assert.equal(cancelled, hook !== "onPayload", hook);
+    } finally {
+      pending.reject(new Error("late callback failure"));
+      runtime.shutdown();
+    }
+  }
 });
 
 test("raw SSE observer is awaited before normalization and also sees failures", { timeout: 2000 }, async () => {
@@ -225,6 +279,42 @@ test("session shutdown aborts an in-flight request before it can send after onPa
   assert.equal(runtime.getRuntimeState(sessionId), undefined);
 });
 
+test("the first response in a recovery window becomes canonical and survives an older result", { timeout: 2000 }, async (t) => {
+  const runtime = new CodexProviderRuntime({ getSettings: () => ({}) });
+  const sessionId = "provider-review-recovery-baseline";
+  const registryKey = Symbol.for("pi-context/window/v1");
+  const originalRegistry = globalThis[registryKey];
+  let window;
+  globalThis[registryKey] = { protocol: "pi-context/window/v1", version: 1, entries: () => [], snapshot: () => window };
+  const oldRequest = Promise.withResolvers();
+  const releaseOld = Promise.withResolvers();
+  t.after(() => {
+    releaseOld.resolve();
+    runtime.shutdown();
+    if (originalRegistry === undefined) delete globalThis[registryKey];
+    else globalThis[registryKey] = originalRegistry;
+  });
+  const send = (instructions, fetch) => runtime.stream(model, { messages: [] }, {
+    ...defaults, sessionId, fetch, onPayload: (body) => ({ ...body, instructions }),
+  }).result();
+  const baseline = () => canonicalCompactionRequestBody(sessionId, model.id, {
+    url: resolveCodexWebSocketUrl(model.baseUrl), accountId: "test-account",
+  });
+
+  const oldResult = send("old window", async () => {
+    oldRequest.resolve();
+    await releaseOld.promise;
+    return toResponse(completed);
+  });
+  await oldRequest.promise;
+  window = { id: "new-window", boundaryEntryId: "entry", checkpoint: "checkpoint" };
+  assert.equal((await send("new window", async () => toResponse(completed))).stopReason, "stop");
+  assert.equal(baseline()?.instructions, "new window");
+  releaseOld.resolve();
+  assert.equal((await oldResult).stopReason, "stop");
+  assert.equal(baseline()?.instructions, "new window");
+});
+
 test("simultaneous WebSocket handshakes retain only one socket for the route", { timeout: 2000 }, async (t) => {
   const sockets = [];
   const created = Promise.withResolvers();
@@ -298,6 +388,64 @@ test("WebSocket listens before sending and observes the raw terminal frame", { t
   assert.equal(failure.stopReason, "error");
   assert.match(failure.errorMessage, /stream observer failed/);
 });
+
+test("WebSocket prewarm publishes only successful turn state and only for its own turn", { timeout: 2000 }, async (t) => {
+  const requests = [];
+  let prewarms = 0;
+  class FakeSocket extends EventTarget {
+    readyState = 0;
+    constructor() {
+      super();
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      });
+    }
+    send(data) {
+      const body = JSON.parse(data);
+      const prewarm = body.generate === false;
+      requests.push({ prewarm, token: body.client_metadata?.["x-codex-turn-state"] });
+      const emit = (event) => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+      if (prewarm) {
+        prewarms++;
+        emit({ type: "response.metadata", headers: { "x-codex-turn-state": `prewarm-${prewarms}` } });
+        if (prewarms === 1) {
+          emit({ type: "response.failed", response: { error: { code: "invalid_request" } } });
+          return;
+        }
+      }
+      emit(completed);
+    }
+    close() { this.readyState = 3; }
+  }
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  const runtime = new CodexProviderRuntime({ getSettings: () => ({}) });
+  t.after(() => {
+    runtime.shutdown();
+    globalThis.WebSocket = originalWebSocket;
+  });
+  for (const content of ["one", "two", "three"]) {
+    const output = await runtime.stream(model, { messages: [{ role: "user", content, timestamp: 0 }] }, {
+      ...defaults,
+      sessionId: "provider-review-prewarm",
+      transport: "websocket-cached",
+      timeoutMs: 100,
+      env: { NO_PROXY: "*" },
+      fetch: async () => assert.fail("unexpected SSE fallback"),
+    }).result();
+    assert.equal(output.stopReason, "stop", output.errorMessage);
+  }
+  assert.deepEqual(requests, [
+    { prewarm: true, token: undefined },
+    { prewarm: false, token: undefined },
+    { prewarm: true, token: undefined },
+    { prewarm: false, token: "prewarm-2" },
+    { prewarm: true, token: undefined },
+    { prewarm: false, token: "prewarm-3" },
+  ]);
+});
+
 test("verbosity merges only in its API layout without replacing another hook's text value", () => {
   const responses = openAIRequestAdapter(model);
   const payload = { text: { format: { type: "json_schema" } } };

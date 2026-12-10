@@ -208,7 +208,7 @@ export async function prewarmWebSocket(
 				socket,
 				options.signal,
 				idleTimeoutMs,
-				(value) => turnState?.capturePrewarm(value),
+				(value) => turnState?.capture(value),
 				() => socket.send(JSON.stringify({ type: "response.create", ...body, generate: false })),
 			),
 		)) {

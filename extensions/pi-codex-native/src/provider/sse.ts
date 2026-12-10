@@ -54,6 +54,26 @@ export function normalizeTimeoutMs(value: number | undefined, optionName: string
 	return Math.floor(value);
 }
 
+export async function awaitWithAbort<T>(signal: AbortSignal | undefined, run: () => T | PromiseLike<T>): Promise<T> {
+	if (!signal) return run();
+	signal.throwIfAborted();
+	let onAbort: (() => void) | undefined;
+	try {
+		return await new Promise<T>((resolve, reject) => {
+			onAbort = () => reject(signal.reason);
+			signal.addEventListener("abort", onAbort, { once: true });
+			Promise.resolve()
+				.then(() => {
+					signal.throwIfAborted();
+					return run();
+				})
+				.then(resolve, reject);
+		});
+	} finally {
+		if (onAbort) signal.removeEventListener("abort", onAbort);
+	}
+}
+
 export function combineAbortSignals(signals: Array<AbortSignal | undefined>): {
 	signal: AbortSignal;
 	cleanup: () => void;
@@ -106,16 +126,14 @@ export function parseStreamEvent(data: string): StreamEventShape | undefined {
 	return undefined;
 }
 
-export async function* parseSSE(
+export async function* readResponseBody(
 	response: Response,
 	signal?: AbortSignal,
 	idleTimeoutMs?: number,
-): AsyncIterable<StreamEventShape> {
+): AsyncIterable<ReadableStreamReadResult<Uint8Array>> {
 	if (!response.body) return;
 
 	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
 	const onAbort = () => {
 		void reader.cancel().catch(() => {});
 	};
@@ -123,12 +141,10 @@ export async function* parseSSE(
 
 	try {
 		while (true) {
-			if (signal?.aborted) {
-				throw new Error("Request was aborted");
-			}
+			signal?.throwIfAborted();
 			let idleTimer: ReturnType<typeof setTimeout> | undefined;
 			const read = reader.read();
-			const { done, value } =
+			const result =
 				idleTimeoutMs === undefined || idleTimeoutMs <= 0
 					? await read
 					: await Promise.race([
@@ -142,44 +158,47 @@ export async function* parseSSE(
 						]).finally(() => {
 							if (idleTimer) clearTimeout(idleTimer);
 						});
-			if (signal?.aborted) {
-				throw new Error("Request was aborted");
-			}
-			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-			const trailingCarriageReturn = !done && buffer.endsWith("\r");
-			const complete = trailingCarriageReturn ? buffer.slice(0, -1) : buffer;
-			buffer = complete.replace(/\r\n/g, "\n").replace(/\r/g, "\n") + (trailingCarriageReturn ? "\r" : "");
-			let idx = buffer.indexOf("\n\n");
-			while (idx !== -1) {
-				signal?.throwIfAborted();
-				const chunk = buffer.slice(0, idx);
-				buffer = buffer.slice(idx + 2);
-				const dataLines = chunk
-					.split("\n")
-					.filter((line) => line.startsWith("data:"))
-					.map((line) => line.slice(5).trim());
-				if (dataLines.length > 0) {
-					const data = dataLines.join("\n").trim();
-					if (data && data !== "[DONE]") {
-						const event = parseStreamEvent(data);
-						if (event) yield event;
-					}
-				}
-				idx = buffer.indexOf("\n\n");
-			}
-			if (done) break;
+			signal?.throwIfAborted();
+			yield result;
+			if (result.done) break;
 		}
 	} finally {
 		signal?.removeEventListener("abort", onAbort);
-		try {
-			await reader.cancel();
-		} catch {
-			// ignore cancellation errors
-		}
-		try {
-			reader.releaseLock();
-		} catch {
-			// ignore lock release errors
+		// An underlying source may take time to finish cancellation.
+		onAbort();
+		reader.releaseLock();
+	}
+}
+
+export async function* parseSSE(
+	response: Response,
+	signal?: AbortSignal,
+	idleTimeoutMs?: number,
+): AsyncIterable<StreamEventShape> {
+	const decoder = new TextDecoder();
+	let buffer = "";
+	for await (const { done, value } of readResponseBody(response, signal, idleTimeoutMs)) {
+		buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+		const trailingCarriageReturn = !done && buffer.endsWith("\r");
+		const complete = trailingCarriageReturn ? buffer.slice(0, -1) : buffer;
+		buffer = complete.replace(/\r\n/g, "\n").replace(/\r/g, "\n") + (trailingCarriageReturn ? "\r" : "");
+		let idx = buffer.indexOf("\n\n");
+		while (idx !== -1) {
+			signal?.throwIfAborted();
+			const chunk = buffer.slice(0, idx);
+			buffer = buffer.slice(idx + 2);
+			const dataLines = chunk
+				.split("\n")
+				.filter((line) => line.startsWith("data:"))
+				.map((line) => line.slice(5).trim());
+			if (dataLines.length > 0) {
+				const data = dataLines.join("\n").trim();
+				if (data && data !== "[DONE]") {
+					const event = parseStreamEvent(data);
+					if (event) yield event;
+				}
+			}
+			idx = buffer.indexOf("\n\n");
 		}
 	}
 }

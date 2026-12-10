@@ -39,6 +39,7 @@ import {
 } from "./headers.ts";
 import { codexDiagnosticsFailure, noThrowCodexDiagnosticsSink } from "./diagnostic-failure.ts";
 import {
+	awaitWithAbort,
 	compressRequestBodyZstd,
 	createSSEHeaderTimeout,
 	normalizeTimeoutMs,
@@ -199,6 +200,7 @@ async function openCodexSSE<TApi extends Api>(
 	baseHeaders: Headers,
 	options: OpenAICodexStreamOptions | undefined,
 	turnState: CodexTurnState | undefined,
+	idleTimeoutMs: number | undefined,
 ): Promise<Response> {
 	let lastError: Error | undefined;
 	const requestFetch = options?.fetch ?? globalThis.fetch;
@@ -236,7 +238,11 @@ async function openCodexSSE<TApi extends Api>(
 
 		try {
 			options?.signal?.throwIfAborted();
-			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			if (options?.onResponse) {
+				await awaitWithAbort(options.signal, () =>
+					options.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model),
+				);
+			}
 			options?.signal?.throwIfAborted();
 		} catch (error) {
 			if (response.body) void response.body.cancel().catch(() => {});
@@ -248,7 +254,10 @@ async function openCodexSSE<TApi extends Api>(
 			return response;
 		}
 
-		const info = await parseErrorResponse(response);
+		const info = await parseErrorResponse(response, options?.signal, idleTimeoutMs).catch((error: unknown) => {
+			if (options?.signal?.aborted || isRetryableStreamStatus(response.status)) throw error;
+			throw new NonRetryableProviderError(error instanceof Error ? error.message : String(error), { cause: error });
+		});
 		const message = info.friendlyMessage || info.message;
 		if (info.code === "server_is_overloaded" || info.code === "slow_down") {
 			throw createCodexHttpError(message, info.code, response.status);
@@ -528,7 +537,14 @@ export function createCodexTransportStream<TApi extends Api>(
 						sentInputItems: body.input.length,
 						...(canonicalHistory ? { canonicalHistory } : {}),
 					});
-					const response = await openCodexSSE(model, sseBody, baseSseHeaders, effectiveOptions, deps.turnState);
+					const response = await openCodexSSE(
+						model,
+						sseBody,
+						baseSseHeaders,
+						effectiveOptions,
+						deps.turnState,
+						sseIdleTimeoutMs,
+					);
 					if (!response.body) throw new Error("No response body");
 					if (!streamStarted) {
 						streamStarted = true;

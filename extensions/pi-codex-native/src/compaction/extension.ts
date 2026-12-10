@@ -21,10 +21,11 @@ import {
 	serializeLiveTailToResponsesInput,
 } from "./payload-rewrite.ts";
 import { executeRemoteCompactionV2 } from "./remote-v2-client.ts";
+import { canonicalCompactionOutput } from "./remote-v2-history.ts";
+import { blockCompactionReplay } from "./request-guard.ts";
 import {
 	type NativeCompactionRuntime,
 	type NativeCompactionRuntimeHooks,
-	type ResponsesCompatibleRequestPayload,
 	resolveNativeCompactionEnvironment,
 } from "./runtime.ts";
 import {
@@ -39,15 +40,6 @@ import {
 	NATIVE_COMPACTION_SHIM_SUMMARY,
 } from "./types.ts";
 
-type PendingFallback = {
-	window: ResponsesInputItem[];
-	provider: string;
-	api: string;
-	baseUrl: string;
-	sessionId: string;
-};
-
-const pendingFallbacks = new WeakMap<object, PendingFallback>();
 const reportedReplayFailures = new Map<string, Set<string>>();
 
 function reportReplayFailureOnce(ctx: ExtensionContext, failureKey: string, message: string): void {
@@ -79,56 +71,29 @@ function cloneWindow(window: readonly unknown[]): ResponsesInputItem[] | undefin
 	return window.map((item) => structuredClone(item) as ResponsesInputItem);
 }
 
-function matchesRuntime(
-	pending: Pick<PendingFallback, "provider" | "api" | "baseUrl">,
-	runtime: Pick<NativeCompactionRuntime, "provider" | "api" | "baseUrl">,
-): boolean {
-	return pending.provider === runtime.provider && pending.api === runtime.api && pending.baseUrl === runtime.baseUrl;
-}
-
-function stashFallback(
-	ctx: ExtensionContext,
-	runtime: NativeCompactionRuntime,
-	latest: ReturnType<typeof resolveLatestNativeCompactionEntry>,
-	signal?: AbortSignal,
-): boolean {
-	pendingFallbacks.delete(ctx.sessionManager);
-	if (!latest.ok) return false;
-	const window = cloneWindow(latest.entry.details?.compactedWindow ?? []);
-	if (!window?.length) return false;
-	const pending: PendingFallback = {
-		window,
-		provider: runtime.provider,
-		api: runtime.api,
-		baseUrl: runtime.baseUrl,
-		sessionId: ctx.sessionManager.getSessionId(),
-	};
-	pendingFallbacks.set(ctx.sessionManager, pending);
-	signal?.addEventListener(
-		"abort",
-		() => {
-			if (pendingFallbacks.get(ctx.sessionManager) === pending) pendingFallbacks.delete(ctx.sessionManager);
-		},
-		{ once: true },
-	);
-	return true;
+function requiresNativeReplay(latest: ReturnType<typeof resolveLatestNativeCompactionEntry>): boolean {
+	const entry = latest.ok ? latest.entry : latest.latestCompaction;
+	if (!entry) return false;
+	const summary = entry.summary.trim();
+	return summary === NATIVE_COMPACTION_SHIM_SUMMARY || (latest.ok && !summary);
 }
 
 function handleNativeFailure(
 	ctx: ExtensionContext,
 	message: string,
 	fallbackCompaction: boolean,
-	runtime: NativeCompactionRuntime,
 	latest: ReturnType<typeof resolveLatestNativeCompactionEntry>,
-	signal?: AbortSignal,
 ): { cancel: true } | undefined {
 	if (!fallbackCompaction) {
-		pendingFallbacks.delete(ctx.sessionManager);
 		notify(ctx, `${message} Pi fallback compaction is disabled.`);
 		return { cancel: true };
 	}
-	const preserved = stashFallback(ctx, runtime, latest, signal);
-	notify(ctx, `${message} Pi compaction will run.${preserved ? " The prior remote checkpoint will be included." : ""}`);
+	// Pi's built-in summarizer does not run before_provider_request.
+	if (requiresNativeReplay(latest)) {
+		notify(ctx, `${message} Pi compaction was cancelled because the prior checkpoint has no readable summary.`);
+		return { cancel: true };
+	}
+	notify(ctx, `${message} Pi compaction will run.`);
 	return undefined;
 }
 
@@ -148,52 +113,6 @@ function withoutStalePromptEnvelope(input: readonly ResponsesInputItem[]): Respo
 		if (record.role === "developer" && text.startsWith('<pi_system_prompt_developer_message id="')) return false;
 		return record.role !== "user" || !text.startsWith("# AGENTS.md instructions for ");
 	});
-}
-
-function isPiCompactionRequest(payload: ResponsesCompatibleRequestPayload): boolean {
-	return (
-		typeof payload.instructions === "string" &&
-		payload.instructions.startsWith("You are a context summarization assistant.")
-	);
-}
-
-async function injectPendingFallback(
-	payload: unknown,
-	ctx: ExtensionContext,
-	hooks?: NativeCompactionRuntimeHooks,
-): Promise<ResponsesCompatibleRequestPayload | undefined> {
-	const pending = pendingFallbacks.get(ctx.sessionManager);
-	if (!pending || !isRecord(payload) || typeof payload.model !== "string" || !Array.isArray(payload.input))
-		return undefined;
-	const request = payload as ResponsesCompatibleRequestPayload;
-	if (pending.sessionId !== ctx.sessionManager.getSessionId()) {
-		pendingFallbacks.delete(ctx.sessionManager);
-		return undefined;
-	}
-	if (!isPiCompactionRequest(request)) return undefined;
-	const resolution = await resolveNativeCompactionEnvironment(ctx, hooks, request);
-	if (
-		pendingFallbacks.get(ctx.sessionManager) !== pending ||
-		!resolution.ok ||
-		!matchesRuntime(pending, resolution.runtime)
-	)
-		return undefined;
-
-	let insertAt = 0;
-	while (insertAt < request.input.length) {
-		const item = request.input[insertAt];
-		if (!isRecord(item) || (item.role !== "system" && item.role !== "developer")) break;
-		insertAt++;
-	}
-	pendingFallbacks.delete(ctx.sessionManager);
-	return {
-		...request,
-		input: [
-			...request.input.slice(0, insertAt),
-			...pending.window.map((item) => structuredClone(item)),
-			...request.input.slice(insertAt),
-		],
-	};
 }
 
 function reasoningOptions(pi: ExtensionAPI, model: Model<Api>): NativeCompactionRequestOptions["reasoning"] {
@@ -303,26 +222,28 @@ async function handleBeforeCompact(
 	const settings = getSettings();
 	const fallbackCompaction = !windowMessages && settings.fallbackCompaction;
 	const portableCompaction = !windowMessages && settings.portableCompaction;
+	const branch = windowMessages && recoveryWindow(ctx.sessionManager.getSessionId()) ? [] : ctx.sessionManager.getBranch();
+	const prior = resolveLatestNativeCompactionEntry(branch);
 	const resolution = await resolveNativeCompactionEnvironment(ctx, hooks);
 	if (!resolution.ok) {
-		notify(ctx, `Remote compaction is unavailable (${resolution.reason}); compaction was cancelled.`);
-		return { cancel: true };
+		return handleNativeFailure(ctx, `Remote compaction is unavailable (${resolution.reason}).`, fallbackCompaction, prior);
 	}
 	const runtime = resolution.runtime;
 	const latest = resolveLatestNativeCompactionEntry(
-		windowMessages && recoveryWindow(ctx.sessionManager.getSessionId()) ? [] : ctx.sessionManager.getBranch(),
+		branch,
 		{
 			provider: runtime.provider,
 			api: runtime.api,
 			baseUrl: runtime.baseUrl,
 		},
 	);
-	if (!latest.ok && latest.reason === "latest-native-compaction-mismatch") {
-		notify(
+	if (!latest.ok && (latest.reason === "latest-native-compaction-mismatch" || requiresNativeReplay(latest))) {
+		return handleNativeFailure(
 			ctx,
-			"Remote compaction cannot reuse the latest checkpoint with this provider endpoint; compaction was cancelled.",
+			"Remote compaction cannot reuse the latest checkpoint.",
+			fallbackCompaction,
+			prior,
 		);
-		return { cancel: true };
 	}
 	let envelope: PromptEnvelope | undefined;
 	try {
@@ -336,9 +257,7 @@ async function handleBeforeCompact(
 				ctx,
 				"The current prompt envelope is not available yet.",
 				fallbackCompaction,
-				runtime,
 				latest,
-				event.signal,
 			);
 		}
 		envelope = currentEnvelope.envelope;
@@ -357,8 +276,9 @@ async function handleBeforeCompact(
 	if (event.customInstructions?.trim()) {
 		notify(ctx, "Remote compaction uses the active system prompt and ignores custom /compact guidance.", "warning");
 	}
+	// A standalone summary cannot fill a gap left by an earlier opaque-only checkpoint.
 	const portable =
-		portableCompaction && event.preparation
+		portableCompaction && event.preparation && !requiresNativeReplay(latest)
 			? await portableSummary({ ...event, preparation: event.preparation }, ctx)
 			: undefined;
 	const tools = activeTools(pi);
@@ -386,9 +306,7 @@ async function handleBeforeCompact(
 			ctx,
 			`Remote compaction failed (${message}).`,
 			fallbackCompaction,
-			runtime,
 			latest,
-			event.signal,
 		);
 	}
 	if (!result.ok) {
@@ -397,9 +315,7 @@ async function handleBeforeCompact(
 			ctx,
 			`Remote compaction failed (${result.reason}).`,
 			fallbackCompaction,
-			runtime,
 			latest,
-			event.signal,
 		);
 	}
 	try {
@@ -436,9 +352,7 @@ async function handleBeforeCompact(
 			ctx,
 			"Remote compaction returned an invalid replay window.",
 			fallbackCompaction,
-			runtime,
 			latest,
-			event.signal,
 		);
 	}
 }
@@ -448,65 +362,62 @@ async function handleBeforeProviderRequest(
 	ctx: ExtensionContext,
 	hooks?: NativeCompactionRuntimeHooks,
 ) {
+	if (ctx.model?.provider !== "openai-codex" || ctx.model.api !== "openai-codex-responses") return undefined;
+	const payload = event.payload;
+	if (!isRecord(payload)) return undefined;
 	const window = recoveryWindow(ctx.sessionManager.getSessionId());
 	if (window) {
-		if (
-			!window.providerCheckpoint ||
-			ctx.model?.provider !== "openai-codex" ||
-			ctx.model.api !== "openai-codex-responses"
-		)
-			return;
-		if (!isRecord(event.payload) || !Array.isArray(event.payload.input) || event.payload.model !== ctx.model.id) return;
+		if (!window.providerCheckpoint || !Array.isArray(payload.input)) return;
 		// Isolated summarization requests must not inherit the main session's encrypted history.
-		if (!JSON.stringify(event.payload.input).includes(`Current window: ${window.id}`)) return;
+		if (!JSON.stringify(payload.input).includes(`Current window: ${window.id}`)) return;
 		try {
+			if (payload.model !== ctx.model.id) throw new Error("The request model does not match the selected model");
 			return {
-				...event.payload,
-				input: replayWindowCheckpoint(window.providerCheckpoint, ctx.model, event.payload.input),
+				...payload,
+				input: replayWindowCheckpoint(window.providerCheckpoint, ctx.model, payload.input),
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			reportReplayFailureOnce(
-				ctx,
-				`window:${window.id}:${message}`,
-				`Remote compaction window replay skipped (${message}). Subsequent requests will continue without replaying this checkpoint.`,
-			);
-			return undefined;
+			return blockCompactionReplay(payload, `Request blocked: recovery window checkpoint could not be replayed (${message}).`);
 		}
 	}
-	const fallback = await injectPendingFallback(event.payload, ctx, hooks);
-	if (fallback) return fallback;
-	if (ctx.model?.provider !== "openai-codex" || ctx.model.api !== "openai-codex-responses") return undefined;
-	const latest = resolveLatestNativeCompactionEntry(ctx.sessionManager.getBranch());
-	if (!latest.ok) return undefined;
-	const resolution = await resolveNativeCompactionEnvironment(ctx, hooks, event.payload);
-	if (!resolution.ok) return undefined;
-	const runtime = resolution.runtime;
-	const matching = resolveLatestNativeCompactionEntry(ctx.sessionManager.getBranch(), {
-		provider: runtime.provider,
-		api: runtime.api,
-		baseUrl: runtime.baseUrl,
-	});
-	if (!matching.ok) {
-		reportReplayFailureOnce(
-			ctx,
-			`endpoint:${latest.entry.id}:${runtime.provider}:${runtime.api}:${runtime.baseUrl}`,
-			"Remote compaction replay cannot use the latest checkpoint with this provider endpoint; falling back to standard context.",
-		);
+	const branch = ctx.sessionManager.getBranch();
+	const latest = resolveLatestNativeCompactionEntry(branch);
+	const failed = (reason: string) => {
+		const message = `Remote compaction checkpoint could not be replayed (${reason}).`;
+		if (requiresNativeReplay(latest)) {
+			return blockCompactionReplay(payload, `Request blocked: ${message} Restore the checkpoint or rebuild a readable summary.`);
+		}
+		if (latest.ok) reportReplayFailureOnce(ctx, `${latest.entry.id}:${reason}`, `${message} Using the readable summary.`);
 		return undefined;
+	};
+	if (!latest.ok) return failed(latest.reason);
+	try {
+		const resolution = await resolveNativeCompactionEnvironment(ctx, hooks, payload);
+		if (!resolution.ok) return failed(resolution.reason);
+		const runtime = resolution.runtime;
+		const matching = resolveLatestNativeCompactionEntry(branch, {
+			provider: runtime.provider,
+			api: runtime.api,
+			baseUrl: runtime.baseUrl,
+		});
+		if (!matching.ok) return failed(matching.reason);
+		if (!runtime.payload) return failed("missing request payload");
+		if (matching.entry.details?.compactedWindow.filter(canonicalCompactionOutput).length !== 1) {
+			return failed("invalid checkpoint");
+		}
+		const rewrite = rewriteResponsesPayloadWithNativeReplay({
+			model: runtime.currentModel,
+			payload: runtime.payload,
+			branchEntries: branch,
+			compactionEntry: matching.entry,
+		});
+		if (rewrite.ok) return rewrite.rewrittenPayload;
+		const detail = rewrite.parity?.mismatches.slice(0, 3).join("; ");
+		return failed(detail ? `${rewrite.reason}: ${detail}` : rewrite.reason);
+	} catch (error) {
+		return failed(error instanceof Error ? error.message : String(error));
 	}
-	if (!runtime.payload) return undefined;
-	const rewrite = rewriteResponsesPayloadWithNativeReplay({
-		model: runtime.currentModel,
-		payload: runtime.payload,
-		branchEntries: ctx.sessionManager.getBranch(),
-		compactionEntry: matching.entry,
-	});
-	if (rewrite.ok) return rewrite.rewrittenPayload;
-	const detail = rewrite.parity?.mismatches.slice(0, 3).join("; ");
-	const message = `Remote compaction replay skipped (${rewrite.reason})${detail ? `: ${detail}` : ""}. Falling back to standard context.`;
-	reportReplayFailureOnce(ctx, `rewrite:${matching.entry.id}:${rewrite.reason}`, message);
-	return undefined;
 }
 
 export default function registerNativeCompaction(
@@ -557,18 +468,13 @@ export default function registerNativeCompaction(
 	});
 	pi.on("before_provider_request", (event, ctx) => handleBeforeProviderRequest(event, ctx, hooks));
 	pi.on("session_compact", (_event, ctx) => {
-		pendingFallbacks.delete(ctx.sessionManager);
 		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
-	});
-	pi.on("session_compact_failed", (_event, ctx) => {
-		pendingFallbacks.delete(ctx.sessionManager);
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		disposeCheckpoint();
-		pendingFallbacks.delete(ctx.sessionManager);
 		clearReportedReplayFailures(ctx.sessionManager.getSessionId());
 	});
 }

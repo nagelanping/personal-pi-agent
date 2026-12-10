@@ -553,6 +553,7 @@ test("/codex fast switches service_tier and footer status live across model chan
 test("native compaction replay failure notifies once and does not throw or spam on subsequent requests", async () => {
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-replay-once-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
+  let shutdown;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
     const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
@@ -582,7 +583,7 @@ test("native compaction replay failure notifies once and does not throw or spam 
         id: "cmp-replay-1",
         parentId: null,
         timestamp: "2026-12-10T00:00:00.000Z",
-        summary: "This conversation was compacted natively on the remote provider.",
+        summary: "The user is checking compaction replay; the previous run stopped at the replay boundary.",
         firstKeptEntryId: "missing-entry-id",
         tokensBefore: 100000,
         details: {
@@ -635,6 +636,7 @@ test("native compaction replay failure notifies once and does not throw or spam 
       },
     };
 
+    shutdown = () => callHandlers("session_shutdown", { reason: "quit" }, codexCtx);
     const payload = {
       model: "gpt-5.4",
       instructions: "You are Pi.",
@@ -643,27 +645,30 @@ test("native compaction replay failure notifies once and does not throw or spam 
 
     // First request: warns once, does not throw
     await callHandlers("before_provider_request", { payload }, codexCtx);
-    const replayWarnings1 = notifications.filter((n) => n.msg.includes("Remote compaction replay"));
+    const replayWarnings1 = notifications.filter((n) => n.msg.includes("Using the readable summary."));
     assert.equal(replayWarnings1.length, 1);
     assert.equal(replayWarnings1[0].level, "warning");
 
     // Second & third requests: zero additional warnings, still does not throw
     await callHandlers("before_provider_request", { payload }, codexCtx);
     await callHandlers("before_provider_request", { payload }, codexCtx);
-    const replayWarningsAfter = notifications.filter((n) => n.msg.includes("Remote compaction replay"));
+    const replayWarningsAfter = notifications.filter((n) => n.msg.includes("Using the readable summary."));
     assert.equal(replayWarningsAfter.length, 1);
 
     // After session_compact, deduplication resets
     await callHandlers("session_compact", {}, codexCtx);
     await callHandlers("before_provider_request", { payload }, codexCtx);
-    const replayWarningsReset = notifications.filter((n) => n.msg.includes("Remote compaction replay"));
+    const replayWarningsReset = notifications.filter((n) => n.msg.includes("Using the readable summary."));
     assert.equal(replayWarningsReset.length, 2);
 
-    await callHandlers("session_shutdown", { reason: "quit" }, codexCtx);
   } finally {
-    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousDir;
-    rmSync(temp, { recursive: true, force: true });
+    try {
+      await shutdown?.();
+    } finally {
+      if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousDir;
+      rmSync(temp, { recursive: true, force: true });
+    }
   }
 });
 
@@ -886,7 +891,7 @@ test("disabling Luna Reserve suppresses automatic return checks", async (t) => {
   assert.equal(authReads, 0);
 });
 
-test("a failed Pi compaction clears its pending native fallback checkpoint", async (t) => {
+async function nativeCompactionFixture(t) {
   const { default: registerNativeCompaction } = await importCodexModule("compaction/extension.ts");
   const handlers = new Map();
   registerNativeCompaction({
@@ -913,25 +918,103 @@ test("a failed Pi compaction clears its pending native fallback checkpoint", asy
     model,
     hasUI: true,
     ui: { notify: (message) => notifications.push(message) },
-    sessionManager: { getSessionId: () => "failed-fallback", getBranch: () => branch, getLeafId: () => "cmp" },
+    sessionManager: { getSessionId: () => "compaction-guard", getBranch: () => branch, getLeafId: () => "cmp" },
     modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "mock" }), getRegisteredNativeProvider: () => undefined },
     getContextUsage: () => ({ tokens: 100_000 }),
     getSystemPrompt: () => "Test system prompt",
   };
   const notifications = [];
   t.after(() => handlers.get("session_shutdown")({}, ctx));
-  const event = { signal: new AbortController().signal };
   const payload = {
     model: model.id,
-    instructions: "You are a context summarization assistant.",
-    input: [{ role: "user", content: [{ type: "input_text", text: "Test summary request" }] }],
+    instructions: "Test system prompt",
+    input: [{ role: "user", content: [{ type: "input_text", text: "Test request" }] }],
   };
-  const request = { payload };
-  const result = await handlers.get("session_before_compact")(event, ctx);
-  assert.equal(result, undefined, notifications.join("\n"));
-  const injected = await handlers.get("before_provider_request")(request, ctx);
-  assert.deepEqual(injected.input, [checkpoint, ...payload.input]);
+  return { handlers, ctx, branch, checkpoint, payload, notifications };
+}
+
+test("remote compaction failure only permits Pi fallback with a readable prior summary", async (t) => {
+  const { handlers, ctx, branch, notifications } = await nativeCompactionFixture(t);
+  const event = { signal: new AbortController().signal };
+  branch[0].summary = "[OpenAI native compaction checkpoint]";
+  assert.deepEqual(await handlers.get("session_before_compact")(event, ctx), { cancel: true });
+  assert.match(notifications.at(-1), /no readable summary/);
+  branch[0].summary = "Test summary";
   assert.equal(await handlers.get("session_before_compact")(event, ctx), undefined);
-  await handlers.get("session_compact_failed")({}, ctx);
-  assert.equal(await handlers.get("before_provider_request")(request, ctx), undefined);
+  assert.match(notifications.at(-1), /Pi compaction will run/);
+});
+
+test("ordinary request replay fails closed only when there is no readable summary", async (t) => {
+  const { handlers, ctx, branch, payload, notifications } = await nativeCompactionFixture(t);
+  const { assertCompactionReplayAllowed } = await importCodexModule("compaction/request-guard.ts");
+  const request = { payload };
+  branch[0].summary = "[OpenAI native compaction checkpoint]";
+  const wrongEndpoint = { ...ctx, model: { ...ctx.model, baseUrl: "https://other.example" } };
+  const mismatch = await handlers.get("before_provider_request")(request, wrongEndpoint);
+  assert.throws(() => assertCompactionReplayAllowed({ ...mismatch }), /Request blocked.*mismatch/);
+  assert.equal(JSON.stringify(mismatch), JSON.stringify(payload));
+  const historyMismatch = await handlers.get("before_provider_request")(request, ctx);
+  assert.throws(() => assertCompactionReplayAllowed(historyMismatch), /expected-pi-replay-mismatch/);
+
+  branch[0].summary = "Test summary";
+  assert.equal(await handlers.get("before_provider_request")(request, wrongEndpoint), undefined);
+  assert.match(notifications.at(-1), /Using the readable summary/);
+});
+
+test("recovery requests fail closed on invalid checkpoints and allow valid replay", async (t) => {
+  const { handlers, ctx, branch, checkpoint, payload } = await nativeCompactionFixture(t);
+  const { assertCompactionReplayAllowed } = await importCodexModule("compaction/request-guard.ts");
+  const key = Symbol.for("pi-context/window/v1");
+  const original = globalThis[key];
+  t.after(() => {
+    if (original === undefined) delete globalThis[key];
+    else globalThis[key] = original;
+  });
+  const window = { id: "restore-test", providerCheckpoint: "invalid JSON" };
+  globalThis[key] = {
+    protocol: "pi-context/window/v1",
+    version: 1,
+    entries: () => [],
+    snapshot: (id) => id === ctx.sessionManager.getSessionId() ? window : undefined,
+  };
+  const recoveryPayload = {
+    ...payload,
+    input: [{ role: "user", content: [{ type: "input_text", text: `Current window: ${window.id}` }] }],
+  };
+  const blocked = await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx);
+  assert.throws(() => assertCompactionReplayAllowed(blocked), /Request blocked: recovery window checkpoint/);
+  assert.equal(await handlers.get("before_provider_request")({ payload }, ctx), undefined);
+
+  window.providerCheckpoint = JSON.stringify(branch[0].details);
+  const wrongEndpoint = { ...ctx, model: { ...ctx.model, baseUrl: "https://other.example" } };
+  const mismatch = await handlers.get("before_provider_request")({ payload: recoveryPayload }, wrongEndpoint);
+  assert.throws(() => assertCompactionReplayAllowed(mismatch), /different provider endpoint/);
+  const replay = await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx);
+  assert.doesNotThrow(() => assertCompactionReplayAllowed(replay));
+  assert.deepEqual(replay.input, [checkpoint, ...recoveryPayload.input]);
+});
+
+test("the provider surfaces a blocked replay before SSE or WebSocket can send", async () => {
+  const { CodexProviderRuntime } = await importCodexModule("provider/runtime.ts");
+  const { blockCompactionReplay } = await importCodexModule("compaction/request-guard.ts");
+  const runtime = new CodexProviderRuntime({ getSettings: () => ({}) });
+  const apiKey = `test.${Buffer.from(JSON.stringify({
+    "https://api.openai.com/auth": { chatgpt_account_id: "test-account" },
+  })).toString("base64url")}.test`;
+  const model = {
+    api: "openai-codex-responses", provider: "openai-codex", id: "gpt-5.4",
+    name: "Codex test", baseUrl: "http://127.0.0.1:0", input: ["text"],
+    contextWindow: 10_000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  let fetchCalls = 0;
+  for (const transport of ["sse", "websocket-cached"]) {
+    const result = await runtime.stream(model, { messages: [] }, {
+      apiKey, transport, maxRetries: 0,
+      fetch: () => { fetchCalls++; throw new Error("unexpected fetch"); },
+      onPayload: (payload) => blockCompactionReplay(payload, "Request blocked: checkpoint replay test"),
+    }).result();
+    assert.equal(result.stopReason, "error");
+    assert.match(result.errorMessage, /Request blocked: checkpoint replay test/);
+  }
+  assert.equal(fetchCalls, 0);
 });

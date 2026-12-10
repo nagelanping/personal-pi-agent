@@ -1,4 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { readResponseBody } from "./sse.ts";
 
 export class NonRetryableProviderError extends Error {}
 
@@ -173,8 +174,14 @@ export function createErrorMessage(message: AssistantMessage, error: unknown, ab
 
 export async function parseErrorResponse(
 	response: Response,
+	signal?: AbortSignal,
+	idleTimeoutMs?: number,
 ): Promise<{ message: string; friendlyMessage?: string | undefined; code?: string | undefined }> {
-	const raw = await response.text();
+	const decoder = new TextDecoder();
+	let raw = "";
+	for await (const { done, value } of readResponseBody(response, signal, idleTimeoutMs)) {
+		raw += done ? decoder.decode() : decoder.decode(value, { stream: true });
+	}
 	let message = raw || response.statusText || "Request failed";
 	let friendlyMessage: string | undefined;
 	let code: string | undefined;

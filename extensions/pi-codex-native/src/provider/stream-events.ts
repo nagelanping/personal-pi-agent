@@ -9,6 +9,7 @@ import {
 	DEFAULT_RATE_LIMIT_RECOVERY_BUDGET_MS,
 } from "./constants.ts";
 import { isRetryableStreamStatus, isTerminalRateLimitError } from "./errors.ts";
+import { awaitWithAbort } from "./sse.ts";
 import { applyServiceTierPricing, resolveCodexServiceTier } from "./usage.ts";
 import type { OpenAICodexStreamOptions, ServiceTier, StreamEventShape } from "./types.ts";
 
@@ -276,8 +277,9 @@ export function observeCodexStreamEvents(
 	return async (event) => {
 		signal?.throwIfAborted();
 		try {
-			await observe(event, model);
+			await awaitWithAbort(signal, () => observe(event, model));
 		} catch (error) {
+			if (signal?.aborted) throw error;
 			throw new CodexProtocolError(`Codex provider stream event callback failed: ${error}`, { cause: error });
 		}
 		signal?.throwIfAborted();
