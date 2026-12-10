@@ -1,0 +1,615 @@
+import type * as Pi from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionContext,
+  SessionBeforeCompactEvent,
+} from "@earendil-works/pi-coding-agent";
+import {
+  ANCHOR_WIDTHS,
+  EFFORT_LEVELS,
+  MARK,
+  MAX_DIAGNOSTIC_CHARS,
+  MIN_HEADROOM,
+  NATIVE_SUMMARY_EFFORT,
+  NATIVE_SUMMARY_MODEL,
+  PKG,
+  REASONING_LEVELS,
+  SUMMARY_OUTPUT_TOKENS,
+  TRIM_CHARS,
+} from "./config.ts";
+import { collectCompactedFoldFiles } from "./fold.ts";
+import { capSummaryPayload, replay, summaryBudget } from "./replay.ts";
+import {
+  type CompactStreamFnArg,
+  type CompactThinking,
+  type CompactUsage,
+  type EffortLevel,
+  type M,
+  type NativePick,
+  type Snapshot,
+  type Stat,
+  fileSection,
+  isRecord,
+  mergeFiles,
+  messageText,
+  modelKey,
+  strings,
+  stripFileSections,
+} from "./shared.ts";
+
+// ───────────────────────────── Prompt ─────────────────────────────
+// 改提示词只改这一处。fillPrompt 填充两个占位符：`{{retention_boundary}}` 为保留区边界块，
+// 有锚点时含锚点原文，无锚点时声明全部内容都要压缩；`{{focus_block}}` 为用户侧重。
+// `## Goal` 首标题必须保留，后处理 cleanSummary 靠它截断前言。
+const COMPACTION_PROMPT = `[COMPACTION CHECKPOINT — SYSTEM INSTRUCTION, NOT A USER TURN]
+
+Switch to compaction mode. Do not continue the conversation, answer prior questions, call tools, read files, or run commands. Output ONLY the Markdown checkpoint summary (starting directly with \`## Goal\`) and nothing else.
+
+{{retention_boundary}}
+
+{{focus_block}}
+Write a self-contained checkpoint summary of the compaction region so your future self can resume seamlessly after compaction.
+
+Guidelines:
+- **Merge prior summaries & folded synopses**: If the compaction region already begins with an earlier checkpoint summary, fold it with subsequent progress into one unified current-state summary—preserve still-valid goals, constraints, and decisions; drop superseded details. If the region contains folded context markers (\`[Folded context: synopsis/...]\`), keep their synopsis names and key outcomes as recall pointers without inventing details that were folded away.
+- **High signal, grep-first**: Preserve exact file paths, symbol names, commands, config values, error messages, and invariants. Do not paste long code blocks or raw tool logs that can be re-read from disk; capture intent, reasoning, and state that reading code alone cannot recover.
+- **Prevent repeated mistakes**: Explicitly record ruled-out hypotheses, failed attempts (and why they failed), and what is verified vs. unverified.
+- **Fidelity**: State only facts present in the compaction region. Distinguish confirmed facts, unverified assumptions, and open questions; never invent paths, commands, or test results.
+- **Length**: Scale to information density—typically 1,000–8,000 tokens, strictly under 12,000 tokens.
+
+Start with \`## Goal\`. Use the sections below as a default structure; omit any section that has nothing substantive to report (do not write filler or "(none)"), and adjust detail where the task demands it:
+
+## Goal
+[User's objective(s) and current scope.]
+
+## Constraints & Preferences
+- [Hard constraints, preferences, or boundaries established by the user or codebase]
+
+## Current State & Progress
+- **Done**: [Completed changes with exact file paths/symbols and verification status]
+- **In Progress**: [Exact stopping point, partial changes, or active task]
+- **Blocked / Open**: [Blockers, open questions, or items awaiting user decision]
+
+## Key Decisions & Ruled-Out Paths
+- **[Decision or Failed Attempt]**: [Rationale, trade-off, or why the approach failed]
+
+## Verification
+- [Commands/tests run and exact outcomes (include key errors or minimal repro); explicitly note what remains unverified]
+
+## Next Steps
+1. [Concrete, ordered entry points to resume work immediately]
+
+## Critical Context
+- [Exact identifiers, schemas, env/runtime quirks, or references required to continue]`;
+
+/** No anchor means nothing is retained verbatim, so the boundary note must not claim a retained region. */
+function boundaryBlock(anchor: string | undefined): string {
+  if (!anchor)
+    return "**Compaction boundary**: The entire conversation above is the compaction region. Nothing is retained verbatim; summarize all of it.";
+  return `**Compaction boundary**: The message starting with the excerpt below, and everything after it, is the **retained region** and will be kept verbatim. Everything before it is the **compaction region** and will be replaced by your summary. Summarize the compaction region ONLY—do not restate content from the retained region.
+
+>>> ${anchor}`;
+}
+
+export function fillPrompt(anchor: string | undefined, focus: string): string {
+  // Replacer functions: anchors are user text and may contain `$&` etc.
+  const focusBlock = focus
+    ? `**Additional focus requested by the user:** ${focus}`
+    : "";
+  return COMPACTION_PROMPT.replace("{{retention_boundary}}", () =>
+    boundaryBlock(anchor),
+  ).replace("{{focus_block}}", () => focusBlock);
+}
+
+const GOAL_HEADING = /^(?:#{1,3}[ \t]*Goal\b|\*\*[ \t]*Goal[ \t]*\*\*)/im;
+
+/** Drop any preamble and code fence; the summary must start at `Goal` and carry real body text. */
+export function cleanSummary(raw: string): string | undefined {
+  const m = GOAL_HEADING.exec(raw);
+  if (!m) return undefined;
+  const text = raw
+    .slice(m.index)
+    .replace(/\r?\n[ \t]*(?:```|~~~)[ \t]*(?:\r?\n)?$/, "")
+    .trim();
+  if (!text) return undefined;
+  const lines = text.split(/\r?\n/);
+  const sameLineTail = lines[0]
+    .slice(m[0].length)
+    .replace(/^[ \t]*[:：\-—–]+[ \t]*/, "")
+    .trim();
+  if (/[\p{L}\p{N}\p{S}]/u.test(sameLineTail)) return text;
+  const hasBody = lines
+    .slice(1)
+    .some(
+      (line) =>
+        !/^\s*(?:#{1,6}(?:\s|$)|\*\*.+\*\*\s*$|(?:`{3,}|~{3,}))/.test(line) &&
+        /[\p{L}\p{N}\p{S}]/u.test(line.trim()),
+    );
+  return hasBody ? text : undefined;
+}
+
+// ───────────────────────── Args, Model & Effort Resolution ─────────────────────────
+
+/**
+ * Mirror of pi's `getSupportedThinkingLevels` (bundle-only, not exported). An unrecognised
+ * level is clamped to `off`, which silently disables thinking, so `--effort` is validated
+ * against this instead of being passed through.
+ */
+export function supportedEfforts(
+  model: Pick<M, "reasoning" | "thinkingLevelMap">,
+): EffortLevel[] {
+  if (!model.reasoning) return ["off"];
+  return EFFORT_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level];
+    if (mapped === null) return false;
+    return level === "xhigh" || level === "max" ? mapped !== undefined : true;
+  });
+}
+
+export function parseArgs(text: string): {
+  c: boolean;
+  nc: boolean;
+  model?: string;
+  effort?: string;
+  focus: string;
+} {
+  const out: {
+    c: boolean;
+    nc: boolean;
+    model?: string;
+    effort?: string;
+    focus: string;
+  } = { c: false, nc: false, focus: "" };
+  let rest = text.trim();
+  for (;;) {
+    let m: RegExpExecArray | null;
+    if ((m = /^(?:-nc|--not-cached)(?:\s+|$)/.exec(rest))) out.nc = true;
+    else if ((m = /^(?:-c|--cached)(?:\s+|$)/.exec(rest))) out.c = true;
+    else if (
+      (m = /^(?:-m|--model)\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))(?:\s+|$)/.exec(
+        rest,
+      ))
+    )
+      out.model = m[1] ?? m[2] ?? m[3] ?? undefined;
+    else if (
+      (m =
+        /^(?:-e|--effort)\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))(?:\s+|$)/.exec(
+          rest,
+        ))
+    )
+      out.effort = m[1] ?? m[2] ?? m[3] ?? undefined;
+    else break;
+    rest = rest.slice(m[0].length);
+  }
+  out.focus = rest;
+  return out;
+}
+
+/** Scoring follows @gotgenes/pi-subagents model-resolver; ties between distinct models are an error. */
+export function resolveModel(input: string, all: M[]): M | string {
+  const query = input.toLowerCase();
+  const exact = all.find((m) => modelKey(m).toLowerCase() === query);
+  if (exact) return exact;
+  let best = 0;
+  let hits: M[] = [];
+  for (const model of all) {
+    const id = model.id.toLowerCase();
+    const name = (model.name ?? "").toLowerCase();
+    const full = modelKey(model).toLowerCase();
+    let score = 0;
+    if (id === query) score = 100;
+    else if (id.includes(query) || full.includes(query))
+      score = 60 + (query.length / id.length) * 30;
+    else if (name.includes(query))
+      score = 40 + (query.length / name.length) * 20;
+    else if (
+      query
+        .split(/[\s\-/]+/)
+        .every(
+          (part) =>
+            id.includes(part) ||
+            name.includes(part) ||
+            model.provider.toLowerCase().includes(part),
+        )
+    )
+      score = 20;
+    if (score > best) [best, hits] = [score, [model]];
+    else if (score === best && score > 0) hits.push(model);
+  }
+  const formatCandidates = (models: M[]) =>
+    models
+      .map((model) => `  ${modelKey(model)}`)
+      .sort()
+      .join("\n");
+  if (best >= 20 && hits.length === 1) return hits[0];
+  if (best >= 20)
+    return `Ambiguous model "${input}". Candidates:\n${formatCandidates(hits)}`;
+  return `Model not found: "${input}". Available models:\n${formatCandidates(all)}`;
+}
+
+/**
+ * Resolve the configured native summary model and effort once at session start.
+ * A typo must surface as a notification, not as a silent fallback on the first compaction.
+ */
+export function resolveNativeChoice(ctx: ExtensionContext): NativePick | null {
+  if (!NATIVE_SUMMARY_MODEL && !NATIVE_SUMMARY_EFFORT) return null;
+  let model: M | undefined;
+  if (NATIVE_SUMMARY_MODEL) {
+    const found = resolveModel(
+      NATIVE_SUMMARY_MODEL,
+      ctx.modelRegistry.getAvailable(),
+    );
+    if (typeof found === "string")
+      ctx.ui.notify(`compact-cache: ${found}`, "error");
+    else model = found;
+  }
+  // Caching the model that happens to be active at session start would pin summaries to
+  // the wrong model after a `/model` switch, so an unset constant stays undefined.
+  const probe = model ?? ctx.model;
+  let effort: CompactThinking;
+  if (NATIVE_SUMMARY_EFFORT) {
+    const wanted = EFFORT_LEVELS.find(
+      (name) => name === NATIVE_SUMMARY_EFFORT,
+    );
+    if (!wanted)
+      ctx.ui.notify(
+        `compact-cache: NATIVE_SUMMARY_EFFORT "${NATIVE_SUMMARY_EFFORT}" is not a thinking level. Valid: ${EFFORT_LEVELS.join(", ")}.`,
+        "error",
+      );
+    else if (!probe)
+      ctx.ui.notify(
+        "compact-cache: no active model to check the summary config against.",
+        "error",
+      );
+    else if (!supportedEfforts(probe).includes(wanted))
+      ctx.ui.notify(
+        `compact-cache: ${modelKey(probe)} does not support ${wanted}. Valid there: ${supportedEfforts(probe).join(", ")}.`,
+        "error",
+      );
+    else effort = wanted;
+  }
+  return { model, effort };
+}
+
+// ───────────────────────── Retention Anchor Picking ─────────────────────────
+
+/** Anchor fallback for a message with no text: every tool call with its first string argument. */
+function toolLines(message: unknown): string[] {
+  if (!isRecord(message) || !Array.isArray(message.content)) return [];
+  return message.content.flatMap((block) => {
+    if (
+      !isRecord(block) ||
+      (block.type !== "toolCall" && block.type !== "tool_use")
+    )
+      return [];
+    const name = String(block.name ?? "");
+    const args = isRecord(block.arguments)
+      ? block.arguments
+      : isRecord(block.input)
+        ? block.input
+        : {};
+    const target = Object.values(args).find((v) => typeof v === "string" && v);
+    return [target ? `${name} ${target}` : name];
+  });
+}
+
+function countOf(text: string, needle: string): number {
+  let count = 0;
+  for (
+    let at = text.indexOf(needle);
+    at >= 0;
+    at = text.indexOf(needle, at + needle.length)
+  )
+    count++;
+  return count;
+}
+
+/** Verbatim excerpt of the first retained message; lengthened until it is unique in the context. */
+export function pickAnchor(
+  first: unknown,
+  messages: unknown[],
+): string | undefined {
+  const text = messageText(first);
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  const rawLines = text.split(newline);
+  const firstNonEmpty = rawLines.findIndex((segment) => segment.trim() !== "");
+  const tools = toolLines(first);
+  const corpus = messages
+    .flatMap((message) => [messageText(message), ...toolLines(message)])
+    .join("\n\u0000\n");
+
+  if (firstNonEmpty >= 0) {
+    const firstTrimmed = rawLines[firstNonEmpty].trim();
+    for (const width of ANCHOR_WIDTHS) {
+      const candidate = firstTrimmed.slice(0, width);
+      if (text.includes(candidate) && countOf(corpus, candidate) === 1)
+        return candidate;
+      if (candidate.length === firstTrimmed.length) break;
+    }
+    // Grow using raw lines from the first non-empty line so intermediate blank lines/indentation stay verbatim.
+    let excerpt = rawLines[firstNonEmpty].trimStart();
+    for (let i = firstNonEmpty + 1; i < rawLines.length; i++) {
+      excerpt = `${excerpt}${newline}${rawLines[i]}`;
+      const candidate = excerpt.trimEnd();
+      if (
+        candidate &&
+        text.includes(candidate) &&
+        countOf(corpus, candidate) === 1
+      )
+        return candidate;
+    }
+  }
+
+  for (const tool of tools) {
+    if (tool && countOf(corpus, tool) === 1) return tool;
+  }
+  return undefined;
+}
+
+// ───────────────────────── Append & Native Compaction Execution ─────────────────────────
+
+/** Append-style summary; a string result is the reason it failed. */
+export async function appendSummary(
+  ctx: ExtensionContext,
+  event: SessionBeforeCompactEvent,
+  snap: Snapshot,
+  model: M,
+  focus: string,
+  effort: string | undefined,
+  takeParams: boolean,
+): Promise<
+  | string
+  | { text: string; usage: CompactUsage; ratio: number; outputTokens: number }
+> {
+  const pkg: typeof Pi = await import(PKG);
+  const proj = ctx.sessionManager.buildSessionProjection();
+  const retainedIndex = proj.entries.findIndex(
+    (e) => e.sourceEntry.id === event.preparation.firstKeptEntryId,
+  );
+  const firstRetained =
+    retainedIndex < 0
+      ? undefined
+      : proj.entries
+          .slice(retainedIndex)
+          .flatMap((entry) => entry.messages)
+          .find((message) => message.role !== "system");
+  const anchor = pickAnchor(firstRetained, proj.messages);
+  // A missing boundary must not turn retained content into summarized content.
+  if (firstRetained && !anchor) return "no-retention-anchor";
+  const prompt = fillPrompt(anchor, focus);
+  const outputTokens = summaryBudget(
+    model,
+    event.preparation.tokensBefore +
+      pkg.estimateTokens({
+        role: "user",
+        content: prompt,
+        timestamp: 0,
+      }),
+  );
+  if (outputTokens < MIN_HEADROOM) return "headroom";
+  const messages = [
+    ...pkg.convertToLlm(proj.messages),
+    {
+      role: "user" as const,
+      content: [{ type: "text" as const, text: prompt }],
+      timestamp: Date.now(),
+    },
+  ];
+  // Narrowed by lookup instead of a cast: an unexpected value means "no reasoning", not a
+  // silently mangled request.
+  const level = REASONING_LEVELS.find(
+    (candidate) => candidate === (effort ?? ctx.thinkingLevel),
+  );
+  const msg = await ctx.modelRegistry
+    .streamSimple(
+      model,
+      { messages },
+      {
+        sessionId: ctx.sessionManager.getSessionId(),
+        cacheRetention:
+          process.env.PI_CACHE_RETENTION === "long" ? "long" : "short",
+        reasoning: level,
+        maxTokens: outputTokens,
+        signal: event.signal,
+        onPayload: (p: unknown) =>
+          capSummaryPayload(
+            replay(snap.payload, p, takeParams, model.api),
+            outputTokens,
+          ),
+        transformHeaders: snap.headers
+          ? () => ({ ...snap.headers })
+          : undefined,
+      },
+    )
+    .result();
+  if (msg.stopReason === "error") {
+    const text = msg.errorMessage ?? "";
+    const at = text.indexOf(MARK);
+    return at >= 0
+      ? `prefix: ${text
+          .slice(at + MARK.length)
+          .trim()
+          .slice(0, MAX_DIAGNOSTIC_CHARS)}`
+      : "request-failed";
+  }
+  if (msg.stopReason !== "stop") return `stop=${msg.stopReason}`;
+  if (msg.content.some((b) => b.type === "toolCall")) return "tool-call";
+  const text = cleanSummary(
+    msg.content.map((b) => (b.type === "text" ? b.text : "")).join(""),
+  );
+  if (!text) return "no-goal-heading";
+  const u = msg.usage;
+  const total = u.input + u.cacheRead + u.cacheWrite;
+  return {
+    text,
+    usage: u,
+    outputTokens,
+    ratio: total ? u.cacheRead / total : 0,
+  };
+}
+
+const clip = (text: string): string => {
+  if (text.length <= TRIM_CHARS) return text;
+  const head = text.slice(0, TRIM_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+  return `${head}\n[... ${text.length - head.length} more characters truncated]`;
+};
+
+const clipArg = (value: unknown): unknown => {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text !== undefined && text.length > TRIM_CHARS ? clip(text) : value;
+};
+
+/** Shortens long tool results, bash output and tool-call arguments; user and assistant text stay. */
+export function trimMessages<T>(messages: T[]): T[] {
+  return messages.map((message) => {
+    if (!isRecord(message)) return message;
+    if (message.role === "bashExecution" && typeof message.output === "string")
+      return { ...message, output: clip(message.output) } as T;
+    if (!Array.isArray(message.content)) return message;
+    if (message.role === "toolResult")
+      return {
+        ...message,
+        content: message.content.map((block) =>
+          isRecord(block) && typeof block.text === "string"
+            ? { ...block, text: clip(block.text) }
+            : block,
+        ),
+      } as T;
+    if (message.role === "assistant")
+      return {
+        ...message,
+        content: message.content.map((block) =>
+          isRecord(block) &&
+          block.type === "toolCall" &&
+          isRecord(block.arguments)
+            ? {
+                ...block,
+                arguments: Object.fromEntries(
+                  Object.entries(block.arguments).map(([k, v]) => [
+                    k,
+                    clipArg(v),
+                  ]),
+                ),
+              }
+            : block,
+        ),
+      } as T;
+    return message;
+  });
+}
+
+/**
+ * `-nc` and every failed append end here. Attempt 1 uses the configured summary model with pi's
+ * default serialization. Attempt 2 uses the session's own model and level with long tool output
+ * cut. If both fail the compaction is cancelled: pi's built-in path sends the same `compact()`
+ * request, so handing over would only repeat the failure.
+ */
+export async function nativeCompact(
+  ctx: ExtensionContext,
+  event: SessionBeforeCompactEvent,
+  pick: { model: M; effort: CompactThinking | undefined },
+  cur: M,
+  focus: string,
+  stat: Stat,
+) {
+  const attempts = [
+    { ...pick, trim: false },
+    { model: cur, effort: undefined, trim: true },
+  ];
+  let failure = "";
+  for (const attempt of attempts) {
+    if (event.signal.aborted) break;
+    const requestedEffort = attempt.effort ?? ctx.thinkingLevel;
+    const effectiveEffort =
+      requestedEffort !== undefined &&
+      supportedEfforts(attempt.model).includes(requestedEffort)
+        ? requestedEffort
+        : "off";
+    // The stat line reports what compact() is actually called with.
+    stat.model = modelKey(attempt.model);
+    stat.cw = attempt.model.contextWindow;
+    stat.thinking = String(effectiveEffort);
+    stat.outputBudget = Math.min(
+      SUMMARY_OUTPUT_TOKENS,
+      attempt.model.maxTokens,
+    );
+    try {
+      const pkg: typeof Pi = await import(PKG);
+      const preparation = attempt.trim
+        ? {
+            ...event.preparation,
+            messagesToSummarize: trimMessages(
+              event.preparation.messagesToSummarize,
+            ),
+            turnPrefixMessages: trimMessages(
+              event.preparation.turnPrefixMessages,
+            ),
+          }
+        : event.preparation;
+      const r = await pkg.compact(
+        preparation,
+        attempt.model,
+        undefined,
+        undefined,
+        focus || undefined,
+        event.signal,
+        effectiveEffort,
+        // Let registry resolve auth at request time; passing an OAuth token as apiKey changes its auth mode.
+        (
+          m: CompactStreamFnArg<0>,
+          c: CompactStreamFnArg<1>,
+          o: CompactStreamFnArg<2>,
+        ) =>
+          ctx.modelRegistry.streamSimple(m, c, {
+            ...o,
+            maxTokens: Math.min(
+              SUMMARY_OUTPUT_TOKENS,
+              m.maxTokens,
+              o?.maxTokens ?? Infinity,
+            ),
+            onPayload: async (payload, model) =>
+              capSummaryPayload(
+                (await o?.onPayload?.(payload, model)) ?? payload,
+                Math.min(SUMMARY_OUTPUT_TOKENS, m.maxTokens),
+              ),
+          }),
+        undefined,
+        undefined,
+        undefined,
+        ctx.sessionManager.getSessionId(),
+      );
+      // Our entries are fromHook, so pi will not carry earlier lists forward: merge them here.
+      const prev = [...event.branchEntries]
+        .reverse()
+        .find((e) => e.type === "compaction");
+      const d = isRecord(r.details) ? r.details : {};
+      const folded = collectCompactedFoldFiles(
+        event.branchEntries,
+        event.preparation.firstKeptEntryId,
+      );
+      const files = mergeFiles(
+        prev?.type === "compaction" ? prev.details : undefined,
+        [...strings(d.readFiles), ...folded.readFiles],
+        [...strings(d.modifiedFiles), ...folded.modifiedFiles],
+      );
+      if (attempt.trim) stat.tag = `${stat.tag}|trimmed`;
+      return {
+        compaction: {
+          ...r,
+          summary: stripFileSections(r.summary) + fileSection(files),
+          details: files,
+        },
+      };
+    } catch (error) {
+      failure =
+        error instanceof Error ? error.message.slice(0, 200) : "unknown";
+    }
+  }
+  stat.tag = `${stat.tag}|failed`;
+  stat.error = failure || "aborted";
+  if (!event.signal.aborted)
+    ctx.ui.notify(
+      `compact-cache: native compaction failed (${failure}). Compaction cancelled.`,
+      "error",
+    );
+  return { cancel: true as const };
+}

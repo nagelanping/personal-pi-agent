@@ -1,0 +1,724 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+test("compact-cache compatibility with Pi 1.9", async () => {
+  const root = "/home/Si/.bun/install/global/node_modules/@earendil-works/pi-coding-agent";
+  const temp = mkdtempSync(join(tmpdir(), "compact-cache-compat-"));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const previousRetention = process.env.PI_CACHE_RETENTION;
+  const previousFetch = globalThis.fetch;
+  try {
+    process.env.PI_CODING_AGENT_DIR = temp;
+    delete process.env.PI_CACHE_RETENTION;
+    globalThis.fetch = () => { throw new Error("network forbidden"); };
+    const { discoverAndLoadExtensions, loadExtensions } = await import(`${root}/dist/core/extensions/loader.js`);
+    const { buildSessionProjection } = await import(`${root}/dist/core/session-manager.js`);
+    const { prepareCompaction } = await import(`${root}/dist/core/compaction/compaction.js`);
+    const extDir = fileURLToPath(new URL("..", import.meta.url));
+    const path = fileURLToPath(new URL("../index.ts", import.meta.url));
+    const configPath = fileURLToPath(new URL("../config.ts", import.meta.url));
+    const configuredNative =
+      readFileSync(configPath, "utf8").match(/^\s*(?:export\s+)?const\s+NATIVE_SUMMARY_MODEL\s*=\s*"([^"]*)"/m)?.[1] ?? "";
+    const slash = configuredNative.indexOf("/");
+    const [nativeProvider, nativeId] =
+      slash > 0
+        ? [configuredNative.slice(0, slash), configuredNative.slice(slash + 1)]
+        : ["mock", "native-default"];
+    const discovered = await discoverAndLoadExtensions([extDir], temp, temp);
+    assert.deepEqual(discovered.errors, []);
+    assert.equal(discovered.extensions.length, 1);
+    assert.equal(discovered.extensions[0].resolvedPath, path);
+    const loaded = await loadExtensions([path], temp);
+    assert.deepEqual(loaded.errors, []);
+    assert.equal(loaded.extensions.length, 1);
+    const handlers = loaded.extensions[0].handlers;
+    const call = async (name, event, ctx) => {
+      let result;
+      for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
+      return result;
+    };
+    const usage = {
+      input: 100, output: 20, cacheRead: 900, cacheWrite: 0, totalTokens: 1020,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.1, totalFromProvider: true },
+    };
+    const model = {
+      provider: "mock", id: "chat", name: "Mock", api: "openai-completions",
+      baseUrl: "https://invalid.example", reasoning: true, input: ["text"],
+      contextWindow: 262144, maxTokens: 131072,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const nativeModel = {
+      ...model, provider: nativeProvider, id: nativeId,
+      thinkingLevelMap: { high: null, medium: "medium" },
+    };
+    const expectedNativeModel = slash > 0 ? nativeModel : model;
+    const entry = (id, parentId, message) => ({
+      type: "message", id, parentId, timestamp: new Date(0).toISOString(), message,
+    });
+    const entries = [
+      entry("s", null, { role: "system", content: "mock system", timestamp: 0 }),
+      entry("u", "s", { role: "user", content: "old request ".repeat(300), timestamp: 1 }),
+      entry("a", "u", { role: "assistant", content: [{ type: "text", text: "old answer" }], usage, stopReason: "stop", api: model.api, provider: model.provider, model: model.id, timestamp: 2 }),
+      entry("v", "a", { role: "user", content: "retained request", timestamp: 3 }),
+      { type: "context_edit", id: "e", parentId: "v", timestamp: new Date(0).toISOString(), targetId: "u", replacement: { content: "edited request ".repeat(300) } },
+    ];
+    const preparation = prepareCompaction(entries, { enabled: true, reserveTokens: 16384, keepRecentTokens: 1 });
+    assert.ok(preparation);
+    assert.match(JSON.stringify(preparation.messagesToSummarize), /edited request/);
+    assert.doesNotMatch(JSON.stringify(preparation.messagesToSummarize), /old request/);
+    const notifications = [];
+    const calls = [];
+    let failFirst = false;
+    let abortedResponse = false;
+    let append = false;
+    let expectEditedAnchor = false;
+    const registry = {
+      getAvailable: () => [model, nativeModel],
+      getApiKeyAndHeaders: () => { throw new Error("must not pre-resolve OAuth credentials"); },
+      streamSimple(m, context, options) {
+        assert.equal(options.apiKey, undefined, "no explicit OAuth token");
+        assert.equal(options.headers, undefined, "registry resolves headers");
+        assert.equal(options.env, undefined, "registry resolves environment");
+        calls.push({ m, context, options });
+        if (append) {
+          if (expectEditedAnchor)
+            assert.match(JSON.stringify(context.messages.at(-1)), /entirely different content/,
+              "retention anchor follows the projected context replacement");
+          // Use the exact saved provider prefix, then append the generated summary instruction.
+          const replayed = options.onPayload({
+            messages: [...payload.messages, { role: "user", content: "summary instruction" }],
+            max_tokens: 1234,
+          });
+          assert.equal(replayed.max_tokens, 1234);
+          assert.deepEqual(replayed.messages.slice(0, payload.messages.length), payload.messages);
+        } else {
+          assert.equal(options.cacheRetention, "none");
+          assert.ok(context.messages.some(x => x.role === "system"));
+        }
+        return { result: async () => ({
+          role: "assistant", content: [{ type: "text", text: "## Goal\nmock summary" }],
+          usage, stopReason: abortedResponse ? "error" : failFirst && calls.length === 1 ? "length" : "stop",
+          errorMessage: "mock failure", api: m.api, provider: m.provider, model: m.id, timestamp: 4,
+        }) };
+      },
+    };
+    const ctx = {
+      model, thinkingLevel: "high", modelRegistry: registry,
+      sessionManager: { getSessionId: () => "mock-session", buildSessionProjection: () => buildSessionProjection(entries) },
+      ui: { notify: (...args) => notifications.push(args), setWidget() {}, setStatus() {} },
+    };
+    const event = (customInstructions = "-nc", signal = new AbortController().signal, reason = "manual") => ({
+      type: "session_before_compact", preparation, branchEntries: entries, customInstructions,
+      signal, reason, willRetry: reason === "overflow",
+    });
+    await call("session_start", { reason: "startup" }, ctx);
+    let result = await call("session_before_compact", event(), ctx);
+    assert.ok(result?.compaction, JSON.stringify({ result, notifications }));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.maxTokens, 32768, "native summary has its own cap, not 128k");
+    assert.equal(calls[0].m, expectedNativeModel);
+    assert.deepEqual(await calls[0].options.onPayload({ max_output_tokens: 131072 }, nativeModel),
+      { max_output_tokens: 32768 }, "native wire cap is bounded");
+    assert.deepEqual(result.compaction.usage, usage);
+    assert.equal(result.compaction.firstKeptEntryId, preparation.firstKeptEntryId);
+    await call("session_compact", { compactionEntry: result.compaction, fromExtension: true, reason: "manual", willRetry: false }, ctx);
+    calls.length = 0;
+    failFirst = true;
+    result = await call("session_before_compact", event(), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls.length, 2, "length response retries with trimmed input");
+    assert.deepEqual(result.compaction.usage, usage);
+    failFirst = false;
+    calls.length = 0;
+    const controller = new AbortController();
+    controller.abort();
+    assert.deepEqual(await call("session_before_compact", event("-nc", controller.signal), ctx), { cancel: true });
+    assert.equal(calls.length, 0);
+    calls.length = 0;
+    abortedResponse = true;
+    assert.deepEqual(await call("session_before_compact", event(), ctx), { cancel: true });
+    assert.equal(calls.length, 2);
+    await call("session_compact_failed", { reason: "manual", aborted: false, fromExtension: true, willRetry: false }, ctx);
+    abortedResponse = false;
+    const payload = { messages: [{ role: "user", content: "cached request" }], max_tokens: 5000 };
+    await call("before_provider_headers", { headers: { "x-mock": "safe" } }, ctx);
+    await call("before_provider_request", { payload }, ctx);
+    await call("after_provider_response", { status: 200, headers: {} }, ctx);
+    // Pi 1.5.1 warming requests must not replace the replayable normal request.
+    await call("before_provider_headers", { headers: { "x-mock": "warming" } }, ctx);
+    await call("before_provider_request", {
+      payload: { messages: [{ role: "user", content: "warming request" }], max_tokens: 1 },
+    }, ctx);
+    await call("after_provider_response", { status: 200, headers: {} }, ctx);
+    calls.length = 0;
+    append = true;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.cacheRetention, "short");
+    assert.deepEqual(result.compaction.usage, usage);
+    assert.equal(calls[0].options.transformHeaders()["x-mock"], "safe");
+    calls.length = 0;
+    result = await call("session_before_compact", event("-c -e high"), ctx);
+    assert.ok(result?.compaction, "append validates effort against the current model, not the native default");
+    assert.equal(calls[0].m, model);
+    assert.equal(calls[0].options.reasoning, "high");
+    calls.length = 0;
+    const nativeEffortArgs = slash > 0 ? "-nc -e high" : `-nc -m ${nativeProvider}/${nativeId} -e high`;
+    assert.deepEqual(await call("session_before_compact", event(nativeEffortArgs), ctx), { cancel: true });
+    assert.equal(calls.length, 0, "native validates effort against the native model");
+    const savedTokens = preparation.tokensBefore;
+    for (const contextWindow of [262144, 524288]) {
+      model.contextWindow = contextWindow;
+      preparation.tokensBefore = contextWindow - 36864 + 1;
+      calls.length = 0;
+      result = await call("session_before_compact", event("", undefined, "threshold"), ctx);
+      assert.ok(result?.compaction);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].options.cacheRetention, "short", "36864 reserve permits threshold append");
+      assert.ok(calls[0].options.maxTokens >= 16384 && calls[0].options.maxTokens < 32768,
+        "append budget includes the added compaction prompt");
+    }
+    model.contextWindow = 262144;
+    append = false;
+    preparation.tokensBefore = model.contextWindow - 16384 + 1;
+    calls.length = 0;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "-c cannot override insufficient output room");
+    preparation.tokensBefore = savedTokens;
+    append = true;
+    entries.push({
+      type: "context_edit", id: "e2", parentId: "e", timestamp: new Date(0).toISOString(),
+      targetId: preparation.firstKeptEntryId, replacement: { content: "entirely different content" },
+    });
+    expectEditedAnchor = true;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction, JSON.stringify({ result, notifications }));
+    expectEditedAnchor = false;
+    entries.pop();
+    append = false;
+    entries.push({
+      type: "context_edit", id: "e3", parentId: "e", timestamp: new Date(0).toISOString(),
+      targetId: preparation.firstKeptEntryId, replacement: { content: "old answer" },
+    });
+    calls.length = 0;
+    result = await call("session_before_compact", event("-c"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "ambiguous retained boundary uses native");
+    entries.pop();
+    preparation.tokensBefore = model.contextWindow - 36864 + 1;
+    calls.length = 0;
+    result = await call("session_before_compact", event(`-c ${"x".repeat(80000)}`), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "long focus consumes append headroom");
+    preparation.tokensBefore = savedTokens;
+    calls.length = 0;
+    result = await call("session_before_compact", event("", undefined, "overflow"), ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls[0].options.cacheRetention, "none", "overflow bypasses cached summary");
+    calls.length = 0;
+    const splitEvent = event("-nc");
+    splitEvent.preparation = {
+      ...preparation, isSplitTurn: true,
+      turnPrefixMessages: [{ role: "user", content: "split prefix", timestamp: 5 }],
+    };
+    result = await call("session_before_compact", splitEvent, ctx);
+    assert.ok(result?.compaction);
+    assert.equal(calls.length, 2, "split compaction makes two registry calls");
+    assert.equal(result.compaction.usage.cost.total, 0.2);
+    assert.equal(result.compaction.usage.cost.totalFromProvider, true);
+    const codexCtx = { ...ctx, model: { ...model, provider: "openai-codex", api: "openai-codex-responses" } };
+    calls.length = 0;
+    assert.equal(await call("session_before_compact", event(), codexCtx), undefined);
+    assert.equal(calls.length, 0, "native Codex remains owned by the other extension");
+    await call("agent_start", {}, ctx);
+    await call("agent_settled", {}, ctx);
+    await call("session_shutdown", { reason: "quit" }, ctx);
+    // Missing-directory Fork uses resume; neither path may inherit the parent's snapshot.
+    for (const reason of ["fork", "resume"]) {
+      const forkCtx = {
+        ...ctx,
+        sessionManager: { ...ctx.sessionManager, getSessionId: () => `child-${reason}` },
+      };
+      await call("session_start", { reason, previousSessionFile: "parent.jsonl" }, forkCtx);
+      calls.length = 0;
+      result = await call("session_before_compact", event("-c"), forkCtx);
+      assert.ok(result?.compaction);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].options.cacheRetention, "none", `${reason} cannot replay parent snapshot`);
+      await call("session_shutdown", { reason: "quit" }, forkCtx);
+    }
+
+    // ── Incremental context folding & recall integration ──
+    const tools = loaded.extensions[0].tools;
+    const commands = loaded.extensions[0].commands;
+    assert.ok(tools.has("context_status"), "context_status tool registered");
+    assert.ok(tools.has("fold_context"), "fold_context tool registered");
+    assert.ok(tools.has("recall_context"), "recall_context tool registered");
+    assert.ok(commands.has("fold"), "/fold command registered");
+
+    const foldBranch = [];
+    let seq = 0;
+    const pushEntry = (e) => {
+      const id = e.id ?? `e${++seq}`;
+      const parentId = foldBranch.length ? foldBranch[foldBranch.length - 1].id : null;
+      const full = { timestamp: new Date(seq * 1000).toISOString(), parentId, ...e, id };
+      foldBranch.push(full);
+      return full;
+    };
+    const pushTurn = (uText, aText, toolCalls = []) => {
+      const u = pushEntry({ type: "message", message: { role: "user", content: uText, timestamp: seq } });
+      for (const tc of toolCalls) {
+        const callId = `tc_${++seq}`;
+        pushEntry({
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", id: callId, name: tc.name, arguments: tc.arguments }],
+            usage, stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id, timestamp: seq,
+          },
+        });
+        pushEntry({
+          type: "message",
+          message: {
+            role: "toolResult", toolCallId: callId, toolName: tc.name,
+            content: [{ type: "text", text: tc.result }], isError: false, timestamp: seq,
+          },
+        });
+      }
+      const a = pushEntry({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: aText }],
+          usage, stopReason: "stop", api: model.api, provider: model.provider, model: model.id, timestamp: seq,
+        },
+      });
+      return { startId: u.id, endId: a.id };
+    };
+
+    // Create 7 complete turns: oldest 3 are foldable (latest 4 protected).
+    // t1 has file ops and a long tool argument tail with emoji for recall/search/fileOps tests.
+    const longArgTail = `${"x".repeat(260)}😀unique-tail`;
+    const t1 = pushTurn(
+      "investigate bug alpha in detail",
+      "found root cause alpha after inspecting logs and code",
+      [
+        { name: "read", arguments: { path: "sample.txt" }, result: "file content ".repeat(120) },
+        { name: "read", arguments: { path: "both.ts" }, result: "original both.ts ".repeat(40) },
+        { name: "edit", arguments: { path: "both.ts", text: longArgTail }, result: "edited both.ts successfully" },
+        { name: "write", arguments: { path: "created.ts", content: "export const ok = true;\n" }, result: "wrote created.ts" },
+      ],
+    );
+    const t2 = pushTurn("fix bug alpha", "patched alpha and tests pass ".repeat(40));
+    const tShort = pushTurn("hi", "hello");
+    pushTurn("turn 4", "reply 4");
+    pushTurn("turn 5", "reply 5");
+    pushTurn("turn 6", "reply 6");
+    pushTurn("turn 7", "reply 7");
+
+    const foldCtx = {
+      ...ctx,
+      getContextUsage: () => ({ tokens: 120000, contextWindow: 262144, percent: 45.8 }),
+      sessionManager: {
+        getSessionId: () => "fold-session",
+        getBranch: () => foldBranch,
+        buildSessionProjection: () => buildSessionProjection(foldBranch),
+      },
+    };
+    await call("session_start", { reason: "startup" }, foldCtx);
+
+    const statusRes = await tools.get("context_status").definition.execute("cs1", {}, undefined, undefined, foldCtx);
+    const status = JSON.parse(statusRes.content[0].text);
+    assert.equal(status.protectedTurns, 4);
+    assert.equal(status.totalCandidates, 3);
+    assert.equal(status.candidates[0].startId, t1.startId);
+    assert.equal(status.candidates[1].endId, t2.endId);
+
+    // Net-savings gate:
+    // 1) Folding a tiny Q&A turn (whether body is short or long) is rejected.
+    for (const body of ["tiny note", "detailed note ".repeat(200)]) {
+      const noGain = await tools.get("fold_context").definition.execute(
+        "fc_short",
+        { startId: tShort.startId, endId: tShort.endId, name: "tiny-turn", core: "short greeting", body },
+        undefined,
+        undefined,
+        foldCtx,
+      );
+      assert.equal(noGain.isError, true, "short turn without net savings must be rejected");
+      assert.match(noGain.content[0].text, /would not reduce context/);
+    }
+    // 2) Marginal boundary case: even if enqueue rough-estimate passes by a thin margin,
+    //    turn_end compares exact projected chars (with real assistant+toolResult envelopes)
+    //    and refuses to commit whenever actual net savings <= 0.
+    {
+      const edgeBranch = [];
+      let es = 0;
+      const ePush = (entry) => {
+        const id = entry.id ?? `m${++es}`;
+        const parentId = edgeBranch.length ? edgeBranch[edgeBranch.length - 1].id : null;
+        const full = { timestamp: new Date(es * 1000).toISOString(), parentId, ...entry, id };
+        edgeBranch.push(full);
+        return full;
+      };
+      const eTurn = (uText, aText) => {
+        const u = ePush({ type: "message", message: { role: "user", content: uText, timestamp: es } });
+        const a = ePush({
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: aText }],
+            usage, stopReason: "stop", api: model.api, provider: model.provider, model: model.id, timestamp: es,
+          },
+        });
+        return { startId: u.id, endId: a.id };
+      };
+      // Build an old turn just large enough to pass enqueue estimate (~1100 chars),
+      // then invoke turn_end with an assistant message that carries extra prose so real
+      // projected chars after folding would exceed before chars.
+      const edgeTurn = eTurn("u".repeat(950), "ok");
+      eTurn("p1", "r1");
+      eTurn("p2", "r2");
+      eTurn("p3", "r3");
+      eTurn("p4", "r4");
+      const edgeCtx = {
+        ...foldCtx,
+        sessionManager: {
+          getSessionId: () => "edge-session",
+          getBranch: () => edgeBranch,
+          buildSessionProjection: () => buildSessionProjection(edgeBranch),
+        },
+      };
+      const edgeRes = await tools.get("fold_context").definition.execute(
+        "fc_edge",
+        { startId: edgeTurn.startId, endId: edgeTurn.endId, name: "example", core: "Resolved.", body: "notes" },
+        undefined,
+        undefined,
+        edgeCtx,
+      );
+      assert.ok(!edgeRes.isError, "marginal turn passes enqueue rough estimate so turn_end gate is exercised");
+      const edgeAssistant = ePush({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Extra assistant commentary ".repeat(30) },
+            {
+              type: "toolCall",
+              id: "fc_edge",
+              name: "fold_context",
+              arguments: { startId: edgeTurn.startId, endId: edgeTurn.endId, name: "example", core: "Resolved.", body: "notes" },
+            },
+          ],
+          usage, stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id, timestamp: es,
+        },
+      });
+      const edgeCommit = await call(
+        "turn_end",
+        {
+          type: "turn_end",
+          turnIndex: 6,
+          message: edgeAssistant.message,
+          toolResults: [{ role: "toolResult", toolCallId: "fc_edge", toolName: "fold_context", content: edgeRes.content, isError: false, timestamp: es }],
+          messageEntryId: edgeAssistant.id,
+          toolResultEntryIds: [],
+          entries: [],
+          continue: false,
+          outcome: "completed",
+        },
+        edgeCtx,
+      );
+      assert.equal(edgeCommit, undefined, "turn_end must not commit when actual projected chars do not shrink");
+    }
+
+    // Queue fold for t1..t2.
+    const foldCallId = "fc_1";
+    const foldRes = await tools.get("fold_context").definition.execute(
+      foldCallId,
+      {
+        startId: t1.startId,
+        endId: t2.endId,
+        name: "bug-alpha.md",
+        core: "Investigated and fixed bug alpha; tests pass.",
+        body: "Detailed notes: root cause was X in src/alpha.ts; verified with unit tests.",
+      },
+      undefined,
+      undefined,
+      foldCtx,
+    );
+    assert.ok(!foldRes.isError, foldRes.content[0].text);
+    assert.match(foldRes.content[0].text, /synopsis\/bug-alpha/);
+
+    // Persist the assistant message calling fold_context and test boundary draft merging:
+    // 1) If an earlier turn_end handler deleted this assistant message (replacement: null),
+    //    compact-cache must NOT resurrect it!
+    const foldAssistantEntry = pushEntry({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Folding old alpha investigation." },
+          {
+            type: "toolCall",
+            id: foldCallId,
+            name: "fold_context",
+            arguments: {
+              startId: t1.startId,
+              endId: t2.endId,
+              name: "bug-alpha.md",
+              core: "Investigated and fixed bug alpha; tests pass.",
+              body: "Detailed notes: root cause was X in src/alpha.ts; verified with unit tests.",
+            },
+          },
+        ],
+        usage, stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id, timestamp: seq,
+      },
+    });
+    const nullDraftCheck = await call(
+      "turn_end",
+      {
+        type: "turn_end",
+        turnIndex: 8,
+        message: foldAssistantEntry.message,
+        toolResults: [{ role: "toolResult", toolCallId: foldCallId, toolName: "fold_context", content: foldRes.content, isError: false }],
+        messageEntryId: foldAssistantEntry.id,
+        toolResultEntryIds: [],
+        entries: [{ type: "context_edit", targetId: foldAssistantEntry.id, replacement: null }],
+        continue: false,
+        outcome: "completed",
+      },
+      foldCtx,
+    );
+    const nullTestBranch = [...foldBranch];
+    let tmpSeq = seq + 1000;
+    for (const d of nullDraftCheck.entries) {
+      nullTestBranch.push({
+        timestamp: new Date(0).toISOString(),
+        parentId: nullTestBranch.at(-1)?.id ?? null,
+        ...d,
+        id: `tmp_${++tmpSeq}`,
+      });
+    }
+    const nullProjected = buildSessionProjection(nullTestBranch);
+    assert.deepEqual(
+      nullProjected.entries.find((e) => e.sourceEntry.id === foldAssistantEntry.id)?.messages,
+      [],
+      "prior replacement: null on assistant entry is preserved",
+    );
+
+    // 2) Re-queue and test multiple prior drafts on the same target: the LAST draft wins,
+    //    preserving its edit to unrelated blocks while shortening only fold_context's body.
+    const foldRes2 = await tools.get("fold_context").definition.execute(
+      foldCallId,
+      {
+        startId: t1.startId,
+        endId: t2.endId,
+        name: "bug-alpha.md",
+        core: "Investigated and fixed bug alpha; tests pass.",
+        body: "Detailed notes: root cause was X in src/alpha.ts; verified with unit tests.",
+      },
+      undefined,
+      undefined,
+      foldCtx,
+    );
+    assert.ok(!foldRes2.isError);
+    const turnEndRes = await call(
+      "turn_end",
+      {
+        type: "turn_end",
+        turnIndex: 8,
+        message: foldAssistantEntry.message,
+        toolResults: [{ role: "toolResult", toolCallId: foldCallId, toolName: "fold_context", content: foldRes2.content, isError: false }],
+        messageEntryId: foldAssistantEntry.id,
+        toolResultEntryIds: [],
+        entries: [
+          { type: "context_edit", targetId: foldAssistantEntry.id, replacement: { content: [{ type: "text", text: "stale first draft" }] } },
+          {
+            type: "context_edit",
+            targetId: foldAssistantEntry.id,
+            replacement: {
+              content: [
+                { type: "text", text: "kept from last draft" },
+                foldAssistantEntry.message.content[1],
+              ],
+            },
+          },
+        ],
+        continue: false,
+        outcome: "completed",
+      },
+      foldCtx,
+    );
+    assert.ok(turnEndRes?.entries?.length > 0, "turn_end emits fold boundary drafts");
+    for (const draft of turnEndRes.entries) pushEntry(draft);
+
+    // Projection now shows disclosure instead of raw t1..t2, keeps last draft's text, and shortens arguments.body!
+    const projectedAfterFold = buildSessionProjection(foldBranch);
+    const projJson = JSON.stringify(projectedAfterFold.messages);
+    assert.match(projJson, /\[Folded context: synopsis\/bug-alpha/);
+    assert.doesNotMatch(projJson, /edited both\.ts successfully/);
+    assert.match(projJson, /kept from last draft/);
+    assert.doesNotMatch(projJson, /stale first draft/);
+    assert.match(projJson, /\[saved to synopsis\/bug-alpha\]/);
+    assert.doesNotMatch(projJson, /root cause was X in src\/alpha\.ts/);
+
+    // Recall modes: list, read body, full untrimmed tool args search & paginated dump (with emoji).
+    const recallTool = tools.get("recall_context").definition;
+    const listRes = await recallTool.execute("r1", {}, undefined, undefined, foldCtx);
+    assert.match(listRes.content[0].text, /synopsis\/bug-alpha/);
+    const bodyRes = await recallTool.execute("r2", { name: "bug-alpha" }, undefined, undefined, foldCtx);
+    assert.match(bodyRes.content[0].text, /root cause was X in src\/alpha\.ts/);
+    const searchTail = await recallTool.execute("r3", { query: "unique-tail" }, undefined, undefined, foldCtx);
+    assert.match(searchTail.content[0].text, /😀unique-tail/, "full tool arguments are searchable without 240-char truncation");
+    const rawDump = await recallTool.execute("r4", { name: "bug-alpha", query: "" }, undefined, undefined, foldCtx);
+    assert.match(rawDump.content[0].text, /😀unique-tail/);
+    const searchRes = await recallTool.execute("r5", { query: "found root cause alpha" }, undefined, undefined, foldCtx);
+    assert.match(searchRes.content[0].text, /found root cause alpha/);
+
+    // File ops preservation across full compaction (both native and append) even though
+    // read/edit/write only existed inside the folded span!
+    const foldPrep = prepareCompaction(foldBranch, { enabled: true, reserveTokens: 16384, keepRecentTokens: 1 });
+    assert.ok(foldPrep);
+    assert.equal(foldPrep.fileOps.read.has("sample.txt"), false, "Pi projection alone misses folded fileOps");
+    calls.length = 0;
+    append = false;
+    const nativeAfterFold = await call(
+      "session_before_compact",
+      {
+        type: "session_before_compact",
+        preparation: foldPrep,
+        branchEntries: foldBranch,
+        customInstructions: "-nc",
+        signal: new AbortController().signal,
+        reason: "manual",
+        willRetry: false,
+      },
+      foldCtx,
+    );
+    assert.ok(nativeAfterFold?.compaction);
+    assert.deepEqual(nativeAfterFold.compaction.details.readFiles, ["sample.txt"]);
+    assert.deepEqual(nativeAfterFold.compaction.details.modifiedFiles, ["both.ts", "created.ts"]);
+    assert.match(nativeAfterFold.compaction.summary, /<read-files>\nsample\.txt\n<\/read-files>/);
+    assert.match(nativeAfterFold.compaction.summary, /<modified-files>\nboth\.ts\ncreated\.ts\n<\/modified-files>/);
+
+    // Also verify append compaction preserves folded fileOps (and legacy FoldRecord without `files` falls back cleanly).
+    const legacyBranch = foldBranch.map((e) =>
+      e.type === "custom" && e.customType === "compact-cache.fold"
+        ? { ...e, data: { ...e.data, files: undefined } }
+        : e,
+    );
+    const legacyCtx = {
+      ...foldCtx,
+      sessionManager: {
+        ...foldCtx.sessionManager,
+        getBranch: () => legacyBranch,
+        buildSessionProjection: () => buildSessionProjection(legacyBranch),
+      },
+    };
+    await call("before_provider_headers", { headers: { "x-mock": "safe" } }, legacyCtx);
+    await call("before_provider_request", { payload }, legacyCtx);
+    await call("after_provider_response", { status: 200, headers: {} }, legacyCtx);
+    calls.length = 0;
+    append = true;
+    const appendAfterFold = await call(
+      "session_before_compact",
+      {
+        type: "session_before_compact",
+        preparation: foldPrep,
+        branchEntries: legacyBranch,
+        customInstructions: "-c",
+        signal: new AbortController().signal,
+        reason: "manual",
+        willRetry: false,
+      },
+      legacyCtx,
+    );
+    append = false;
+    assert.ok(appendAfterFold?.compaction);
+    assert.deepEqual(appendAfterFold.compaction.details.readFiles, ["sample.txt"]);
+    assert.deepEqual(appendAfterFold.compaction.details.modifiedFiles, ["both.ts", "created.ts"]);
+
+    // Duplicate synopsis name is rejected.
+    const dupRes = await tools.get("fold_context").definition.execute(
+      "fc_dup",
+      { startId: t1.startId, endId: t1.endId, name: "bug-alpha", core: "x", body: "y" },
+      undefined,
+      undefined,
+      foldCtx,
+    );
+    assert.equal(dupRes.isError, true);
+
+    // Native Codex isolation: folding is disabled to protect pi-codex-native replay parity and prefix cache,
+    // while recall_context stays readable for synopses created before switching models.
+    {
+      const codexFoldModel = {
+        ...model,
+        provider: "openai-codex",
+        api: "openai-codex-responses",
+        id: "gpt-5.4",
+      };
+      const codexNotifications = [];
+      const codexFoldCtx = {
+        ...foldCtx,
+        model: codexFoldModel,
+        isIdle: () => true,
+        ui: { notify: (...args) => codexNotifications.push(args), setWidget() {}, setStatus() {} },
+      };
+      const codexStatusRes = await tools.get("context_status").definition.execute(
+        "cs_codex",
+        {},
+        undefined,
+        undefined,
+        codexFoldCtx,
+      );
+      assert.ok(!codexStatusRes.isError);
+      const codexStatus = JSON.parse(codexStatusRes.content[0].text);
+      assert.equal(codexStatus.foldingSupported, false);
+      assert.match(codexStatus.foldingDisabledReason, /pi-codex-native/);
+      assert.equal(codexStatus.totalCandidates, 0);
+      assert.equal(codexStatus.totalFoldableTokens, 0);
+      assert.deepEqual(codexStatus.candidates, []);
+      assert.equal(codexStatus.completedFolds, 1, "existing synopses remain visible");
+
+      const codexFoldRes = await tools.get("fold_context").definition.execute(
+        "fc_codex",
+        { startId: t1.startId, endId: t2.endId, name: "codex-blocked", core: "x", body: "y" },
+        undefined,
+        undefined,
+        codexFoldCtx,
+      );
+      assert.equal(codexFoldRes.isError, true);
+      assert.match(codexFoldRes.content[0].text, /disabled on native Codex/);
+
+      const codexRecallRes = await tools.get("recall_context").definition.execute(
+        "rc_codex",
+        { name: "bug-alpha" },
+        undefined,
+        undefined,
+        codexFoldCtx,
+      );
+      assert.ok(!codexRecallRes.isError);
+      assert.match(codexRecallRes.content[0].text, /root cause was X/);
+
+      const foldCommand = loaded.extensions[0].commands.get("fold");
+      assert.ok(foldCommand);
+      await foldCommand.handler("", codexFoldCtx);
+      assert.equal(codexNotifications.length, 1);
+      assert.match(codexNotifications[0][0], /disabled on native Codex/);
+    }
+
+    await call("session_shutdown", { reason: "quit" }, foldCtx);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    if (previousRetention === undefined) delete process.env.PI_CACHE_RETENTION;
+    else process.env.PI_CACHE_RETENTION = previousRetention;
+    rmSync(temp, { recursive: true, force: true });
+  }
+});

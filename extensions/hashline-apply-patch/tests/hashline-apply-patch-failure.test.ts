@@ -1,0 +1,195 @@
+// Run separately: bun test ~/.pi/agent/tests/hashline-apply-patch-failure.test.ts
+import { afterAll, afterEach, expect, mock, test } from "bun:test";
+import { link, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { ai, host, tui, diff, typebox } from "./pi-test-host.ts";
+
+mock.module("@earendil-works/pi-coding-agent", () => host);
+mock.module("@earendil-works/pi-ai", () => ai);
+mock.module("@earendil-works/pi-tui", () => tui);
+mock.module("typebox", () => typebox);
+mock.module("diff", () => diff);
+
+const root = await mkdtemp(join(tmpdir(), "hashline-patch-failure-"));
+const previousDir = process.env.PI_HASHLINE_DIR;
+process.env.PI_HASHLINE_DIR = join(root, "store");
+
+const fsWrite = await import("../../../npm/node_modules/pi-hashline-edit-pro/src/fs-write.ts");
+const realWriteAtomic = fsWrite.writeAtomic;
+type Fault = { path: string; run: typeof realWriteAtomic };
+let fault: Fault | undefined;
+let injected = 0;
+// Only the selected write fails, once. Reads, snapshots and undo use real I/O.
+mock.module("../../../npm/node_modules/pi-hashline-edit-pro/src/fs-write.ts", () => ({
+  ...fsWrite,
+  writeAtomic: async (...args: Parameters<typeof realWriteAtomic>) => {
+    if (fault?.path === args[0]) {
+      const once = fault;
+      fault = undefined;
+      injected++;
+      return once.run(...args);
+    }
+    return realWriteAtomic(...args);
+  },
+}));
+
+const { executePatch } = await import("../index.ts");
+const { regRead } = await import("../../../npm/node_modules/pi-hashline-edit-pro/src/read.ts");
+const { regUndo } = await import("../../../npm/node_modules/pi-hashline-edit-pro/src/replace-undo.ts");
+const { initHasher } = await import("../../../npm/node_modules/pi-hashline-edit-pro/src/hashline/hasher.ts");
+const { shutdownHashStore } = await import("../../../npm/node_modules/pi-hashline-edit-pro/src/hash-store.ts");
+await initHasher();
+
+afterEach(() => {
+  fault = undefined;
+  injected = 0;
+});
+afterAll(async () => {
+  shutdownHashStore();
+  mock.restore();
+  if (previousDir === undefined) delete process.env.PI_HASHLINE_DIR;
+  else process.env.PI_HASHLINE_DIR = previousDir;
+  await rm(root, { recursive: true, force: true });
+});
+
+function eio() {
+  return Object.assign(new Error("EIO: injected write failure"), { code: "EIO" });
+}
+
+async function harness() {
+  const cwd = await realpath(await mkdtemp(join(root, "case-")));
+  const path = join(cwd, "sample.txt");
+  const alias = join(cwd, "alias.txt");
+  const original = Buffer.from("\ufeffbefore\r\n保留\r\n", "utf8");
+  await writeFile(path, original);
+  await link(path, alias);
+  const identity = await stat(path);
+  expect(identity.nlink).toBeGreaterThan(1);
+
+  const tools = new Map<string, ToolDefinition>();
+  const pi = { registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool) } as unknown as ExtensionAPI;
+  regRead(pi);
+  regUndo(pi);
+  // No session runtime is needed: dispatch the registered real tools with Pi's outcome envelope.
+  const ctx = {
+    cwd,
+    sessionManager: { getSessionId: () => cwd },
+    executeTool: async (name: string, args: unknown, options?: { signal?: AbortSignal }) => {
+      const tool = tools.get(name);
+      if (!tool) throw new Error(`Unexpected nested tool: ${name}`);
+      const result = await tool.execute(`failure-test/${name}`, args as never, options?.signal, undefined, ctx);
+      return { result, isError: result.isError === true };
+    },
+  } as unknown as ExtensionToolContext;
+
+  return {
+    path,
+    alias,
+    original,
+    patch: (before: string, after: string) => executePatch(
+      `*** Begin Patch\n*** Update File: sample.txt\n@@\n-${before}\n+${after}\n*** End Patch\n`, ctx,
+    ),
+    undo: () => tools.get("undo_last_change")!.execute("failure-test/undo", { path }, undefined, undefined, ctx),
+    assertBytes: async (bytes: Buffer) => {
+      expect(await readFile(path)).toEqual(bytes);
+      expect(await readFile(alias)).toEqual(bytes);
+      // Identity checks are portable; do not assert POSIX permission bits.
+      for (const name of [path, alias]) {
+        const current = await stat(name);
+        expect([current.dev, current.ino]).toEqual([identity.dev, identity.ino]);
+        expect(current.nlink).toBeGreaterThan(1);
+      }
+    },
+  };
+}
+
+async function failureOf(run: Promise<unknown>): Promise<Error> {
+  try {
+    await run;
+  } catch (error) {
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+  throw new Error("Expected executePatch to reject after injected EIO");
+}
+
+test("EIO after real hardlink update reports changed despite error and undo restores both links' bytes", async () => {
+  const h = await harness();
+  fault = {
+    path: h.path,
+    run: async (...args) => {
+      await realWriteAtomic(...args);
+      throw eio();
+    },
+  };
+  const error = await failureOf(h.patch("before", "after"));
+  expect(injected).toBe(1);
+  await h.assertBytes(Buffer.from("\ufeffafter\r\n保留\r\n", "utf8"));
+  const undo = await h.undo();
+  expect(undo.isError).not.toBe(true);
+  await h.assertBytes(h.original);
+  expect(error.message).toContain("EIO: injected write failure");
+  expect(error.message).toContain(`M ${h.path} (changed despite error)`);
+  expect(error.message).not.toContain("No operations completed.");
+});
+
+test("EIO before writing preserves the previous successful patch's undo", async () => {
+  const h = await harness();
+  await h.patch("before", "first");
+  const previous = Buffer.from("\ufefffirst\r\n保留\r\n", "utf8");
+  await h.assertBytes(previous);
+  fault = { path: h.path, run: async () => { throw eio(); } };
+  const error = await failureOf(h.patch("first", "second"));
+  expect(injected).toBe(1);
+  await h.assertBytes(previous);
+  const undo = await h.undo();
+  expect(undo.isError).not.toBe(true);
+  await h.assertBytes(h.original);
+  expect(error.message).toContain("EIO: injected write failure");
+  expect(error.message).toContain("No operations completed.");
+  expect(error.message).not.toContain("changed despite error");
+});
+
+test("EIO after a valid UTF-8 partial write records actual bytes so undo restores both links", async () => {
+  const h = await harness();
+  const partial = Buffer.from("\ufeffaf\r\n部", "utf8");
+  fault = {
+    path: h.path,
+    run: async (path) => {
+      await writeFile(path, partial);
+      throw eio();
+    },
+  };
+  const error = await failureOf(h.patch("before", "after"));
+  expect(injected).toBe(1);
+  await h.assertBytes(partial);
+  const undo = await h.undo();
+  expect(undo.isError).not.toBe(true);
+  await h.assertBytes(h.original);
+  expect(error.message).toContain("EIO: injected write failure");
+  expect(error.message).toContain(`M ${h.path} (changed despite error)`);
+});
+
+test("an unreadable write result reports uncertainty and retains the prepared undo", async () => {
+  const h = await harness();
+  const invalidUtf8 = Buffer.from([0xff]);
+  fault = {
+    path: h.path,
+    run: async (path) => {
+      await writeFile(path, invalidUtf8);
+      throw eio();
+    },
+  };
+  const error = await failureOf(h.patch("before", "after"));
+  expect(injected).toBe(1);
+  await h.assertBytes(invalidUtf8);
+  expect(error.message).toContain("Write outcome unknown");
+  expect(error.message).toContain(h.path);
+  expect(error.message).not.toContain("No operations completed.");
+  // Matching the prepared result makes the retained snapshot usable again.
+  await writeFile(h.path, "\ufeffafter\r\n保留\r\n", "utf8");
+  expect((await h.undo()).isError).not.toBe(true);
+  await h.assertBytes(h.original);
+});

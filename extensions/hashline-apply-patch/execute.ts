@@ -1,0 +1,366 @@
+import {
+  truncateHead,
+  withFileMutationQueue,
+  type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import { constants } from "node:fs";
+import { access, unlink } from "node:fs/promises";
+import { writeAtomic } from "../../npm/node_modules/pi-hashline-edit-pro/src/fs-write.ts";
+import {
+  deleteUndo,
+  getSnapshot,
+  getUndoEntry,
+  loadHashStore,
+  upsertUndo,
+  type HashStore,
+} from "../../npm/node_modules/pi-hashline-edit-pro/src/hash-store.ts";
+import {
+  stripBOM,
+  toLF,
+} from "../../npm/node_modules/pi-hashline-edit-pro/src/normalize.ts";
+import { genDiff } from "../../npm/node_modules/pi-hashline-edit-pro/src/replace-diff.ts";
+import {
+  assertRemovalSource,
+  assertUnchanged,
+  canonical,
+  checkWritableParent,
+  createFile,
+  pathKey,
+  snapshot,
+} from "./fs-state.ts";
+import { linesOf } from "./patch.ts";
+import { planPatch } from "./plan.ts";
+import type { Snapshot } from "./types.ts";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+async function readAnchors(
+  ctx: ExtensionToolContext,
+  source: Snapshot,
+  signal?: AbortSignal,
+  offset = 1,
+  limit = 1,
+): Promise<void> {
+  const end = offset + limit;
+  while (offset < end) {
+    signal?.throwIfAborted();
+    const outcome = await ctx.executeTool(
+      "read",
+      { path: source.path, offset, limit: end - offset, anchors: true },
+      { signal },
+    );
+    if (outcome.isError)
+      throw new Error(
+        outcome.result.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+      );
+    const read = outcome.result.structuredContent;
+    if (
+      !isRecord(read) ||
+      read.kind !== "read" ||
+      read.hadUtf8DecodeErrors ||
+      !Array.isArray(read.lines)
+    )
+      throw new Error(
+        "apply_patch requires the active hashline read tool and valid UTF-8 text.",
+      );
+    await assertUnchanged(source);
+    const last = read.lines.at(-1);
+    if (
+      !isRecord(last) ||
+      typeof last.line !== "number" ||
+      last.line < offset ||
+      last.line >= end
+    )
+      throw new Error(
+        `Hashline read did not serve the requested rows: ${source.logicalPath}`,
+      );
+    offset = last.line + 1;
+  }
+}
+
+function saveUndo(
+  store: HashStore,
+  original: Snapshot,
+  hashes: string[],
+  result: string | undefined,
+): void {
+  if (original.raw === undefined) return;
+  const before = stripBOM(original.raw);
+  const after = stripBOM(result ?? "");
+  // The existing undo format has one BOM field for both sides.
+  const bom =
+    result === undefined || before.bom === after.bom ? before.bom : "";
+  const content = original.raw.slice(bom.length);
+  const resulting = (result ?? bom).slice(bom.length);
+  upsertUndo(store, original.path, {
+    content: toLF(content),
+    bom,
+    ending: linesOf(content).find((line) => line.ending)?.ending ?? "\n",
+    separators: linesOf(content).flatMap((line) =>
+      line.ending ? [line.ending] : [],
+    ),
+    hashes,
+    resultContent: toLF(resulting),
+    resultSeparators: linesOf(resulting).flatMap((line) =>
+      line.ending ? [line.ending] : [],
+    ),
+    mode:
+      original.info?.mode === undefined
+        ? undefined
+        : original.info.mode & 0o7777,
+  });
+}
+
+async function withQueues<T>(
+  paths: string[],
+  run: () => Promise<T>,
+  index = 0,
+): Promise<T> {
+  const path = paths[index];
+  return path === undefined
+    ? run()
+    : withFileMutationQueue(path, () => withQueues(paths, run, index + 1));
+}
+
+export async function executePatch(
+  input: string,
+  ctx: ExtensionToolContext,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const changes = await planPatch(input, ctx.cwd);
+  const originals = new Map<string, Snapshot>();
+  for (const change of changes)
+    for (const source of [change.source, change.destination])
+      if (source && !originals.has(source.path))
+        originals.set(source.path, source);
+  const completed: string[] = [];
+  const uncertain: string[] = [];
+  try {
+    return await withQueues([...originals.keys()].sort(), async () => {
+      signal?.throwIfAborted();
+      const store = await loadHashStore();
+      const originalHashes = new Map<string, string[]>();
+      for (const source of originals.values()) {
+        await assertUnchanged(source);
+        if (source.raw !== undefined) {
+          await readAnchors(ctx, source, signal);
+          const hashes = getSnapshot(
+            store,
+            source.path,
+            toLF(stripBOM(source.raw).text),
+          );
+          if (!hashes)
+            throw new Error(
+              `Hashline did not register the original snapshot: ${source.logicalPath}`,
+            );
+          originalHashes.set(source.path, hashes);
+        }
+      }
+      // Check all deterministic access failures before a Move can publish its target.
+      for (const change of changes) {
+        if (change.kind === "delete" || change.destination) {
+          await checkWritableParent(change.source.path);
+          // Windows refuses to unlink a read-only file even in a writable directory.
+          if (process.platform === "win32" && change.source.info)
+            await access(change.source.path, constants.W_OK);
+        }
+        if (change.contents !== undefined) {
+          const target = change.destination ?? change.source;
+          if (target.raw !== undefined && target.info !== undefined)
+            await access(target.path, constants.W_OK);
+          await checkWritableParent(target.path);
+        }
+      }
+      for (const source of originals.values()) await assertUnchanged(source);
+      const finals = new Map(originals);
+      const mutate = async (
+        expected: Snapshot,
+        contents: string | undefined,
+        status: string,
+        mode?: number,
+      ) => {
+        signal?.throwIfAborted();
+        const current = await snapshot(expected.path, expected.logicalPath);
+        if (
+          current.raw !== expected.raw ||
+          pathKey(await canonical(expected.logicalPath)) !==
+            pathKey(expected.path)
+        )
+          throw new Error(
+            `File changed before patch commit: ${expected.logicalPath}`,
+          );
+        if (contents === current.raw) {
+          completed.push(`${status} ${current.logicalPath}`);
+          return;
+        }
+        if (contents === undefined) await assertRemovalSource(current);
+        if (contents !== undefined && current.raw !== undefined)
+          await access(current.path, constants.W_OK);
+        const original = originals.get(current.path)!;
+        const previousUndo = getUndoEntry(store, current.path);
+        saveUndo(
+          store,
+          original,
+          originalHashes.get(current.path) ?? [],
+          contents,
+        );
+        let attempted = false;
+        try {
+          await assertUnchanged(current);
+          signal?.throwIfAborted();
+          attempted = true;
+          if (contents === undefined) await unlink(current.path);
+          else if (current.raw === undefined) {
+            // Undo preserves an existing target's mode, so a recreated private path must stay private.
+            const creationMode = original.info
+              ? original.info.mode & 0o7777
+              : (mode ?? 0o666 & ~process.umask());
+            await createFile(current, contents, creationMode, signal);
+          } else await writeAtomic(current.path, contents, current.info);
+        } catch (error) {
+          let failed: Snapshot | undefined = current;
+          if (attempted) {
+            try {
+              failed = await snapshot(current.path, current.logicalPath);
+            } catch (inspectionError) {
+              failed = undefined;
+              uncertain.push(
+                `${current.logicalPath}: ${inspectionError instanceof Error ? inspectionError.message : String(inspectionError)}`,
+              );
+            }
+          }
+          if (failed) {
+            if (failed.raw === current.raw) {
+              if (previousUndo) upsertUndo(store, current.path, previousUndo);
+              else deleteUndo(store, current.path);
+            } else {
+              saveUndo(
+                store,
+                original,
+                originalHashes.get(current.path) ?? [],
+                failed.raw,
+              );
+              if (original.raw === undefined) deleteUndo(store, current.path);
+              completed.push(
+                `${status} ${current.logicalPath} (changed despite error)`,
+              );
+            }
+          }
+          throw error;
+        }
+        if (original.raw === undefined) deleteUndo(store, current.path);
+        completed.push(`${status} ${current.logicalPath}`);
+        const final = await snapshot(current.path, current.logicalPath);
+        if (final.raw !== contents)
+          throw new Error(
+            `File changed after patch commit: ${current.logicalPath}`,
+          );
+        finals.set(current.path, final);
+      };
+      for (const change of changes) {
+        const currentSource = finals.get(change.source.path)!;
+        await assertUnchanged({
+          ...currentSource,
+          logicalPath: change.source.logicalPath,
+        });
+        if (change.destination) {
+          const target = finals.get(change.destination.path)!;
+          await mutate(
+            { ...target, logicalPath: change.destination.logicalPath },
+            change.contents,
+            "A",
+            currentSource.info === undefined
+              ? undefined
+              : currentSource.info.mode & 0o7777,
+          );
+          await mutate(
+            { ...currentSource, logicalPath: change.source.logicalPath },
+            undefined,
+            "D",
+          );
+        } else
+          await mutate(
+            { ...currentSource, logicalPath: change.source.logicalPath },
+            change.contents,
+            change.kind === "add" ? "A" : change.kind === "delete" ? "D" : "M",
+          );
+      }
+      const output = [
+        `Success. Updated the following files:\n${completed.join("\n")}`,
+      ];
+      for (const [path, final] of finals) {
+        const original = originals.get(path)!;
+        const before = toLF(stripBOM(original.raw ?? "").text);
+        const after = toLF(stripBOM(final.raw ?? "").text);
+        let hashes: string[] = [];
+        if (final.raw !== undefined) {
+          await readAnchors(ctx, final, signal);
+          hashes = getSnapshot(store, path, after) ?? [];
+          if (!hashes.length)
+            throw new Error(
+              `Hashline did not register the patched snapshot: ${final.logicalPath}`,
+            );
+        }
+        const diff = genDiff(
+          before,
+          after,
+          2,
+          hashes,
+          originalHashes.get(path),
+        );
+        const rows = diff.diff.split("\n");
+        // Only the active reader can serve anchors in Pi's independently loaded hashline instance.
+        const live = rows.flatMap((row, index) =>
+          /^[+ ][a-z]{5}│/.test(row) && diff.lineNumbers[index] !== undefined
+            ? [diff.lineNumbers[index]!]
+            : [],
+        );
+        for (let index = 0; index < live.length; ) {
+          const start = live[index]!;
+          let end = start;
+          while (live[index + 1] === end + 1) end = live[++index]!;
+          await readAnchors(ctx, final, signal, start, end - start + 1);
+          index++;
+        }
+        output.push(`${final.logicalPath}\n${diff.diff || "No text changes."}`);
+        if (final.raw !== undefined && after === "")
+          output.push(` ${hashes[0]}│`);
+        if (original.raw === undefined && final.raw !== undefined)
+          output.push("New file creation has no undo_last_change record.");
+      }
+      const truncated = truncateHead(output.join("\n\n"));
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text:
+              truncated.content +
+              (truncated.truncated
+                ? "\n[Output truncated; use read for fresh anchors on remaining files.]"
+                : ""),
+          },
+        ],
+        details: { completed, truncated: truncated.truncated },
+      };
+    });
+  } catch (error) {
+    const progress = completed.length
+      ? `Completed operations (not rolled back):\n${completed.join("\n")}`
+      : uncertain.length
+        ? "No operations confirmed completed."
+        : "No operations completed.";
+    const unknown = uncertain.length
+      ? `\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\n${uncertain.join("\n")}`
+      : "";
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}\n${progress}${unknown}\nInspect the affected paths before retrying. Existing files have per-path undo_last_change; new files must be removed separately.`,
+      { cause: error },
+    );
+  }
+}

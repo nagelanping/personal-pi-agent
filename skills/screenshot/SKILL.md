@@ -6,11 +6,11 @@ description: >-
   or when an OS-level visual check is needed and no better app-specific tool (e.g. Playwright/browser/Figma MCP) applies.
 ---
 
-# Screenshot (KDE Wayland & Windows 11)
+## Screenshot (KDE Wayland & Windows 11)
 
 面向前沿模型的精简截图环境指南：不绑定僵化的封装脚本，直接根据当前系统组合原生工具与 `uv` Python 环境完成截图与后处理。
 
-## 通用约定
+### 通用约定
 
 1. **工具优先级**：网页/Electron 应用优先用浏览器/Playwright 工具，设计稿优先用 Figma MCP 等专用工具；仅在需要桌面级截图、原生窗口截图或无专用工具时使用本 skill。
 2. **保存路径**：
@@ -25,11 +25,11 @@ description: >-
 
 ---
 
-## Linux：KDE Plasma on Wayland
+### Linux：KDE Plasma on Wayland
 
 先确认会话为 KDE Wayland（`XDG_SESSION_TYPE=wayland`、`XDG_CURRENT_DESKTOP=KDE`）。
 
-### 主力工具：`spectacle`
+#### 主力工具：`spectacle`
 
 本机已装 KDE 原生 `spectacle`（Plasma 6）。非交互截图**务必**加 `-b -n`（后台执行、不弹通知）：
 
@@ -58,7 +58,7 @@ uv run --directory ~/.pi/agent/skills/screenshot python -c \
   "from PIL import Image; Image.open('/tmp/full.png').crop((x, y, x+w, y+h)).save('/path/region.png')"
 ```
 
-### KDE Wayland 注意事项
+#### KDE Wayland 注意事项
 
 - **不要使用 X11 工具**：`scrot`、ImageMagick `import`、`xdotool`、`mss` 等在 Wayland 下不可用或会截出黑屏。
 - **无法按任意窗口 ID 截图**：Wayland 安全模型不允许通过 X11 window ID 抓取任意窗口；改用 `-a`（活动窗口）或 `-u`（光标下窗口），必要时配合 `-d <ms>` 让用户切焦。
@@ -67,11 +67,11 @@ uv run --directory ~/.pi/agent/skills/screenshot python -c \
 
 ---
 
-## Windows 11
+### Windows 11
 
 Windows 11 默认目录为 `$env:USERPROFILE\Pictures\Screenshots`，临时目录为 `$env:TEMP`。优先使用 skill 的 `uv` Python 环境（跨屏、裁剪、窗口框选最省事），无 Python 时可用纯 PowerShell 兜底。
 
-### 方案 A：Python（`uv` 环境：`pillow` + `mss`）
+#### 方案 A：Python（`uv` 环境：`pillow` + `mss`）
 
 **关键前提**：任何截图或获取窗口坐标前，先调用 `SetProcessDpiAwarenessContext(-4)`（Per-Monitor V2），否则在 125%/150%/200% 缩放屏上画面会被裁切或模糊。
 
@@ -98,11 +98,11 @@ ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).save(r"C:\path\regio
   ```
 - **活动窗口 / 指定窗口**：用 `ctypes.windll.user32.GetForegroundWindow()`（或 `EnumWindows` 按标题匹配句柄），再用 `dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect))`（`DWMWA_EXTENDED_FRAME_BOUNDS = 9`）拿去阴影后的精确矩形，交给 `ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)`。若目标窗口被遮挡，改用 `user32.PrintWindow(hwnd, hdc, 2)`（`PW_RENDERFULLCONTENT`）。
 
-### 方案 B：纯 PowerShell 兜底（零 Python 依赖）
+#### 方案 B：纯 PowerShell 兜底（零 Python 依赖）
 
 需要 `Add-Type` 声明 `SetProcessDpiAwarenessContext(-4)`，再用 `System.Windows.Forms.SystemInformation::VirtualScreen` 与 `System.Drawing.Graphics::CopyFromScreen` 保存 PNG（适用于极简环境下的全屏/区域抓取）。
 
-### Windows 11 注意事项
+#### Windows 11 注意事项
 
 - **必须开启 Per-Monitor DPI 感知**：缺少 `SetProcessDpiAwarenessContext(-4)` 是 Windows 11 截图偏位、裁切、发糊的头号原因。
 - **副屏负坐标**：位于主屏左侧或上方的显示器坐标为负值；务必传 `all_screens=True` 或读取 `VirtualScreen` / `mss.monitors`。
@@ -111,7 +111,7 @@ ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).save(r"C:\path\regio
 
 ---
 
-## 后处理速查（双端通用）
+### 后处理速查（双端通用）
 
 利用 skill 环境的 Pillow，可直接在一条命令内完成：
 - 查尺寸：`Image.open(p).size`

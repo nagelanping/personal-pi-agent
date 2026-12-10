@@ -1,0 +1,155 @@
+# compact-cache
+
+`extensions/compact-cache/` 为 Pi 提供两层互补的上下文管理能力：
+
+1. **增量上下文折叠（`context_status` / `fold_context` / `recall_context`）**：在完整会话尚未触发全量压缩前，由模型主动把已结束的旧回合收拢为精简提要（synopsis），通过 Pi 的 `context_edit` 投影折叠上下文，同时保留原始会话历史随时召回。
+2. **前缀缓存复用压缩（`/compact` 与自动压缩）**：在全量压缩时，于完整会话末尾追加检查点指令，尝试复用最近一次请求的前缀缓存；无法安全回放或生成失败时，由扩展调用 Pi 的 `compact()` 降级处理。切点、会话落盘、上下文重建及消息调度仍由 Pi 管理。
+
+当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时，本扩展不采集快照、不接管全量压缩，也禁用增量折叠（`fold_context`、`/fold`、`turn_end` 均拒绝写入 `context_edit`，`context_status` 返回 `foldingSupported: false` 且不返回候选），避免破坏 `pi-codex-native` 的远端压缩 replay 校验与前缀缓存；`recall_context` 保持只读可用，便于切模型后检索已有折叠笔记。
+
+本文按本机 Pi 1.9.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
+
+## 目录结构
+
+Pi 1.9.0 通过 `extensions/*/index.ts` 自动发现并支持 `/reload`（无需 `package.json` 或第三方依赖）：
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.ts` | Pi 扩展主入口：会话生命周期、快照采集钩子、`session_before_compact` 编排、公共导出与 `COMPACT_CACHE_SELFTEST` 触发。 |
+| `config.ts` | 用户可改配置（`NATIVE_SUMMARY_MODEL`、`NATIVE_SUMMARY_EFFORT`）与预算、TTL、目录、折叠/召回常量。 |
+| `shared.ts` | 共享 TypeScript 类型定义与跨模块基础纯函数（`isRecord`、`modelKey`、`isNativeCodex`、`messageText`、`mergeFiles`、`fileSection`、`stripFileSections` 等）。 |
+| `replay.ts` | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。 |
+| `summary.ts` | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。 |
+| `fold.ts` | 增量上下文折叠核心算法（`foldableTurns` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
+| `recall.ts` | 原始分支记录格式化（`formatRecalledEntry`）、码点安全分页（`paginateText`）与 `recall_context` 工具。 |
+| `selftest.ts` | 完整自检套件，由 `COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts` 触发，也可直接运行。 |
+
+## 增量上下文折叠
+
+多数模型的上下文窗口被手动限制在 256 Ki 或 512 Ki（而非原生 1M），以控制注意力涣散和计费。增量折叠让模型在完成阶段性子任务或排障支线后，及时收起高噪声的旧回合，把活跃窗口维持在紧凑状态，减少被动触发全量压缩的频率。
+
+### 手动触发（`/fold`）与三个工具
+
+```text
+/fold [可选范围或侧重说明]
+```
+
+`/fold` 仅在空闲时执行：先本地检查是否存在可折叠旧回合（无候选时直接提示，不发起模型请求），存在候选时通过 `sendUserMessage` 发送精简折叠指令，引导模型先调 `context_status` 再一次性批量调用 `fold_context`。日常工具提示保持低频成批原则，避免频繁零碎折叠破坏 KV 前缀缓存。
+
+| 工具 | 作用 |
+| --- | --- |
+| `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表、受保护的最近 4 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`），以及按时间从早到晚排列的可折叠候选回合（含 `startId`、`endId`、摘录与 token 估算）。 |
+| `fold_context` | 串行执行（`executionMode: "sequential"`）。校验 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息、工具结果的总投影字符数，无净节省时不提交）。`core` 作为简短线索留在活跃窗口中，`body` 保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项）。 |
+| `recall_context` | 直接读取当前分支的原始历史（`sessionManager.getBranch()`），支持四种模式：无参数列出全部提要目录；仅传 `name` 读提要正文；仅传 `query` 在当前分支原文（含早于压缩的条目）按字面或 `entryId` 检索；同时传 `name` 与 `query` 在该提要原始条目中检索（`query=""` 读出全部原文）。工具调用参数按完整内容参与检索与输出，图片块显示为 `[N image(s)]` 占位；结果按 `cursor` / `limit` 按 Unicode 码点安全分页。 |
+
+### 边界规则与投影机制
+
+- **保护区与合法性**：`foldableTurns` 以完整 `user` 回合划界，保护最近 4 个用户回合（且末轮恒不可选）；仅扫描最新 `compaction` 的 `firstKeptEntryId` 之后的活跃区域。候选回合内只允许 `user` / `assistant` / `toolResult` 消息，要求工具调用与结果严格配对、末条为 `stop` 的 `assistant`，不跨越 `compaction`、`custom_message`、`branch_summary` 或外部 `context_edit`。
+- **回合边界提交（`turn_end`）**：仅当 `event.outcome === "completed"` 且对应工具调用未报错、并再次通过范围与净节省门控时提交。对每个已验证的计划写入：
+  1. `custom` 条目（`compact-cache.fold`）：记录提要元数据、`core`、`body`、`targetIds`、`bodyTargetId` 与结构化文件操作清单（`files`：`read` / `write` / `edit`）。
+  2. 首条 `targetIds[0]` 的 `context_edit`：替换为精简折叠标记（含提要名、条目数、token 估算、`core` 与召回提示）。
+  3. 其余 `targetIds[1..]` 的 `context_edit`：设为 `null`，从 LLM 投影中省略。
+  4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，仅在存在目标 `fold_context` 调用时将其 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
+- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 正文缩短的 `assistant` 回合，在移出最近 4 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），避免仅出现在折叠回合中的文件操作漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
+- **与缓存压缩的配合**：折叠提交会清除未确认的候选快照；由于投影前缀已变化，紧接其后的 `/compact -c` 会在前缀校验时安全降级为 native，待下一轮正常请求获得 HTTP 200 后自动建立新快照。全量压缩提示词也会保留折叠标记中的提要名与核心结论作为召回路标。
+
+## 全量压缩：窗口与输出预算
+
+模型的 128k 最大输出是通用能力上限，不是摘要目标，也不是 `reserveTokens` 必须预留的额度。摘要仍以 8000 token 为目标，提示词要求不超过 12000 token。请求另留思考空间，最高输出额度为 32768 token。
+
+### append
+
+令 `W` 为模型窗口，`B` 为 `preparation.tokensBefore`，`P` 为新增压缩指令的 token 估算值（包括 focus 和保留区锚点）：
+
+```text
+outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
+```
+
+- 先用 `P=0` 做门控，再构造提示词并计算实际额度。
+- 额度不足 16384 时改走 native，避免在全量输入上申请过小的生成额度。
+- 16384 是尝试下限，不是摘要质量保证。高思考档位可能耗尽额度；`length` 结果会被拒绝并降级。
+- 在最终 payload 层再通过 `capSummaryPayload` 限制输出，防止适配器把 thinking budget 追加到显式 `maxTokens` 后突破额度。Anthropic 及 Bedrock 的显式 thinking budget 同步缩小，并至少给答案留 1024 token；adaptive thinking 无此字段。
+- Pi 的估算与服务端 tokenizer 可能不同，4096 是安全垫。快照回放还会恢复系统提示和工具声明，所以不能仅依赖回放前的 provider 上下文估算。
+
+### native
+
+扩展通过 `streamFn` 为每次 Pi 摘要请求设置 `min(32768, model.maxTokens)` 上限，并在最终 payload 层限额。Pi 适配器仍可按实际摘要输入进一步缩小额度。split-turn 的历史摘要和回合前缀摘要分别限额，用量由 Pi 汇总。
+
+### 窗口与阈值配置
+
+当前 `settings.json` 配置 `compaction.reserveTokens: 65536`（由用户自行维护，扩展不改写 `settings.json`）。在 256 Ki 与 512 Ki 窗口下，越过自动触发阈值时仍留有充足余量进入 append；遇到超大工具批次或超长 focus 导致余量跌破 16384 时，预期降级为 native；超窗恢复（`overflow`）也只走 native。
+
+## 回放与门控
+
+按以下顺序决定是否跳过 append：
+
+1. `overflow`。
+2. 用户指定 `-nc`。
+3. `--model` 与当前会话模型不同；同时有 `-c` 时提示冲突。
+4. 无可用快照。
+5. 可申请的输出额度不足 16k。
+6. 快照闲置时间达到 TTL 猜测门限；`-c` 可以覆盖这一项。
+
+进入 append 后，还要通过保留边界检查、包含新增提示词的预算检查，以及最终 payload 前缀检查。`-c` 不覆盖这些检查。
+
+快照回放的规则：
+
+- 比对 provider payload 的 `messages` 或 `input` 消息前缀：仅在对应 API（`anthropic-messages` / `openai-completions`）允许携带缓存断点的直接内容块上忽略 `cache_control` 并将单文本块与字符串视为等价；工具参数及嵌套数据严格逐字段比对。`openai-responses` 的 `input` 采用严格规范化比对。
+- 比对时剔除开头的 system/developer；发送时恢复快照里的前导消息、顶层 system/instructions 和 tools。
+- 验证成功后保留快照原始前缀，只追加新尾部；比对失败会在 `onPayload` 阶段终止请求并降级。
+- 输出额度永远取新请求，并受摘要预算限制。显式 effort 或会话档位变化时，其他非结构参数也取新请求，清除新请求省略的旧值。
+
+## 快照生命周期
+
+请求先进入候选区，HTTP 200 后成为可回放快照。200 只代表请求被接受，不能证明流已成功结束或缓存已建立。输出上限不超过 16 的预热请求和 Pi 摘要请求不参与快照采集。
+
+快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
+
+默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{at, model, thinking, payload}`，避免每次请求同步序列化大 payload。超过 32M 字符不写，启动时清理 7 天未更新的文件。
+
+请求头仅保存在内存，不落盘；payload 仍含对话内容。本扩展的 `before_provider_request` 必须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
+
+### TTL 猜测
+
+| 类别 | TTL 猜测 |
+| --- | --- |
+| 本地地址、provider 名含 local，或量化模型名 | 1h |
+| `model.promptCache` 声明的 short / long | 声明值 |
+| DeepSeek | 3d |
+| Anthropic API 或 Claude 模型名 | short 为 5m，`PI_CACHE_RETENTION=long` 为 1h |
+| 其他 | 15m |
+
+TTL 大于 5m 时减去 5m 作为门限。以上均为启发式门限，实际命中以返回 usage 为准。
+
+## 摘要边界与降级
+
+append 提示词要求模型仅输出以 `## Goal` 开头的 Markdown 检查点摘要，按需省略无实质内容的章节；若压缩区开头已含历史摘要须合并为单一现行状态，若含折叠标记则保留提要名与关键结论作为召回路标。`cleanSummary` 校验 `Goal` 标题后必须包含实质正文（兼容 `**Goal**: ...` 同行正文格式，拒绝只有标题或空围栏的退化输出）。
+
+保留区锚点取自 `buildSessionProjection()` 中 `firstKeptEntryId` 对应的消息，使用投影后的正文。锚点必须在投影中唯一且为原消息的真实子串：先扩展首行，再按原始行（保留空行与缩进）追加后续行；无正文时依次尝试消息中的所有工具调用签名。保留区存在但找不到唯一锚点时降级 native；确实没有保留内容时才使用全量摘要提示。
+
+append 不重试。请求失败、输出截断、工具调用或摘要结构校验失败都会转入 native；半截摘要不落盘。
+
+native 保留两次尝试：
+
+1. 配置的摘要模型与档位（`config.ts` 顶部常量，`--model` / `--effort` 优先），使用 Pi 默认序列化。
+2. 当前会话模型与档位，将工具结果、bash 输出和工具调用参数中的长值按 UTF-16 代理对安全截断到 500 字符再尝试；用户消息和 assistant 正文不截断。成功时 tag 加 `|trimmed`。
+
+两次都失败则取消压缩。通过 `ctx.modelRegistry.streamSimple` 在请求时解析鉴权，不预先取 OAuth token 转交。扩展从上一条 compaction 的 details 合并本次文件操作，使用 Pi 相同的 `<read-files>` / `<modified-files>` 标签。
+
+## 使用与验证
+
+```text
+/compact [-c|--cached | -nc|--not-cached] [-m|--model <provider/id>] [-e|--effort <level>] [focus text]
+```
+
+开关从行首连续解析，遇到非开关文本即停止，剩余部分作为 focus。`-nc` 优先于 `-c`。只有手动压缩解析这些开关。
+
+每次压缩的成功或失败信息写入 `~/.pi/agent/compact-cache.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
+
+在 agent 目录运行：
+
+```bash
+COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
+PI_CACHE_RETENTION=long COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
+node --test extensions/compact-cache/tests/compact-cache-compat.test.mjs
+```

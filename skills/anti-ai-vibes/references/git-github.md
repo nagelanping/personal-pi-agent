@@ -139,4 +139,3 @@ Weak maintainer reply:
 Direct maintainer reply:
 
 > Please provide the full error and the output of `tool --version`. No maintainer is assigned yet.
-

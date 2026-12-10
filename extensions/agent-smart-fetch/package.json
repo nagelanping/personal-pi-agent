@@ -1,0 +1,24 @@
+{
+  "name": "pi-smart-fetch",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Smart web fetching for pi: browser TLS impersonation and Defuddle extraction.",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "dependencies": {
+    "defuddle": "^0.19.2",
+    "linkedom": "^0.18.13",
+    "lodash": "^4.18.1",
+    "mime-types": "^3.0.2",
+    "wreq-js": "^2.3.1"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "@sinclair/typebox": "*"
+  }
+}
