@@ -74,6 +74,7 @@ const HTML_CONTENT_TYPES = [
 
 const MAX_CLIENT_SIDE_REDIRECTS = 5;
 const MAX_ALTERNATE_LINK_FALLBACKS = 3;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const MIN_EXTRACTED_WORDS_BEFORE_ALTERNATE_FALLBACK = 30;
 
 function normalizeContentType(contentType: string): string {
@@ -1141,16 +1142,38 @@ function shouldStripReplies(site: string): boolean {
   );
 }
 
-function extractorFetch(signal: AbortSignal): typeof globalThis.fetch {
+function createExtractorFetch(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  onOembedNotFound: () => void,
+): typeof globalThis.fetch {
   return async (input, init) => {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     const requestSignal = init?.signal !== undefined
       ? init.signal
       : input instanceof Request ? input.signal : undefined;
-    return globalThis.fetch(input, {
+    const signals = [signal, requestSignal].filter(
+      (candidate): candidate is AbortSignal => candidate != null,
+    );
+    if (timeoutMs > 0) {
+      signals.push(
+        AbortSignal.timeout(Math.min(Math.ceil(timeoutMs), MAX_TIMER_DELAY_MS)),
+      );
+    }
+    const response = await globalThis.fetch(input, {
       ...init,
-      signal: requestSignal ? AbortSignal.any([signal, requestSignal]) : signal,
+      signal: signals.length > 0 ? AbortSignal.any(signals) : undefined,
     });
+    if (response.status === 404) {
+      const url = URL.parse(input instanceof Request ? input.url : input);
+      if (
+        url?.origin === "https://publish.twitter.com" &&
+        url.pathname === "/oembed"
+      ) {
+        onOembedNotFound();
+      }
+    }
+    return response;
   };
 }
 
@@ -1232,10 +1255,13 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
     try {
       const deps = dependencies ?? (await loadRuntimeDependencies());
       signal?.throwIfAborted();
+      let hasOembed404 = false;
       const extractorOptions = {
         removeImages,
         includeReplies,
-        ...(signal ? { fetch: extractorFetch(signal) } : {}),
+        fetch: createExtractorFetch(signal, timeoutMs, () => {
+          hasOembed404 = true;
+        }),
       };
       emitProgress(hooks, {
         status: "connecting",
@@ -1390,42 +1416,20 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
           opts.url,
         );
         if (isXUrl) {
-          let extractedContent: string | undefined;
-          const suppressedErrors: unknown[][] = [];
           const extractionDocument = await parseLinkedomHTML(rawBody, finalUrl);
           signal?.throwIfAborted();
-          const origConsoleError = console.error;
-          console.error = (...args: unknown[]) => {
-            suppressedErrors.push(args);
-          };
-          try {
-            const extracted = await deps.defuddle(
-              extractionDocument,
-              finalUrl,
-              {
-                ...extractorOptions,
-                markdown: true,
-              },
-            );
-            extractedContent = extracted.content;
-          } finally {
-            console.error = origConsoleError;
-          }
+          const extracted = await deps.defuddle(extractionDocument, finalUrl, {
+            ...extractorOptions,
+            markdown: true,
+          });
           signal?.throwIfAborted();
 
-          const hasOembed404 = suppressedErrors.some((args) =>
-            args.some(
-              (arg) =>
-                typeof arg === "string" &&
-                arg.includes("oEmbed request failed: 404"),
-            ),
-          );
           const hasJsDisabledShell = isTwitterJsDisabledPage(
             extractionDocument,
             opts.url,
           );
           // Only return 404 when a signal fires AND defuddle found no content
-          if ((hasOembed404 || hasJsDisabledShell) && !extractedContent) {
+          if ((hasOembed404 || hasJsDisabledShell) && !extracted.content) {
             return {
               error: `Server returned HTTP 404 Not Found for ${opts.url}.`,
               code: "http_error",
@@ -1617,24 +1621,11 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       };
 
       let extracted: Awaited<ReturnType<typeof deps.defuddle>>;
-      const suppressedErrors: unknown[][] = [];
       try {
-        // Defuddle's async extractors (e.g. X oEmbed) can throw on 404 and
-        // log a noisy "Error in async extraction" via console.error. Suppress
-        // that spam by intercepting console.error during the defuddle call.
-        // We also capture the suppressed errors for later analysis.
-        const origConsoleError = console.error;
-        console.error = (...args: unknown[]) => {
-          suppressedErrors.push(args);
-        };
-        try {
-          extracted = await deps.defuddle(extractionDocument, finalUrl, {
-            ...extractorOptions,
-            markdown: format !== "html",
-          });
-        } finally {
-          console.error = origConsoleError;
-        }
+        extracted = await deps.defuddle(extractionDocument, finalUrl, {
+          ...extractorOptions,
+          markdown: format !== "html",
+        });
       } catch (_error) {
         extracted = {
           content: undefined,
@@ -1644,8 +1635,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       signal?.throwIfAborted();
 
       // Detect X/Twitter deleted/protected tweets using two signals:
-      // 1. Defuddle's oEmbed extractor failed with a 404 (captured from
-      //    suppressed console.error)
+      // 1. Defuddle's oEmbed request returned HTTP 404.
       // 2. The page is an X/Twitter "JS disabled" shell (DOM detection)
       // When either signal fires on an x.com/twitter.com URL, surface a
       // proper 404 instead of the JS-disabled boilerplate as "content".
@@ -1653,13 +1643,6 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         opts.url,
       );
       if (isXUrl) {
-        const hasOembed404 = suppressedErrors.some((args) =>
-          args.some(
-            (arg) =>
-              typeof arg === "string" &&
-              arg.includes("oEmbed request failed: 404"),
-          ),
-        );
         const hasJsDisabledShell = isTwitterJsDisabledPage(
           fallbackDocument,
           opts.url,
@@ -1705,7 +1688,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
 
         extractedContent =
           format === "html"
-            ? rawBody
+            ? fallbackDocument.toString()
             : format === "markdown"
               ? extractDomMarkdownFallback(fallbackDocument) || fallbackText
               : fallbackText;

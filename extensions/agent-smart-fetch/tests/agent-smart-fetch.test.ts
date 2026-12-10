@@ -712,6 +712,115 @@ test("async extraction requests inherit Pi cancellation and retain their own sig
   assert.equal(result.phase, "processing");
 });
 
+function htmlResponse(url: string, html: string) {
+  return {
+    ok: true, status: 200, statusText: "OK", url, body: null,
+    headers: new Headers({ "content-type": "text/html" }),
+    text: async () => html,
+    arrayBuffer: async () => assert.fail("Unexpected buffer read"),
+    readable: () => assert.fail("Unexpected Node stream read"),
+  };
+}
+
+test("oEmbed 404 detection is request-scoped in extracted and raw output", async (t) => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const html = "<html><body><p>Example page</p></body></html>";
+  const missingUrl = "https://x.com/example/status/1";
+  const otherUrl = "https://x.com/example/status/2";
+  const originalConsoleError = console.error;
+  const extractorLoggers: typeof console.error[] = [];
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 404 }));
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => htmlResponse(url, html),
+    async defuddle(_document, url, options) {
+      extractorLoggers.push(console.error);
+      assert.ok(typeof options.fetch === "function");
+      const endpoint = url === missingUrl
+        ? "https://publish.twitter.com/oembed"
+        : "https://example.invalid/metadata";
+      await options.fetch(new Request(endpoint));
+      return { wordCount: 0 };
+    },
+    getProfiles: () => [],
+  });
+
+  const [missing, other] = await Promise.all([
+    fetch({ url: missingUrl }),
+    fetch({ url: otherUrl, format: "raw" }),
+  ]);
+  const missingRaw = await fetch({ url: missingUrl, format: "raw" });
+  for (const result of [missing, missingRaw]) {
+    assert.ok("error" in result);
+    assert.equal(result.statusCode, 404);
+  }
+  assert.ok("content" in other);
+  assert.equal(other.content, html);
+  assert.deepEqual(extractorLoggers, Array(3).fill(originalConsoleError));
+  assert.equal(console.error, originalConsoleError);
+});
+
+test("extractor requests get independent timeouts without a Pi signal", { timeout: 5000 }, async (t) => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const requestSignals: AbortSignal[] = [];
+  t.mock.method(globalThis, "fetch", (input: string, init?: RequestInit) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    requestSignals.push(signal);
+    if (input.endsWith("/first")) return Promise.resolve(new Response("OK"));
+    return new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  let timeoutReason: unknown;
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => htmlResponse(url, "<html><body>Example page</body></html>"),
+    async defuddle(_document, _url, options) {
+      assert.ok(typeof options.fetch === "function");
+      await options.fetch("https://example.invalid/first");
+      try {
+        await options.fetch("https://example.invalid/second");
+      } catch (error) {
+        timeoutReason = error;
+      }
+      return { wordCount: 0 };
+    },
+    getProfiles: () => [],
+  });
+  // Node does not keep the event loop alive for AbortSignal.timeout alone.
+  const keepAlive = setInterval(() => {}, 1000);
+  try {
+    const result = await fetch({ url: "https://example.invalid/", timeoutMs: 25 });
+    assert.ok("content" in result);
+    assert.equal(result.content, "Example page");
+    assert.equal(requestSignals.length, 2);
+    assert.notEqual(requestSignals[0], requestSignals[1]);
+    assert.ok(timeoutReason instanceof DOMException);
+    assert.equal(timeoutReason.name, "TimeoutError");
+    assert.equal(timeoutReason, requestSignals[1]?.reason);
+  } finally {
+    clearInterval(keepAlive);
+  }
+});
+
+test("HTML fallback serializes the cleaned DOM while raw preserves the source", async () => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const url = "https://example.invalid/";
+  const html = "<!DOCTYPE html><html><body><!-- Editorial note --><p>Visible text</p><p hidden>Draft text</p></body></html>";
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => htmlResponse(url, html),
+    defuddle: async () => ({ wordCount: 0 }),
+    getProfiles: () => [],
+  });
+
+  const cleaned = await fetch({ url, format: "html" });
+  assert.ok("content" in cleaned);
+  assert.match(cleaned.content, /<p>Visible text<\/p>/);
+  assert.doesNotMatch(cleaned.content, /Editorial note|Draft text/);
+  const raw = await fetch({ url, format: "raw" });
+  assert.ok("content" in raw);
+  assert.equal(raw.content, html);
+});
+
 test("batch cancellation does not start queued items", { timeout: 5000 }, async () => {
   const { executeBatchFetchToolCall, resolveFetchToolDefaults } = await loadCancellationTestCore();
   const controller = new AbortController();
