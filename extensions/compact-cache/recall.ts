@@ -10,7 +10,9 @@ import { isRecord, messageText, toolErr, toolText } from "./shared.ts";
 
 function describeImages(content: unknown): string {
   if (!Array.isArray(content)) return "";
-  const count = content.filter((block) => isRecord(block) && block.type === "image").length;
+  const count = content.filter(
+    (block) => isRecord(block) && block.type === "image",
+  ).length;
   return count ? `\n[${count} image(s) omitted]` : "";
 }
 

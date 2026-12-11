@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
@@ -12,60 +20,101 @@ test("recall preserves text whitespace and marks omitted images", async () => {
   const timestamp = new Date(0).toISOString();
   for (const role of ["user", "toolResult"]) {
     const result = formatRecalledEntry({
-      type: "message", id: "entry", timestamp,
+      type: "message",
+      id: "entry",
+      timestamp,
       message: { role, content, toolName: "read" },
     });
     assert.ok(result.endsWith("\n  indented\n\n\n[1 image(s) omitted]"));
   }
   const assistant = formatRecalledEntry({
-    type: "message", id: "entry", timestamp,
+    type: "message",
+    id: "entry",
+    timestamp,
     message: { role: "assistant", content: content.slice(0, 1) },
   });
   assert.ok(assistant.endsWith("\n  indented\n\n"));
 });
 
 test("compact-cache compatibility with Pi 1.9", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-context-compact-cache-"));
+  const temp = mkdtempSync(
+    join(tmpdir(), "pi-ext-review-context-compact-cache-"),
+  );
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousRetention = process.env.PI_CACHE_RETENTION;
   const previousFetch = globalThis.fetch;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
     delete process.env.PI_CACHE_RETENTION;
-    globalThis.fetch = () => { throw new Error("network forbidden"); };
-    const { discoverAndLoadExtensions, loadExtensions } = await import(hostModuleURL("core/extensions/loader.js"));
-    const { ExtensionRunner } = await import(hostModuleURL("core/extensions/runner.js"));
-    const { DefaultPackageManager } = await import(hostModuleURL("core/package-manager.js"));
-    const { SettingsManager } = await import(hostModuleURL("core/settings-manager.js"));
-    const { buildSessionProjection } = await import(hostModuleURL("core/session-manager.js"));
-    const { prepareCompaction } = await import(hostModuleURL("core/compaction/compaction.js"));
+    globalThis.fetch = () => {
+      throw new Error("network forbidden");
+    };
+    const { discoverAndLoadExtensions, loadExtensions } = await import(
+      hostModuleURL("core/extensions/loader.js")
+    );
+    const { ExtensionRunner } = await import(
+      hostModuleURL("core/extensions/runner.js")
+    );
+    const { DefaultPackageManager } = await import(
+      hostModuleURL("core/package-manager.js")
+    );
+    const { SettingsManager } = await import(
+      hostModuleURL("core/settings-manager.js")
+    );
+    const { buildSessionProjection } = await import(
+      hostModuleURL("core/session-manager.js")
+    );
+    const { prepareCompaction } = await import(
+      hostModuleURL("core/compaction/compaction.js")
+    );
     const extDir = fileURLToPath(new URL("..", import.meta.url));
     const path = fileURLToPath(new URL("../index.ts", import.meta.url));
     const configPath = fileURLToPath(new URL("../config.ts", import.meta.url));
     const agentDir = fileURLToPath(new URL("../../../", import.meta.url));
     const rewriterPath = join(temp, "rewriter.mjs");
-    writeFileSync(rewriterPath, `
+    writeFileSync(
+      rewriterPath,
+      `
       export default (pi) => {
         pi.registerCommand("cache-optimizer", { handler: async () => {} });
         pi.on("before_provider_request", ({ payload }) =>
           ({ ...payload, prompt_cache_key: "from-payload-rewriter" }));
       };
-    `);
+    `,
+    );
     const settingsManager = SettingsManager.fromStorage({
       withLock(scope, read) {
-        read(scope === "global" ? JSON.stringify({ packages: [rewriterPath, path] }) : "{}");
+        read(
+          scope === "global"
+            ? JSON.stringify({ packages: [rewriterPath, path] })
+            : "{}",
+        );
       },
     });
-    const resources = await new DefaultPackageManager({ cwd: temp, agentDir, settingsManager }).resolve();
+    const resources = await new DefaultPackageManager({
+      cwd: temp,
+      agentDir,
+      settingsManager,
+    }).resolve();
     const expectedOrder = [rewriterPath, path];
     const extensionOrder = (extensionPath) =>
-      expectedOrder.findIndex(expected => relative(expected, extensionPath) === "");
-    const orderedPaths = resources.extensions.filter(e => e.enabled && extensionOrder(e.path) >= 0);
-    assert.deepEqual(orderedPaths.map(e => [extensionOrder(e.path), e.metadata.origin]), [
-      [0, "package"], [1, "package"],
-    ]);
+      expectedOrder.findIndex(
+        (expected) => relative(expected, extensionPath) === "",
+      );
+    const orderedPaths = resources.extensions.filter(
+      (e) => e.enabled && extensionOrder(e.path) >= 0,
+    );
+    assert.deepEqual(
+      orderedPaths.map((e) => [extensionOrder(e.path), e.metadata.origin]),
+      [
+        [0, "package"],
+        [1, "package"],
+      ],
+    );
     const configuredNative =
-      readFileSync(configPath, "utf8").match(/^\s*(?:export\s+)?const\s+NATIVE_SUMMARY_MODEL\s*=\s*"([^"]*)"/m)?.[1] ?? "";
+      readFileSync(configPath, "utf8").match(
+        /^\s*(?:export\s+)?const\s+NATIVE_SUMMARY_MODEL\s*=\s*"([^"]*)"/m,
+      )?.[1] ?? "";
     const slash = configuredNative.indexOf("/");
     const [nativeProvider, nativeId] =
       slash > 0
@@ -75,45 +124,110 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.deepEqual(discovered.errors, []);
     assert.equal(discovered.extensions.length, 1);
     assert.equal(relative(path, discovered.extensions[0].resolvedPath), "");
-    const loaded = await loadExtensions(orderedPaths.map(e => e.path), temp);
+    const loaded = await loadExtensions(
+      orderedPaths.map((e) => e.path),
+      temp,
+    );
     assert.deepEqual(loaded.errors, []);
     assert.equal(loaded.extensions.length, 2);
     const compactCache = loaded.extensions[1];
     const handlers = compactCache.handlers;
     const call = async (name, event, ctx) => {
       let result;
-      for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
+      for (const handler of handlers.get(name) ?? [])
+        result = await handler(event, ctx);
       return result;
     };
     const usage = {
-      input: 100, output: 20, cacheRead: 900, cacheWrite: 0, totalTokens: 1020,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.1, totalFromProvider: true },
+      input: 100,
+      output: 20,
+      cacheRead: 900,
+      cacheWrite: 0,
+      totalTokens: 1020,
+      cost: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 0.1,
+        totalFromProvider: true,
+      },
     };
     const model = {
-      provider: "mock", id: "chat", name: "Mock", api: "openai-completions",
-      baseUrl: "https://invalid.example", reasoning: true, input: ["text"],
-      contextWindow: 262144, maxTokens: 131072,
+      provider: "mock",
+      id: "chat",
+      name: "Mock",
+      api: "openai-completions",
+      baseUrl: "https://invalid.example",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: 262144,
+      maxTokens: 131072,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
     const nativeModel = {
-      ...model, provider: nativeProvider, id: nativeId,
+      ...model,
+      provider: nativeProvider,
+      id: nativeId,
       thinkingLevelMap: { high: null, medium: "medium" },
     };
     const expectedNativeModel = slash > 0 ? nativeModel : model;
     const entry = (id, parentId, message) => ({
-      type: "message", id, parentId, timestamp: new Date(0).toISOString(), message,
+      type: "message",
+      id,
+      parentId,
+      timestamp: new Date(0).toISOString(),
+      message,
     });
     const entries = [
-      entry("s", null, { role: "system", content: "mock system", timestamp: 0 }),
-      entry("u", "s", { role: "user", content: "old request ".repeat(300), timestamp: 1 }),
-      entry("a", "u", { role: "assistant", content: [{ type: "text", text: "old answer" }], usage, stopReason: "stop", api: model.api, provider: model.provider, model: model.id, timestamp: 2 }),
-      entry("v", "a", { role: "user", content: "retained request", timestamp: 3 }),
-      { type: "context_edit", id: "e", parentId: "v", timestamp: new Date(0).toISOString(), targetId: "u", replacement: { content: "edited request ".repeat(300) } },
+      entry("s", null, {
+        role: "system",
+        content: "mock system",
+        timestamp: 0,
+      }),
+      entry("u", "s", {
+        role: "user",
+        content: "old request ".repeat(300),
+        timestamp: 1,
+      }),
+      entry("a", "u", {
+        role: "assistant",
+        content: [{ type: "text", text: "old answer" }],
+        usage,
+        stopReason: "stop",
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        timestamp: 2,
+      }),
+      entry("v", "a", {
+        role: "user",
+        content: "retained request",
+        timestamp: 3,
+      }),
+      {
+        type: "context_edit",
+        id: "e",
+        parentId: "v",
+        timestamp: new Date(0).toISOString(),
+        targetId: "u",
+        replacement: { content: "edited request ".repeat(300) },
+      },
     ];
-    const preparation = prepareCompaction(entries, { enabled: true, reserveTokens: 16384, keepRecentTokens: 1 });
+    const preparation = prepareCompaction(entries, {
+      enabled: true,
+      reserveTokens: 16384,
+      keepRecentTokens: 1,
+    });
     assert.ok(preparation);
-    assert.match(JSON.stringify(preparation.messagesToSummarize), /edited request/);
-    assert.doesNotMatch(JSON.stringify(preparation.messagesToSummarize), /old request/);
+    assert.match(
+      JSON.stringify(preparation.messagesToSummarize),
+      /edited request/,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(preparation.messagesToSummarize),
+      /old request/,
+    );
     const notifications = [];
     const calls = [];
     let projectionEntries = entries;
@@ -123,7 +237,9 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     let expectEditedAnchor = false;
     const registry = {
       getAvailable: () => [model, nativeModel],
-      getApiKeyAndHeaders: () => { throw new Error("must not pre-resolve OAuth credentials"); },
+      getApiKeyAndHeaders: () => {
+        throw new Error("must not pre-resolve OAuth credentials");
+      },
       streamSimple(m, context, options) {
         assert.equal(options.apiKey, undefined, "no explicit OAuth token");
         assert.equal(options.headers, undefined, "registry resolves headers");
@@ -131,46 +247,97 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         calls.push({ m, context, options });
         if (append) {
           if (expectEditedAnchor)
-            assert.match(JSON.stringify(context.messages.at(-1)), /entirely different content/,
-              "retention anchor follows the projected context replacement");
+            assert.match(
+              JSON.stringify(context.messages.at(-1)),
+              /entirely different content/,
+              "retention anchor follows the projected context replacement",
+            );
           // Use the exact saved provider prefix, then append the generated summary instruction.
           const replayed = options.onPayload({
-            messages: [...payload.messages, { role: "user", content: "summary instruction" }],
+            messages: [
+              ...payload.messages,
+              { role: "user", content: "summary instruction" },
+            ],
             max_tokens: 1234,
             prompt_cache_key: "unoptimized-key",
             prompt_cache_retention: "24h",
           });
           assert.equal(replayed.max_tokens, 1234);
           assert.equal(replayed.prompt_cache_key, "from-payload-rewriter");
-          assert.equal(Object.hasOwn(replayed, "prompt_cache_retention"), false);
-          assert.deepEqual(replayed.messages.slice(0, payload.messages.length), payload.messages);
+          assert.equal(
+            Object.hasOwn(replayed, "prompt_cache_retention"),
+            false,
+          );
+          assert.deepEqual(
+            replayed.messages.slice(0, payload.messages.length),
+            payload.messages,
+          );
         } else {
           assert.equal(options.cacheRetention, "none");
-          assert.ok(context.messages.some(x => x.role === "system"));
+          assert.ok(context.messages.some((x) => x.role === "system"));
         }
-        return { result: async () => ({
-          role: "assistant", content: [{ type: "text", text: "## Goal\nmock summary" }],
-          usage, stopReason: abortedResponse ? "error" : failFirst && calls.length === 1 ? "length" : "stop",
-          errorMessage: "mock failure", api: m.api, provider: m.provider, model: m.id, timestamp: 4,
-        }) };
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [{ type: "text", text: "## Goal\nmock summary" }],
+            usage,
+            stopReason: abortedResponse
+              ? "error"
+              : failFirst && calls.length === 1
+                ? "length"
+                : "stop",
+            errorMessage: "mock failure",
+            api: m.api,
+            provider: m.provider,
+            model: m.id,
+            timestamp: 4,
+          }),
+        };
       },
     };
     const ctx = {
-      model, thinkingLevel: "high", modelRegistry: registry,
-      sessionManager: { getSessionId: () => "mock-session", buildSessionProjection: () => buildSessionProjection(projectionEntries) },
-      ui: { notify: (...args) => notifications.push(args), setWidget() {}, setStatus() {} },
+      model,
+      thinkingLevel: "high",
+      modelRegistry: registry,
+      sessionManager: {
+        getSessionId: () => "mock-session",
+        buildSessionProjection: () => buildSessionProjection(projectionEntries),
+      },
+      ui: {
+        notify: (...args) => notifications.push(args),
+        setWidget() {},
+        setStatus() {},
+      },
     };
-    const event = (customInstructions = "-nc", signal = new AbortController().signal, reason = "manual") => ({
-      type: "session_before_compact", preparation, branchEntries: entries, customInstructions,
-      signal, reason, willRetry: reason === "overflow",
+    const event = (
+      customInstructions = "-nc",
+      signal = new AbortController().signal,
+      reason = "manual",
+    ) => ({
+      type: "session_before_compact",
+      preparation,
+      branchEntries: entries,
+      customInstructions,
+      signal,
+      reason,
+      willRetry: reason === "overflow",
     });
-    const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, temp, ctx.sessionManager, registry);
+    const runner = new ExtensionRunner(
+      loaded.extensions,
+      loaded.runtime,
+      temp,
+      ctx.sessionManager,
+      registry,
+    );
     runner.createContext = () => ctx;
     const extensionErrors = [];
-    runner.onError(error => extensionErrors.push(error));
-    const start = () => runner.emit({ type: "session_start", reason: "startup" });
-    const extensionCommands = runner.getRegisteredCommands().map(command => ({
-      name: command.invocationName, source: "extension", sourceInfo: command.sourceInfo,
+    runner.onError((error) => extensionErrors.push(error));
+    const start = () =>
+      runner.emit({ type: "session_start", reason: "startup" });
+    const extensionCommands = runner.getRegisteredCommands().map((command) => ({
+      name: command.invocationName,
+      source: "extension",
+      sourceInfo: command.sourceInfo,
     }));
     loaded.runtime.getCommands = () => extensionCommands;
     loaded.runtime.getAllTools = () => [];
@@ -180,43 +347,93 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     const subagentsDir = join(temp, "subagents");
     const subagentContext = join(subagentsDir, "src", "session", "context.ts");
     mkdirSync(join(subagentsDir, "src", "session"), { recursive: true });
-    const subagentCommand = source => ({
-      name: "subagents:settings", source: "extension",
+    const subagentCommand = (source) => ({
+      name: "subagents:settings",
+      source: "extension",
       sourceInfo: { source, path: join(subagentsDir, "src", "index.ts") },
     });
     const manifest = join(subagentsDir, "package.json");
-    const writeManifest = version =>
-      writeFileSync(manifest, JSON.stringify({ name: "@gotgenes/pi-subagents", version }));
+    const writeManifest = (version) =>
+      writeFileSync(
+        manifest,
+        JSON.stringify({ name: "@gotgenes/pi-subagents", version }),
+      );
     writeManifest("26.0.2");
     writeFileSync(subagentContext, "unpatched context");
     for (const source of ["npm:@gotgenes/pi-subagents", "cli"]) {
-      loaded.runtime.getCommands = () => [...extensionCommands, subagentCommand(source)];
+      loaded.runtime.getCommands = () => [
+        ...extensionCommands,
+        subagentCommand(source),
+      ];
       await start();
-      assert.match(extensionErrors.pop()?.error ?? "", /26\.0\.2 context patch not detected/);
+      assert.match(
+        extensionErrors.pop()?.error ?? "",
+        /26\.0\.2 context patch not detected/,
+      );
     }
-    const patchedContext = readFileSync(join(
-      agentDir, "npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts",
-    ), "utf8").replaceAll("\r\n", "\n");
-    for (const [name, lineEnding] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
-      writeFileSync(subagentContext, patchedContext.replaceAll("\n", lineEnding));
+    const patchedContext = readFileSync(
+      join(
+        agentDir,
+        "npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts",
+      ),
+      "utf8",
+    ).replaceAll("\r\n", "\n");
+    for (const [name, lineEnding] of [
+      ["LF", "\n"],
+      ["CRLF", "\r\n"],
+    ]) {
+      writeFileSync(
+        subagentContext,
+        patchedContext.replaceAll("\n", lineEnding),
+      );
       await start();
-      assert.deepEqual(extensionErrors, [], `patched source with ${name} line endings is accepted`);
+      assert.deepEqual(
+        extensionErrors,
+        [],
+        `patched source with ${name} line endings is accepted`,
+      );
     }
     writeManifest("99.0.0");
     rmSync(subagentContext);
     await start();
-    assert.deepEqual(extensionErrors, [], "other versions are not checked against the 26.0.2 patch");
+    assert.deepEqual(
+      extensionErrors,
+      [],
+      "other versions are not checked against the 26.0.2 patch",
+    );
     loaded.runtime.getCommands = () => extensionCommands;
     let result = await call("session_before_compact", event(), ctx);
     assert.ok(result?.compaction, JSON.stringify({ result, notifications }));
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].options.maxTokens, 32768, "native summary has its own cap, not 128k");
+    assert.equal(
+      calls[0].options.maxTokens,
+      32768,
+      "native summary has its own cap, not 128k",
+    );
     assert.equal(calls[0].m, expectedNativeModel);
-    assert.deepEqual(await calls[0].options.onPayload({ max_output_tokens: 131072 }, nativeModel),
-      { max_output_tokens: 32768 }, "native wire cap is bounded");
+    assert.deepEqual(
+      await calls[0].options.onPayload(
+        { max_output_tokens: 131072 },
+        nativeModel,
+      ),
+      { max_output_tokens: 32768 },
+      "native wire cap is bounded",
+    );
     assert.deepEqual(result.compaction.usage, usage);
-    assert.equal(result.compaction.firstKeptEntryId, preparation.firstKeptEntryId);
-    await call("session_compact", { compactionEntry: result.compaction, fromExtension: true, reason: "manual", willRetry: false }, ctx);
+    assert.equal(
+      result.compaction.firstKeptEntryId,
+      preparation.firstKeptEntryId,
+    );
+    await call(
+      "session_compact",
+      {
+        compactionEntry: result.compaction,
+        fromExtension: true,
+        reason: "manual",
+        willRetry: false,
+      },
+      ctx,
+    );
     calls.length = 0;
     failFirst = true;
     result = await call("session_before_compact", event(), ctx);
@@ -227,28 +444,74 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     calls.length = 0;
     const controller = new AbortController();
     controller.abort();
-    assert.deepEqual(await call("session_before_compact", event("-nc", controller.signal), ctx), { cancel: true });
+    assert.deepEqual(
+      await call(
+        "session_before_compact",
+        event("-nc", controller.signal),
+        ctx,
+      ),
+      { cancel: true },
+    );
     assert.equal(calls.length, 0);
     calls.length = 0;
     abortedResponse = true;
-    assert.deepEqual(await call("session_before_compact", event(), ctx), { cancel: true });
+    assert.deepEqual(await call("session_before_compact", event(), ctx), {
+      cancel: true,
+    });
     assert.equal(calls.length, 2);
-    await call("session_compact_failed", { reason: "manual", aborted: false, fromExtension: true, willRetry: false }, ctx);
+    await call(
+      "session_compact_failed",
+      {
+        reason: "manual",
+        aborted: false,
+        fromExtension: true,
+        willRetry: false,
+      },
+      ctx,
+    );
     abortedResponse = false;
-    const initialPayload = { messages: [{ role: "user", content: "cached request" }], max_tokens: 5000 };
+    const initialPayload = {
+      messages: [{ role: "user", content: "cached request" }],
+      max_tokens: 5000,
+    };
     const payload = await runner.emitBeforeProviderRequest(initialPayload);
-    assert.deepEqual(payload, { ...initialPayload, prompt_cache_key: "from-payload-rewriter" });
+    assert.deepEqual(payload, {
+      ...initialPayload,
+      prompt_cache_key: "from-payload-rewriter",
+    });
     await call("after_provider_response", { status: 200, headers: {} }, ctx);
     // A request that ended without a successful HTTP response must stay unconfirmed.
-    await call("before_provider_headers", { headers: { "x-mock": "unfinished" } }, ctx);
-    await call("before_provider_request", {
-      payload: { messages: [{ role: "user", content: "unfinished request" }], max_tokens: 5000 },
-    }, ctx);
+    await call(
+      "before_provider_headers",
+      { headers: { "x-mock": "unfinished" } },
+      ctx,
+    );
+    await call(
+      "before_provider_request",
+      {
+        payload: {
+          messages: [{ role: "user", content: "unfinished request" }],
+          max_tokens: 5000,
+        },
+      },
+      ctx,
+    );
     // Pi 1.5.1 warming requests must not replace the replayable normal request.
-    await call("before_provider_headers", { headers: { "x-mock": "warming" } }, ctx);
-    await call("before_provider_request", {
-      payload: { messages: [{ role: "user", content: "warming request" }], max_tokens: 1 },
-    }, ctx);
+    await call(
+      "before_provider_headers",
+      { headers: { "x-mock": "warming" } },
+      ctx,
+    );
+    await call(
+      "before_provider_request",
+      {
+        payload: {
+          messages: [{ role: "user", content: "warming request" }],
+          max_tokens: 1,
+        },
+      },
+      ctx,
+    );
     await call("after_provider_response", { status: 200, headers: {} }, ctx);
     calls.length = 0;
     append = true;
@@ -257,27 +520,55 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].options.cacheRetention, "short");
     assert.deepEqual(result.compaction.usage, usage);
-    assert.equal(calls[0].options.transformHeaders, undefined, "append resolves fresh request headers");
+    assert.equal(
+      calls[0].options.transformHeaders,
+      undefined,
+      "append resolves fresh request headers",
+    );
     calls.length = 0;
     result = await call("session_before_compact", event("-c -e high"), ctx);
-    assert.ok(result?.compaction, "append validates effort against the current model, not the native default");
+    assert.ok(
+      result?.compaction,
+      "append validates effort against the current model, not the native default",
+    );
     assert.equal(calls[0].m, model);
     assert.equal(calls[0].options.reasoning, "high");
     calls.length = 0;
-    const nativeEffortArgs = slash > 0 ? "-nc -e high" : `-nc -m ${nativeProvider}/${nativeId} -e high`;
-    assert.deepEqual(await call("session_before_compact", event(nativeEffortArgs), ctx), { cancel: true });
-    assert.equal(calls.length, 0, "native validates effort against the native model");
+    const nativeEffortArgs =
+      slash > 0
+        ? "-nc -e high"
+        : `-nc -m ${nativeProvider}/${nativeId} -e high`;
+    assert.deepEqual(
+      await call("session_before_compact", event(nativeEffortArgs), ctx),
+      { cancel: true },
+    );
+    assert.equal(
+      calls.length,
+      0,
+      "native validates effort against the native model",
+    );
     const savedTokens = preparation.tokensBefore;
     for (const contextWindow of [262144, 524288]) {
       model.contextWindow = contextWindow;
       preparation.tokensBefore = contextWindow - 36864 + 1;
       calls.length = 0;
-      result = await call("session_before_compact", event("", undefined, "threshold"), ctx);
+      result = await call(
+        "session_before_compact",
+        event("", undefined, "threshold"),
+        ctx,
+      );
       assert.ok(result?.compaction);
       assert.equal(calls.length, 1);
-      assert.equal(calls[0].options.cacheRetention, "short", "36864 reserve permits threshold append");
-      assert.ok(calls[0].options.maxTokens >= 16384 && calls[0].options.maxTokens < 32768,
-        "append budget includes the added compaction prompt");
+      assert.equal(
+        calls[0].options.cacheRetention,
+        "short",
+        "36864 reserve permits threshold append",
+      );
+      assert.ok(
+        calls[0].options.maxTokens >= 16384 &&
+          calls[0].options.maxTokens < 32768,
+        "append budget includes the added compaction prompt",
+      );
     }
     model.contextWindow = 262144;
     append = false;
@@ -285,12 +576,20 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     calls.length = 0;
     result = await call("session_before_compact", event("-c"), ctx);
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "-c cannot override insufficient output room");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "none",
+      "-c cannot override insufficient output room",
+    );
     preparation.tokensBefore = savedTokens;
     append = true;
     entries.push({
-      type: "context_edit", id: "e2", parentId: "e", timestamp: new Date(0).toISOString(),
-      targetId: preparation.firstKeptEntryId, replacement: { content: "entirely different content" },
+      type: "context_edit",
+      id: "e2",
+      parentId: "e",
+      timestamp: new Date(0).toISOString(),
+      targetId: preparation.firstKeptEntryId,
+      replacement: { content: "entirely different content" },
     });
     expectEditedAnchor = true;
     result = await call("session_before_compact", event("-c"), ctx);
@@ -299,45 +598,90 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     entries.pop();
     append = false;
     entries.push({
-      type: "context_edit", id: "e3", parentId: "e", timestamp: new Date(0).toISOString(),
-      targetId: preparation.firstKeptEntryId, replacement: { content: "old answer" },
+      type: "context_edit",
+      id: "e3",
+      parentId: "e",
+      timestamp: new Date(0).toISOString(),
+      targetId: preparation.firstKeptEntryId,
+      replacement: { content: "old answer" },
     });
     calls.length = 0;
     result = await call("session_before_compact", event("-c"), ctx);
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "ambiguous retained boundary uses native");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "none",
+      "ambiguous retained boundary uses native",
+    );
     entries.pop();
     projectionEntries = entries.slice(0, 3);
     calls.length = 0;
     result = await call("session_before_compact", event("-c"), ctx);
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "missing retained entry uses native");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "none",
+      "missing retained entry uses native",
+    );
     projectionEntries = entries;
     preparation.tokensBefore = model.contextWindow - 36864 + 1;
     calls.length = 0;
-    result = await call("session_before_compact", event(`-c ${"x".repeat(80000)}`), ctx);
+    result = await call(
+      "session_before_compact",
+      event(`-c ${"x".repeat(80000)}`),
+      ctx,
+    );
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "long focus consumes append headroom");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "none",
+      "long focus consumes append headroom",
+    );
     preparation.tokensBefore = savedTokens;
     calls.length = 0;
-    result = await call("session_before_compact", event("", undefined, "overflow"), ctx);
+    result = await call(
+      "session_before_compact",
+      event("", undefined, "overflow"),
+      ctx,
+    );
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "overflow bypasses cached summary");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "none",
+      "overflow bypasses cached summary",
+    );
     calls.length = 0;
     const splitEvent = event("-nc");
     splitEvent.preparation = {
-      ...preparation, isSplitTurn: true,
-      turnPrefixMessages: [{ role: "user", content: "split prefix", timestamp: 5 }],
+      ...preparation,
+      isSplitTurn: true,
+      turnPrefixMessages: [
+        { role: "user", content: "split prefix", timestamp: 5 },
+      ],
     };
     result = await call("session_before_compact", splitEvent, ctx);
     assert.ok(result?.compaction);
     assert.equal(calls.length, 2, "split compaction makes two registry calls");
     assert.equal(result.compaction.usage.cost.total, 0.2);
     assert.equal(result.compaction.usage.cost.totalFromProvider, true);
-    const codexCtx = { ...ctx, model: { ...model, provider: "openai-codex", api: "openai-codex-responses" } };
+    const codexCtx = {
+      ...ctx,
+      model: {
+        ...model,
+        provider: "openai-codex",
+        api: "openai-codex-responses",
+      },
+    };
     calls.length = 0;
-    assert.equal(await call("session_before_compact", event(), codexCtx), undefined);
-    assert.equal(calls.length, 0, "native Codex remains owned by the other extension");
+    assert.equal(
+      await call("session_before_compact", event(), codexCtx),
+      undefined,
+    );
+    assert.equal(
+      calls.length,
+      0,
+      "native Codex remains owned by the other extension",
+    );
     await call("agent_start", {}, ctx);
     await call("agent_settled", {}, ctx);
     await call("session_shutdown", { reason: "quit" }, ctx);
@@ -348,49 +692,85 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     assert.deepEqual(savedSnapshot.payload, payload);
     assert.equal(savedSnapshot.headers, undefined);
     if (process.platform !== "win32")
-      assert.equal(statSync(snapshotPath).mode & 0o077, 0, "snapshot has no group or world permissions");
+      assert.equal(
+        statSync(snapshotPath).mode & 0o077,
+        0,
+        "snapshot has no group or world permissions",
+      );
     await call("session_start", { reason: "resume" }, ctx);
     calls.length = 0;
     append = true;
     result = await call("session_before_compact", event("-c"), ctx);
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "short", "same-session resume replays persisted payload");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "short",
+      "same-session resume replays persisted payload",
+    );
     await call("session_shutdown", { reason: "quit" }, ctx);
     append = false;
     // Missing-directory Fork uses resume; neither path may inherit the parent's snapshot.
     for (const reason of ["fork", "resume"]) {
       const forkCtx = {
         ...ctx,
-        sessionManager: { ...ctx.sessionManager, getSessionId: () => `child-${reason}` },
+        sessionManager: {
+          ...ctx.sessionManager,
+          getSessionId: () => `child-${reason}`,
+        },
       };
-      await call("session_start", { reason, previousSessionFile: "parent.jsonl" }, forkCtx);
+      await call(
+        "session_start",
+        { reason, previousSessionFile: "parent.jsonl" },
+        forkCtx,
+      );
       calls.length = 0;
       result = await call("session_before_compact", event("-c"), forkCtx);
       assert.ok(result?.compaction);
       assert.equal(calls.length, 1);
-      assert.equal(calls[0].options.cacheRetention, "none", `${reason} cannot replay parent snapshot`);
+      assert.equal(
+        calls[0].options.cacheRetention,
+        "none",
+        `${reason} cannot replay parent snapshot`,
+      );
       await call("session_shutdown", { reason: "quit" }, forkCtx);
     }
     loaded.runtime.getCommands = () => [...extensionCommands].reverse();
     await start();
-    assert.match(extensionErrors.pop()?.error ?? "", /snapshot replay is disabled/);
+    assert.match(
+      extensionErrors.pop()?.error ?? "",
+      /snapshot replay is disabled/,
+    );
     await call("before_provider_request", { payload: initialPayload }, ctx);
     await call("after_provider_response", { status: 200, headers: {} }, ctx);
     await call("agent_settled", {}, ctx);
-    assert.deepEqual(JSON.parse(readFileSync(snapshotPath, "utf8")), savedSnapshot);
+    assert.deepEqual(
+      JSON.parse(readFileSync(snapshotPath, "utf8")),
+      savedSnapshot,
+    );
     calls.length = 0;
     result = await call("session_before_compact", event("-c"), ctx);
     assert.ok(result?.compaction);
-    assert.equal(calls[0].options.cacheRetention, "none", "misordered sessions cannot replay");
+    assert.equal(
+      calls[0].options.cacheRetention,
+      "none",
+      "misordered sessions cannot replay",
+    );
     loaded.runtime.getCommands = () => extensionCommands;
     assert.equal(savedSnapshot.version, 2);
     for (const version of [undefined, 1]) {
-      writeFileSync(snapshotPath, JSON.stringify({ ...savedSnapshot, version }));
+      writeFileSync(
+        snapshotPath,
+        JSON.stringify({ ...savedSnapshot, version }),
+      );
       await call("session_start", { reason: "resume" }, ctx);
       calls.length = 0;
       result = await call("session_before_compact", event("-c"), ctx);
       assert.ok(result?.compaction);
-      assert.equal(calls[0].options.cacheRetention, "none", "legacy snapshot is ignored");
+      assert.equal(
+        calls[0].options.cacheRetention,
+        "none",
+        "legacy snapshot is ignored",
+      );
     }
 
     // ── Incremental context folding & recall integration ──
@@ -405,28 +785,54 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     let seq = 0;
     const pushEntry = (e) => {
       const id = e.id ?? `e${++seq}`;
-      const parentId = foldBranch.length ? foldBranch[foldBranch.length - 1].id : null;
-      const full = { timestamp: new Date(seq * 1000).toISOString(), parentId, ...e, id };
+      const parentId = foldBranch.length
+        ? foldBranch[foldBranch.length - 1].id
+        : null;
+      const full = {
+        timestamp: new Date(seq * 1000).toISOString(),
+        parentId,
+        ...e,
+        id,
+      };
       foldBranch.push(full);
       return full;
     };
     const pushTurn = (uText, aText, toolCalls = []) => {
-      const u = pushEntry({ type: "message", message: { role: "user", content: uText, timestamp: seq } });
+      const u = pushEntry({
+        type: "message",
+        message: { role: "user", content: uText, timestamp: seq },
+      });
       for (const tc of toolCalls) {
         const callId = `tc_${++seq}`;
         pushEntry({
           type: "message",
           message: {
             role: "assistant",
-            content: [{ type: "toolCall", id: callId, name: tc.name, arguments: tc.arguments }],
-            usage, stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id, timestamp: seq,
+            content: [
+              {
+                type: "toolCall",
+                id: callId,
+                name: tc.name,
+                arguments: tc.arguments,
+              },
+            ],
+            usage,
+            stopReason: "toolUse",
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            timestamp: seq,
           },
         });
         pushEntry({
           type: "message",
           message: {
-            role: "toolResult", toolCallId: callId, toolName: tc.name,
-            content: [{ type: "text", text: tc.result }], isError: false, timestamp: seq,
+            role: "toolResult",
+            toolCallId: callId,
+            toolName: tc.name,
+            content: [{ type: "text", text: tc.result }],
+            isError: false,
+            timestamp: seq,
           },
         });
       }
@@ -435,7 +841,12 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         message: {
           role: "assistant",
           content: [{ type: "text", text: aText }],
-          usage, stopReason: "stop", api: model.api, provider: model.provider, model: model.id, timestamp: seq,
+          usage,
+          stopReason: "stop",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          timestamp: seq,
         },
       });
       return { startId: u.id, endId: a.id };
@@ -448,13 +859,35 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       "investigate bug alpha in detail",
       "found root cause alpha after inspecting logs and code",
       [
-        { name: "read", arguments: { path: "sample.txt" }, result: "file content ".repeat(120) },
-        { name: "read", arguments: { path: "both.ts" }, result: "original both.ts ".repeat(40) },
-        { name: "edit", arguments: { path: "both.ts", text: longArgTail }, result: "edited both.ts successfully" },
-        { name: "write", arguments: { path: "created.ts", content: "export const ok = true;\n" }, result: "wrote created.ts" },
+        {
+          name: "read",
+          arguments: { path: "sample.txt" },
+          result: "file content ".repeat(120),
+        },
+        {
+          name: "read",
+          arguments: { path: "both.ts" },
+          result: "original both.ts ".repeat(40),
+        },
+        {
+          name: "edit",
+          arguments: { path: "both.ts", text: longArgTail },
+          result: "edited both.ts successfully",
+        },
+        {
+          name: "write",
+          arguments: {
+            path: "created.ts",
+            content: "export const ok = true;\n",
+          },
+          result: "wrote created.ts",
+        },
       ],
     );
-    const t2 = pushTurn("fix bug alpha", "patched alpha and tests pass ".repeat(40));
+    const t2 = pushTurn(
+      "fix bug alpha",
+      "patched alpha and tests pass ".repeat(40),
+    );
     const tShort = pushTurn("hi", "hello");
     pushTurn("turn 4", "reply 4");
     pushTurn("turn 5", "reply 5");
@@ -463,7 +896,11 @@ test("compact-cache compatibility with Pi 1.9", async () => {
 
     const foldCtx = {
       ...ctx,
-      getContextUsage: () => ({ tokens: 120000, contextWindow: 262144, percent: 45.8 }),
+      getContextUsage: () => ({
+        tokens: 120000,
+        contextWindow: 262144,
+        percent: 45.8,
+      }),
       sessionManager: {
         getSessionId: () => "fold-session",
         getBranch: () => foldBranch,
@@ -472,7 +909,9 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     };
     await call("session_start", { reason: "startup" }, foldCtx);
 
-    const statusRes = await tools.get("context_status").definition.execute("cs1", {}, undefined, undefined, foldCtx);
+    const statusRes = await tools
+      .get("context_status")
+      .definition.execute("cs1", {}, undefined, undefined, foldCtx);
     const status = JSON.parse(statusRes.content[0].text);
     assert.equal(status.protectedTurns, 4);
     assert.equal(status.totalCandidates, 3);
@@ -482,14 +921,26 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     // Net-savings gate:
     // 1) Folding a tiny Q&A turn (whether body is short or long) is rejected.
     for (const body of ["tiny note", "detailed note ".repeat(200)]) {
-      const noGain = await tools.get("fold_context").definition.execute(
-        "fc_short",
-        { startId: tShort.startId, endId: tShort.endId, name: "tiny-turn", core: "short greeting", body },
-        undefined,
-        undefined,
-        foldCtx,
+      const noGain = await tools
+        .get("fold_context")
+        .definition.execute(
+          "fc_short",
+          {
+            startId: tShort.startId,
+            endId: tShort.endId,
+            name: "tiny-turn",
+            core: "short greeting",
+            body,
+          },
+          undefined,
+          undefined,
+          foldCtx,
+        );
+      assert.equal(
+        noGain.isError,
+        true,
+        "short turn without net savings must be rejected",
       );
-      assert.equal(noGain.isError, true, "short turn without net savings must be rejected");
       assert.match(noGain.content[0].text, /would not reduce context/);
     }
     // 2) Marginal boundary case: even if enqueue rough-estimate passes by a thin margin,
@@ -500,19 +951,34 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       let es = 0;
       const ePush = (entry) => {
         const id = entry.id ?? `m${++es}`;
-        const parentId = edgeBranch.length ? edgeBranch[edgeBranch.length - 1].id : null;
-        const full = { timestamp: new Date(es * 1000).toISOString(), parentId, ...entry, id };
+        const parentId = edgeBranch.length
+          ? edgeBranch[edgeBranch.length - 1].id
+          : null;
+        const full = {
+          timestamp: new Date(es * 1000).toISOString(),
+          parentId,
+          ...entry,
+          id,
+        };
         edgeBranch.push(full);
         return full;
       };
       const eTurn = (uText, aText) => {
-        const u = ePush({ type: "message", message: { role: "user", content: uText, timestamp: es } });
+        const u = ePush({
+          type: "message",
+          message: { role: "user", content: uText, timestamp: es },
+        });
         const a = ePush({
           type: "message",
           message: {
             role: "assistant",
             content: [{ type: "text", text: aText }],
-            usage, stopReason: "stop", api: model.api, provider: model.provider, model: model.id, timestamp: es,
+            usage,
+            stopReason: "stop",
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            timestamp: es,
           },
         });
         return { startId: u.id, endId: a.id };
@@ -533,14 +999,25 @@ test("compact-cache compatibility with Pi 1.9", async () => {
           buildSessionProjection: () => buildSessionProjection(edgeBranch),
         },
       };
-      const edgeRes = await tools.get("fold_context").definition.execute(
-        "fc_edge",
-        { startId: edgeTurn.startId, endId: edgeTurn.endId, name: "example", core: "Resolved.", body: "notes" },
-        undefined,
-        undefined,
-        edgeCtx,
+      const edgeRes = await tools
+        .get("fold_context")
+        .definition.execute(
+          "fc_edge",
+          {
+            startId: edgeTurn.startId,
+            endId: edgeTurn.endId,
+            name: "example",
+            core: "Resolved.",
+            body: "notes",
+          },
+          undefined,
+          undefined,
+          edgeCtx,
+        );
+      assert.ok(
+        !edgeRes.isError,
+        "marginal turn passes enqueue rough estimate so turn_end gate is exercised",
       );
-      assert.ok(!edgeRes.isError, "marginal turn passes enqueue rough estimate so turn_end gate is exercised");
       const edgeAssistant = ePush({
         type: "message",
         message: {
@@ -551,10 +1028,21 @@ test("compact-cache compatibility with Pi 1.9", async () => {
               type: "toolCall",
               id: "fc_edge",
               name: "fold_context",
-              arguments: { startId: edgeTurn.startId, endId: edgeTurn.endId, name: "example", core: "Resolved.", body: "notes" },
+              arguments: {
+                startId: edgeTurn.startId,
+                endId: edgeTurn.endId,
+                name: "example",
+                core: "Resolved.",
+                body: "notes",
+              },
             },
           ],
-          usage, stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id, timestamp: es,
+          usage,
+          stopReason: "toolUse",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          timestamp: es,
         },
       });
       const edgeCommit = await call(
@@ -563,7 +1051,16 @@ test("compact-cache compatibility with Pi 1.9", async () => {
           type: "turn_end",
           turnIndex: 6,
           message: edgeAssistant.message,
-          toolResults: [{ role: "toolResult", toolCallId: "fc_edge", toolName: "fold_context", content: edgeRes.content, isError: false, timestamp: es }],
+          toolResults: [
+            {
+              role: "toolResult",
+              toolCallId: "fc_edge",
+              toolName: "fold_context",
+              content: edgeRes.content,
+              isError: false,
+              timestamp: es,
+            },
+          ],
           messageEntryId: edgeAssistant.id,
           toolResultEntryIds: [],
           entries: [],
@@ -572,7 +1069,11 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         },
         edgeCtx,
       );
-      assert.equal(edgeCommit, undefined, "turn_end must not commit when actual projected chars do not shrink");
+      assert.equal(
+        edgeCommit,
+        undefined,
+        "turn_end must not commit when actual projected chars do not shrink",
+      );
     }
 
     // Queue fold for t1..t2.
@@ -615,7 +1116,12 @@ test("compact-cache compatibility with Pi 1.9", async () => {
             },
           },
         ],
-        usage, stopReason: "toolUse", api: model.api, provider: model.provider, model: model.id, timestamp: seq,
+        usage,
+        stopReason: "toolUse",
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        timestamp: seq,
       },
     });
     const nullDraftCheck = await call(
@@ -624,10 +1130,24 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         type: "turn_end",
         turnIndex: 8,
         message: foldAssistantEntry.message,
-        toolResults: [{ role: "toolResult", toolCallId: foldCallId, toolName: "fold_context", content: foldRes.content, isError: false }],
+        toolResults: [
+          {
+            role: "toolResult",
+            toolCallId: foldCallId,
+            toolName: "fold_context",
+            content: foldRes.content,
+            isError: false,
+          },
+        ],
         messageEntryId: foldAssistantEntry.id,
         toolResultEntryIds: [],
-        entries: [{ type: "context_edit", targetId: foldAssistantEntry.id, replacement: null }],
+        entries: [
+          {
+            type: "context_edit",
+            targetId: foldAssistantEntry.id,
+            replacement: null,
+          },
+        ],
         continue: false,
         outcome: "completed",
       },
@@ -645,7 +1165,9 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     }
     const nullProjected = buildSessionProjection(nullTestBranch);
     assert.deepEqual(
-      nullProjected.entries.find((e) => e.sourceEntry.id === foldAssistantEntry.id)?.messages,
+      nullProjected.entries.find(
+        (e) => e.sourceEntry.id === foldAssistantEntry.id,
+      )?.messages,
       [],
       "prior replacement: null on assistant entry is preserved",
     );
@@ -672,11 +1194,25 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         type: "turn_end",
         turnIndex: 8,
         message: foldAssistantEntry.message,
-        toolResults: [{ role: "toolResult", toolCallId: foldCallId, toolName: "fold_context", content: foldRes2.content, isError: false }],
+        toolResults: [
+          {
+            role: "toolResult",
+            toolCallId: foldCallId,
+            toolName: "fold_context",
+            content: foldRes2.content,
+            isError: false,
+          },
+        ],
         messageEntryId: foldAssistantEntry.id,
         toolResultEntryIds: [],
         entries: [
-          { type: "context_edit", targetId: foldAssistantEntry.id, replacement: { content: [{ type: "text", text: "stale first draft" }] } },
+          {
+            type: "context_edit",
+            targetId: foldAssistantEntry.id,
+            replacement: {
+              content: [{ type: "text", text: "stale first draft" }],
+            },
+          },
           {
             type: "context_edit",
             targetId: foldAssistantEntry.id,
@@ -693,7 +1229,10 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       },
       foldCtx,
     );
-    assert.ok(turnEndRes?.entries?.length > 0, "turn_end emits fold boundary drafts");
+    assert.ok(
+      turnEndRes?.entries?.length > 0,
+      "turn_end emits fold boundary drafts",
+    );
     for (const draft of turnEndRes.entries) pushEntry(draft);
 
     // Projection now shows disclosure instead of raw t1..t2, keeps last draft's text, and shortens arguments.body!
@@ -708,22 +1247,64 @@ test("compact-cache compatibility with Pi 1.9", async () => {
 
     // Recall modes: list, read body, full untrimmed tool args search & paginated dump (with emoji).
     const recallTool = tools.get("recall_context").definition;
-    const listRes = await recallTool.execute("r1", {}, undefined, undefined, foldCtx);
+    const listRes = await recallTool.execute(
+      "r1",
+      {},
+      undefined,
+      undefined,
+      foldCtx,
+    );
     assert.match(listRes.content[0].text, /synopsis\/bug-alpha/);
-    const bodyRes = await recallTool.execute("r2", { name: "bug-alpha" }, undefined, undefined, foldCtx);
+    const bodyRes = await recallTool.execute(
+      "r2",
+      { name: "bug-alpha" },
+      undefined,
+      undefined,
+      foldCtx,
+    );
     assert.match(bodyRes.content[0].text, /root cause was X in src\/alpha\.ts/);
-    const searchTail = await recallTool.execute("r3", { query: "unique-tail" }, undefined, undefined, foldCtx);
-    assert.match(searchTail.content[0].text, /😀unique-tail/, "full tool arguments are searchable without 240-char truncation");
-    const rawDump = await recallTool.execute("r4", { name: "bug-alpha", query: "" }, undefined, undefined, foldCtx);
+    const searchTail = await recallTool.execute(
+      "r3",
+      { query: "unique-tail" },
+      undefined,
+      undefined,
+      foldCtx,
+    );
+    assert.match(
+      searchTail.content[0].text,
+      /😀unique-tail/,
+      "full tool arguments are searchable without 240-char truncation",
+    );
+    const rawDump = await recallTool.execute(
+      "r4",
+      { name: "bug-alpha", query: "" },
+      undefined,
+      undefined,
+      foldCtx,
+    );
     assert.match(rawDump.content[0].text, /😀unique-tail/);
-    const searchRes = await recallTool.execute("r5", { query: "found root cause alpha" }, undefined, undefined, foldCtx);
+    const searchRes = await recallTool.execute(
+      "r5",
+      { query: "found root cause alpha" },
+      undefined,
+      undefined,
+      foldCtx,
+    );
     assert.match(searchRes.content[0].text, /found root cause alpha/);
 
     // File ops preservation across full compaction (both native and append) even though
     // read/edit/write only existed inside the folded span!
-    const foldPrep = prepareCompaction(foldBranch, { enabled: true, reserveTokens: 16384, keepRecentTokens: 1 });
+    const foldPrep = prepareCompaction(foldBranch, {
+      enabled: true,
+      reserveTokens: 16384,
+      keepRecentTokens: 1,
+    });
     assert.ok(foldPrep);
-    assert.equal(foldPrep.fileOps.read.has("sample.txt"), false, "Pi projection alone misses folded fileOps");
+    assert.equal(
+      foldPrep.fileOps.read.has("sample.txt"),
+      false,
+      "Pi projection alone misses folded fileOps",
+    );
     calls.length = 0;
     append = false;
     const nativeAfterFold = await call(
@@ -740,10 +1321,21 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       foldCtx,
     );
     assert.ok(nativeAfterFold?.compaction);
-    assert.deepEqual(nativeAfterFold.compaction.details.readFiles, ["sample.txt"]);
-    assert.deepEqual(nativeAfterFold.compaction.details.modifiedFiles, ["both.ts", "created.ts"]);
-    assert.match(nativeAfterFold.compaction.summary, /<read-files>\nsample\.txt\n<\/read-files>/);
-    assert.match(nativeAfterFold.compaction.summary, /<modified-files>\nboth\.ts\ncreated\.ts\n<\/modified-files>/);
+    assert.deepEqual(nativeAfterFold.compaction.details.readFiles, [
+      "sample.txt",
+    ]);
+    assert.deepEqual(nativeAfterFold.compaction.details.modifiedFiles, [
+      "both.ts",
+      "created.ts",
+    ]);
+    assert.match(
+      nativeAfterFold.compaction.summary,
+      /<read-files>\nsample\.txt\n<\/read-files>/,
+    );
+    assert.match(
+      nativeAfterFold.compaction.summary,
+      /<modified-files>\nboth\.ts\ncreated\.ts\n<\/modified-files>/,
+    );
 
     // Also verify append compaction preserves folded fileOps (and legacy FoldRecord without `files` falls back cleanly).
     const legacyBranch = foldBranch.map((e) =>
@@ -759,9 +1351,17 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         buildSessionProjection: () => buildSessionProjection(legacyBranch),
       },
     };
-    await call("before_provider_headers", { headers: { "x-mock": "safe" } }, legacyCtx);
+    await call(
+      "before_provider_headers",
+      { headers: { "x-mock": "safe" } },
+      legacyCtx,
+    );
     await call("before_provider_request", { payload }, legacyCtx);
-    await call("after_provider_response", { status: 200, headers: {} }, legacyCtx);
+    await call(
+      "after_provider_response",
+      { status: 200, headers: {} },
+      legacyCtx,
+    );
     calls.length = 0;
     append = true;
     const appendAfterFold = await call(
@@ -779,17 +1379,30 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     );
     append = false;
     assert.ok(appendAfterFold?.compaction);
-    assert.deepEqual(appendAfterFold.compaction.details.readFiles, ["sample.txt"]);
-    assert.deepEqual(appendAfterFold.compaction.details.modifiedFiles, ["both.ts", "created.ts"]);
+    assert.deepEqual(appendAfterFold.compaction.details.readFiles, [
+      "sample.txt",
+    ]);
+    assert.deepEqual(appendAfterFold.compaction.details.modifiedFiles, [
+      "both.ts",
+      "created.ts",
+    ]);
 
     // Duplicate synopsis name is rejected.
-    const dupRes = await tools.get("fold_context").definition.execute(
-      "fc_dup",
-      { startId: t1.startId, endId: t1.endId, name: "bug-alpha", core: "x", body: "y" },
-      undefined,
-      undefined,
-      foldCtx,
-    );
+    const dupRes = await tools
+      .get("fold_context")
+      .definition.execute(
+        "fc_dup",
+        {
+          startId: t1.startId,
+          endId: t1.endId,
+          name: "bug-alpha",
+          core: "x",
+          body: "y",
+        },
+        undefined,
+        undefined,
+        foldCtx,
+      );
     assert.equal(dupRes.isError, true);
 
     // Native Codex isolation: folding is disabled to protect pi-codex-native replay parity and prefix cache,
@@ -806,15 +1419,15 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         ...foldCtx,
         model: codexFoldModel,
         isIdle: () => true,
-        ui: { notify: (...args) => codexNotifications.push(args), setWidget() {}, setStatus() {} },
+        ui: {
+          notify: (...args) => codexNotifications.push(args),
+          setWidget() {},
+          setStatus() {},
+        },
       };
-      const codexStatusRes = await tools.get("context_status").definition.execute(
-        "cs_codex",
-        {},
-        undefined,
-        undefined,
-        codexFoldCtx,
-      );
+      const codexStatusRes = await tools
+        .get("context_status")
+        .definition.execute("cs_codex", {}, undefined, undefined, codexFoldCtx);
       assert.ok(!codexStatusRes.isError);
       const codexStatus = JSON.parse(codexStatusRes.content[0].text);
       assert.equal(codexStatus.foldingSupported, false);
@@ -822,25 +1435,39 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       assert.equal(codexStatus.totalCandidates, 0);
       assert.equal(codexStatus.totalFoldableTokens, 0);
       assert.deepEqual(codexStatus.candidates, []);
-      assert.equal(codexStatus.completedFolds, 1, "existing synopses remain visible");
-
-      const codexFoldRes = await tools.get("fold_context").definition.execute(
-        "fc_codex",
-        { startId: t1.startId, endId: t2.endId, name: "codex-blocked", core: "x", body: "y" },
-        undefined,
-        undefined,
-        codexFoldCtx,
+      assert.equal(
+        codexStatus.completedFolds,
+        1,
+        "existing synopses remain visible",
       );
+
+      const codexFoldRes = await tools
+        .get("fold_context")
+        .definition.execute(
+          "fc_codex",
+          {
+            startId: t1.startId,
+            endId: t2.endId,
+            name: "codex-blocked",
+            core: "x",
+            body: "y",
+          },
+          undefined,
+          undefined,
+          codexFoldCtx,
+        );
       assert.equal(codexFoldRes.isError, true);
       assert.match(codexFoldRes.content[0].text, /disabled on native Codex/);
 
-      const codexRecallRes = await tools.get("recall_context").definition.execute(
-        "rc_codex",
-        { name: "bug-alpha" },
-        undefined,
-        undefined,
-        codexFoldCtx,
-      );
+      const codexRecallRes = await tools
+        .get("recall_context")
+        .definition.execute(
+          "rc_codex",
+          { name: "bug-alpha" },
+          undefined,
+          undefined,
+          codexFoldCtx,
+        );
       assert.ok(!codexRecallRes.isError);
       assert.match(codexRecallRes.content[0].text, /root cause was X/);
 

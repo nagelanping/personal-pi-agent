@@ -10,7 +10,7 @@ import { join } from "node:path";
  *  留空沿用当前模型，`/model` 切换后跟着变。原生摘要是全价无缓存请求，
  *  指向便宜模型能省掉这一次。 */
 export const NATIVE_SUMMARY_MODEL =
-  "Local/SC117/Qwen4-35B-A3B-abliterated-Basalt:NVFP4";
+  "Local/SC117/Qwen4-35B-A3B-abliterated-Basalt:MXFP8";
 /** 原生（-nc）摘要用哪个思考档位，写 `off` / `low` / `medium` / `high` / `xhigh` / `max`。
  *  留空沿用当前档位。 */
 export const NATIVE_SUMMARY_EFFORT = "high";

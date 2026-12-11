@@ -44,6 +44,7 @@ import {
   mergeFiles,
   modelKey,
 } from "./shared.ts";
+import { registerSubagentPatchCheck } from "./subagent-compat.ts";
 import {
   appendSummary,
   nativeCompact,
@@ -52,7 +53,6 @@ import {
   resolveNativeChoice,
   supportedEfforts,
 } from "./summary.ts";
-import { registerSubagentPatchCheck } from "./subagent-compat.ts";
 
 // Re-export public helpers & types for compatibility with direct imports.
 export {
@@ -80,10 +80,10 @@ export {
   summaryBudget,
 } from "./replay.ts";
 export {
+  mergeFiles,
   type FoldRecord,
   type FoldTurn,
   type Gate,
-  mergeFiles,
 } from "./shared.ts";
 export {
   cleanSummary,
@@ -137,13 +137,18 @@ export default function compactCache(pi: ExtensionAPI): void {
     pruneSnaps();
     nativeChoice(ctx);
     // Pi 1.9 exposes extension commands in the same order as request handlers.
-    const commands = pi.getCommands().filter((command) => command.source === "extension");
+    const commands = pi
+      .getCommands()
+      .filter((command) => command.source === "extension");
     const optimizer = commands.findIndex((command) =>
       /^cache-optimizer(?::\d+)?$/.test(command.name),
     );
-    const fold = commands.findIndex((command) =>
-      /^fold(?::\d+)?$/.test(command.name) &&
-      /[/\\]compact-cache[/\\]index\.ts$/.test(command.sourceInfo?.path ?? ""),
+    const fold = commands.findIndex(
+      (command) =>
+        /^fold(?::\d+)?$/.test(command.name) &&
+        /[/\\]compact-cache[/\\]index\.ts$/.test(
+          command.sourceInfo?.path ?? "",
+        ),
     );
     replayEnabled = optimizer < 0 || (fold >= 0 && optimizer < fold);
     if (!replayEnabled)
@@ -299,7 +304,9 @@ export default function compactCache(pi: ExtensionAPI): void {
         finalEffort = undefined;
       const differs = modelKey(target) !== modelKey(cur);
       const snapKey = `${ctx.sessionManager.getSessionId()}|${modelKey(cur)}`;
-      const snap = replayEnabled ? (snaps.get(snapKey) ?? loadSnap(snapKey)) : undefined;
+      const snap = replayEnabled
+        ? (snaps.get(snapKey) ?? loadSnap(snapKey))
+        : undefined;
       const ttl = ttlMs(cur);
       stat.limit =
         ttl === undefined

@@ -19,8 +19,8 @@ import {
   MARK,
   MAX_LOG_BYTES,
   MAX_SNAP_CHARS,
-  MIN_HEADROOM,
   MINUTE_MS,
+  MIN_HEADROOM,
   MISS_SHARE,
   OUTPUT_LIMIT_KEYS,
   SAFETY_TOKENS,
@@ -106,7 +106,8 @@ export function loadSnap(key: string): Snapshot | undefined {
       raw.version !== SNAPSHOT_VERSION ||
       !isRecord(raw.payload) ||
       typeof raw.at !== "number"
-    ) return undefined;
+    )
+      return undefined;
     const model = String(raw.model ?? "");
     // The filename replaces `/` and `|` with `_`, so two keys can land on the same file.
     // Refuse a snapshot that belongs to a different model instead of replaying it.
@@ -302,7 +303,10 @@ const STRUCTURAL_KEYS = new Set([
 
 // The fresh summary payload has not passed through the optimizer. Preserve its
 // accepted cache policy, including fields it deliberately removed.
-const CACHE_POLICY_KEYS = new Set(["prompt_cache_key", "prompt_cache_retention"]);
+const CACHE_POLICY_KEYS = new Set([
+  "prompt_cache_key",
+  "prompt_cache_retention",
+]);
 
 /**
  * Snapshot body must match the new prefix, allowing cache-marker text wrapping. Keeps the
@@ -357,9 +361,11 @@ export function replay(
   }
   if (!takeParamsFromNext) return merged;
   for (const name of Object.keys(merged))
-    if (!STRUCTURAL_KEYS.has(name) && !CACHE_POLICY_KEYS.has(name)) delete merged[name];
+    if (!STRUCTURAL_KEYS.has(name) && !CACHE_POLICY_KEYS.has(name))
+      delete merged[name];
   for (const [name, value] of Object.entries(nextPayload))
-    if (!STRUCTURAL_KEYS.has(name) && !CACHE_POLICY_KEYS.has(name)) merged[name] = value;
+    if (!STRUCTURAL_KEYS.has(name) && !CACHE_POLICY_KEYS.has(name))
+      merged[name] = value;
   return merged;
 }
 

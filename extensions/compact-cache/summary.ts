@@ -250,9 +250,7 @@ export function resolveNativeChoice(ctx: ExtensionContext): NativePick | null {
   const probe = model ?? ctx.model;
   let effort: CompactThinking;
   if (NATIVE_SUMMARY_EFFORT) {
-    const wanted = EFFORT_LEVELS.find(
-      (name) => name === NATIVE_SUMMARY_EFFORT,
-    );
+    const wanted = EFFORT_LEVELS.find((name) => name === NATIVE_SUMMARY_EFFORT);
     if (!wanted)
       ctx.ui.notify(
         `compact-cache: NATIVE_SUMMARY_EFFORT "${NATIVE_SUMMARY_EFFORT}" is not a thinking level. Valid: ${EFFORT_LEVELS.join(", ")}.`,

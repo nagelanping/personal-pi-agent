@@ -238,10 +238,15 @@ export function runSelftest(): void {
     "anchor filled literally",
   );
   const focused = fillPrompt("A", "look at the logs");
-  const literalAnchor = fillPrompt("literal {{focus_block}} anchor", "review notes");
+  const literalAnchor = fillPrompt(
+    "literal {{focus_block}} anchor",
+    "review notes",
+  );
   assert(
     literalAnchor.includes(">>> literal {{focus_block}} anchor\n") &&
-      literalAnchor.includes("**Additional focus requested by the user:** review notes"),
+      literalAnchor.includes(
+        "**Additional focus requested by the user:** review notes",
+      ),
     "focus substitution cannot rewrite the retained excerpt",
   );
   assert(
@@ -530,7 +535,10 @@ export function runSelftest(): void {
       inferenceConfig: { maxTokens: 1000, temperature: 0.5 },
     },
     {
-      messages: [{ role: "user", content: "a" }, { role: "user", content: "b" }],
+      messages: [
+        { role: "user", content: "a" },
+        { role: "user", content: "b" },
+      ],
       inferenceConfig: { maxTokens: 8000 },
     },
     false,
@@ -544,9 +552,15 @@ export function runSelftest(): void {
   assert(
     eq(
       replay(
-        { messages: [{ role: "user", content: "a" }], toolConfig: bedrockTools },
         {
-          messages: [{ role: "user", content: "a" }, { role: "user", content: "b" }],
+          messages: [{ role: "user", content: "a" }],
+          toolConfig: bedrockTools,
+        },
+        {
+          messages: [
+            { role: "user", content: "a" },
+            { role: "user", content: "b" },
+          ],
           toolConfig: { tools: [] },
         },
         true,
