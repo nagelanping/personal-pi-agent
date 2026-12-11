@@ -25,6 +25,7 @@ description: "Human-facing prose, prompt, and code-style correction before draft
 ### Draft mode
 
 Write for the intended reader and task rather than an abstract idea of professional tone. Lead with the result, claim, action, or question.
+Keep wording self-evident: make the actor, action, scope, condition, and logical relation explicit on the page so the reader does not have to decode jargon, guess missing context, or infer unstated premises.
 Use the established term for each concept, and keep one term for one concept. Prefer concrete nouns and verbs, replacing vague praise, inflated importance, and corporate language with observable facts.
 
 Give each sentence one main job, and split a sentence when its clauses do not depend on each other. Vary sentence and paragraph length only as the content requires, without imposing a repeated template.
@@ -33,7 +34,7 @@ Use headings and lists only when they help scanning, without forcing arguments i
 ### Revision mode
 
 1. Freeze facts and protected wording before editing: numbers, citations, quotations, qualifiers, technical terms, code, links, and explicit user decisions.
-2. Identify the actual defects: vague wording, filler, repetition, unexplained jargon, canned transitions, template symmetry, unsupported confidence, inconsistent terms, or mixed register (spoken phrasing and sentence rhythm inside formal text).
+2. Identify the actual defects: vague wording, filler, repetition, unexplained jargon, ambiguous reference or missing context, canned transitions, template symmetry, unsupported confidence, inconsistent terms, or mixed register (spoken phrasing and sentence rhythm inside formal text).
 3. Rewrite only the defective passages. Keep already clear text. Keep heading levels, section and paragraph order, lists, tables, quotations, and code blocks unless a structural trigger or the user requires a change. Mixed register is a defect of the whole sentence: rewrite the sentence in the document's register instead of swapping single words. When most sentences share the defect, rewrite the whole document.
 4. Compare the revision with the source. Restore any changed fact, scope, uncertainty, or attribution.
 5. Return the revised text directly unless the user asks for a change log.
@@ -148,7 +149,7 @@ Revise the recurring pattern across the passage, not only one phrase:
 
 #### Chinese plain-language screen
 
-中文场景默认使用准确、平实、偏书面的现代中文，要求句子成分完整、关系词齐全、用词规范，并可保留英文专有词。论文、合同、规范、正式公告等专业场景使用正式书面语。一份文档只用一种语体；规范类文档使用条文语体（见 `references/chinese.md` 的“语体统一”）。
+中文场景默认使用准确、平实、偏书面的现代中文，保持语言自明性，要求字面即原意、句子成分完整、指代与关系词齐全、用词规范，不让读者依赖隐含上下文或自行解码才能读懂，并可保留英文专有词。论文、合同、规范、正式公告等专业场景使用正式书面语。一份文档只用一种语体；规范类文档使用条文语体（见 `references/chinese.md` 的“语体统一”）。
 行文按中文习惯的主谓宾语序舒展展开，避免半文不白的古风腔、生硬公文腔，以及为模仿“松弛感”或“冷峻感”而生硬剁碎句子、使用生造单字词的伪口语（伪人感）。
 删去强行拔高情绪的程度虚词（`极度`、`无比`、`深深地`、`狠狠地`、`彻底`、`绝对`），不堆砌比喻、排比、四字辞藻、大段礼貌套话或廉价关怀。在日常用语与人格化文档中，避免堆砌紧绷的指令词（`必须`、`严禁`、`绝不`、`时刻`、`力求`、`务必`、`警惕`），改用平实陈述或温和自述；规范、安全边界、操作规程等需要明确强制力的场景照常使用。情绪与态度顺着语境自然表达，既不靠修辞硬拔，也不刻意装作冷漠。
 不刻意重复已出现的内容和修饰性措辞，但同一概念的术语照常重复（见 Synonym cycling）。避免过度的防御性表述（见 Defensive negation and disclaimer boilerplate），结尾不机械补充祝福、空泛总结或强行追问。
@@ -193,6 +194,7 @@ Read each matching prompt:
 ### Final check
 
 - The first useful sentence appears immediately.
+- Each sentence is self-evident in context: actors, references, conditions, and relations are clear without guesswork or decoding.
 - Every adjective or adverb changes the meaning.
 - Every transition reflects a real logical relation.
 - Every claim has the same evidence and confidence as before.
