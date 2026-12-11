@@ -2,17 +2,22 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { importPi, piRoot } from "./pi-host.mjs";
 
-const PI_ROOT = "/home/Si/.bun/install/global/node_modules/@earendil-works/pi-coding-agent";
 const EXT_DIR = fileURLToPath(new URL("..", import.meta.url));
 const EXT_ENTRY = join(EXT_DIR, "src", "extension.ts");
 const EXT_PKG_JSON = join(EXT_DIR, "package.json");
 const EXT_NODE_MODULES = join(EXT_DIR, "node_modules");
-const LEGACY_NPM_NODE_MODULES = "/home/Si/.pi/agent/npm/node_modules";
+const LEGACY_NPM_NODE_MODULES = join(homedir(), ".pi", "agent", "npm", "node_modules");
+
+function isInsideDirectory(directory, path) {
+  const fromDirectory = relative(directory, path);
+  return fromDirectory !== "" && fromDirectory !== ".." && !fromDirectory.startsWith(`..${sep}`) && !isAbsolute(fromDirectory);
+}
 
 test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers core hooks, tools, and provider", async () => {
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-load-"));
@@ -24,7 +29,7 @@ test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers co
       throw new Error("network forbidden");
     };
 
-    const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+    const { loadExtensions } = await importPi("dist/core/extensions/loader.js");
     const loaded = await loadExtensions([EXT_ENTRY], temp);
 
     assert.deepEqual(loaded.errors, []);
@@ -123,7 +128,7 @@ test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers co
   }
 });
 
-test("discoverAndLoadExtensions discovers only ./src/extension.ts and excludes pi-libtui/src/extension.ts", async () => {
+test("Pi discovers only ./src/extension.ts, including through a directory link (junction on Windows)", async (t) => {
   const manifest = JSON.parse(readFileSync(EXT_PKG_JSON, "utf8"));
   assert.deepEqual(manifest.pi?.extensions, ["./src/extension.ts"]);
   assert.equal(
@@ -133,18 +138,19 @@ test("discoverAndLoadExtensions discovers only ./src/extension.ts and excludes p
   );
 
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-discover-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
   const emptyCwd = join(temp, "cwd");
   const emptyAgentDir = join(temp, "agent-empty");
   const linkedAgentDir = join(temp, "agent-linked");
   mkdirSync(emptyCwd, { recursive: true });
   mkdirSync(emptyAgentDir, { recursive: true });
   mkdirSync(join(linkedAgentDir, "extensions"), { recursive: true });
-  symlinkSync(EXT_DIR, join(linkedAgentDir, "extensions", "pi-codex-native"), "dir");
+  symlinkSync(EXT_DIR, join(linkedAgentDir, "extensions", "pi-codex-native"), process.platform === "win32" ? "junction" : "dir");
 
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = emptyAgentDir;
-    const { discoverAndLoadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+    const { discoverAndLoadExtensions } = await importPi("dist/core/extensions/loader.js");
 
     // 1. Direct directory discovery
     const direct = await discoverAndLoadExtensions([EXT_DIR], emptyCwd, emptyAgentDir);
@@ -160,7 +166,6 @@ test("discoverAndLoadExtensions discovers only ./src/extension.ts and excludes p
   } finally {
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousDir;
-    rmSync(temp, { recursive: true, force: true });
   }
 });
 
@@ -173,11 +178,11 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
   const assertInLocalNodeModules = (specifier, resolvedPath) => {
     const realResolved = realpathSync(resolvedPath);
     assert.ok(
-      realResolved.startsWith(`${realLocalNm}/`),
+      isInsideDirectory(realLocalNm, realResolved),
       `expected "${specifier}" to resolve inside ${realLocalNm}, got ${realResolved}`,
     );
     assert.equal(
-      realResolved.startsWith(`${realLegacyNm}/`),
+      isInsideDirectory(realLegacyNm, realResolved),
       false,
       `expected "${specifier}" not to escape to ${realLegacyNm}, got ${realResolved}`,
     );
@@ -186,7 +191,7 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
 
   const assertLocalResolution = (req, specifier) => assertInLocalNodeModules(specifier, req.resolve(specifier));
 
-  const { createJiti } = await import(`${PI_ROOT}/dist/core/extensions/jiti-loader.js`);
+  const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
   const assertLocalEsmResolution = (fromFile, specifier) => {
     const jiti = createJiti(fromFile);
     const resolved = jiti.esmResolve(specifier);
@@ -253,7 +258,7 @@ test("/codex command persists native settings, scopes reasoningMode to session, 
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
-    const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+    const { loadExtensions } = await importPi("dist/core/extensions/loader.js");
     const loaded = await loadExtensions([EXT_ENTRY], temp);
     assert.deepEqual(loaded.errors, []);
 
@@ -415,7 +420,7 @@ test("/codex fast switches service_tier and footer status live across model chan
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
-    const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+    const { loadExtensions } = await importPi("dist/core/extensions/loader.js");
     const loaded = await loadExtensions([EXT_ENTRY], temp);
     assert.deepEqual(loaded.errors, []);
 
@@ -556,7 +561,7 @@ test("native compaction replay failure notifies once and does not throw or spam 
   let shutdown;
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
-    const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+    const { loadExtensions } = await importPi("dist/core/extensions/loader.js");
     const loaded = await loadExtensions([EXT_ENTRY], temp);
     assert.deepEqual(loaded.errors, []);
 
@@ -673,14 +678,14 @@ test("native compaction replay failure notifies once and does not throw or spam 
 });
 
 async function importCodexModule(path) {
-  const { createJiti } = await import(`${PI_ROOT}/dist/core/extensions/jiti-loader.js`);
-  const hostRequire = createRequire(`${PI_ROOT}/package.json`);
+  const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
+  const hostRequire = createRequire(join(piRoot, "package.json"));
   const jiti = createJiti(EXT_PKG_JSON, {
     moduleCache: false,
     alias: {
-      "@earendil-works/pi-coding-agent": `${PI_ROOT}/dist/index.js`,
-      "@earendil-works/pi-ai": `${PI_ROOT}/dist/core/extensions/pi-ai-extension-view.js`,
-      "@earendil-works/pi-ai/providers/all": resolve(PI_ROOT, "../pi-ai/dist/providers/all.js"),
+      "@earendil-works/pi-coding-agent": join(piRoot, "dist/index.js"),
+      "@earendil-works/pi-ai": join(piRoot, "dist/core/extensions/pi-ai-extension-view.js"),
+      "@earendil-works/pi-ai/providers/all": join(piRoot, "..", "pi-ai", "dist", "providers", "all.js"),
       "@earendil-works/pi-tui": hostRequire.resolve("@earendil-works/pi-tui"),
       typebox: hostRequire.resolve("typebox"),
     },
@@ -691,7 +696,7 @@ async function importCodexModule(path) {
 test("Pi session replacement unregisters the outgoing global adapter and model policy", async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-replace-"));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
-  const { loadExtensions } = await import(`${PI_ROOT}/dist/core/extensions/loader.js`);
+  const { loadExtensions } = await importPi("dist/core/extensions/loader.js");
   const policyKey = Symbol.for("pi-model-tool-policy/v1");
   const adapterKey = Symbol.for("pi-developer-messages/provider-payload-adapters/v1");
   const previousPolicy = globalThis[policyKey];
@@ -734,7 +739,7 @@ test("ordinary OpenAI adapters replace a developer-role base prompt without chan
 });
 
 test("native compaction replay and live tail honor Pi context edits", async () => {
-  const { buildSessionProjection } = await import(`${PI_ROOT}/dist/index.js`);
+  const { buildSessionProjection } = await importPi("dist/index.js");
   const { serializeMessagesToResponsesInput } = await importCodexModule("compaction/serializer.ts");
   const { rewriteResponsesPayloadWithNativeReplay, serializeLiveTailToResponsesInput } =
     await importCodexModule("compaction/payload-rewrite.ts");
@@ -826,6 +831,28 @@ test("settings listeners and reset results use the requested agent profile", asy
     ["large", false], ["large", true], ["large", false],
   ]);
   assert.deepEqual(reset, snapshots.at(-1));
+});
+
+test("cache diagnostic log names avoid Windows device names before the first dot", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-log-name-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { codexDiagnosticsLogPath, createCodexDiagnosticsLog } =
+    await import(pathToFileURL(join(EXT_DIR, "src", "diagnostics", "logger.ts")).href);
+
+  for (const [session, expected] of [
+    [{ sessionId: "nUl" }, "-nUl.log"],
+    [{ sessionId: "session", sessionFile: join(temp, "COM¹.trace.jsonl") }, "-COM1.trace.log"],
+    [{ sessionId: "session", sessionName: "LPT9.notes" }, "-LPT9.notes--session.log"],
+    [{ sessionId: "session", sessionName: "CON" }, "CON--session.log"],
+    [{ sessionId: "session" }, "session.log"],
+  ]) {
+    assert.equal(basename(codexDiagnosticsLogPath({ agentDir: temp, ...session })), expected);
+  }
+
+  const log = await createCodexDiagnosticsLog({ agentDir: temp, cwd: temp, sessionId: "AUX", onError: assert.fail });
+  await log.close();
+  assert.equal(basename(log.path), "-AUX.log");
+  assert.match(readFileSync(log.path, "utf8"), /^# Pi Codex cache diagnostics/);
 });
 
 test("cache diagnostics abandon queued writes after the first write failure", async (t) => {

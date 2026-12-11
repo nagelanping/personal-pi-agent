@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { importPi, piRoot } from "./pi-host.mjs";
 
-const piRoot = resolve(process.env.PI_ROOT ?? join(homedir(), ".bun/install/global/node_modules/@earendil-works/pi-coding-agent"));
 const extensionDir = fileURLToPath(new URL("..", import.meta.url));
 
 async function loadModules(t) {
@@ -19,7 +19,7 @@ async function loadModules(t) {
     rmSync(agentDir, { recursive: true, force: true });
   });
 
-  const { createJiti } = await import(pathToFileURL(join(piRoot, "dist/core/extensions/jiti-loader.js")));
+  const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
   const hostRequire = createRequire(join(piRoot, "package.json"));
   const jiti = createJiti(join(extensionDir, "package.json"), {
     fsCache: false,
@@ -79,7 +79,7 @@ test("Astra keeps its adjusted effort through automatic continuation and restore
 
 test("the settings submenu saves one valid edit and discards invalid or cancelled edits", async (t) => {
   const { load, agentDir } = await loadModules(t);
-  const { initTheme, theme } = await import(pathToFileURL(join(piRoot, "dist/modes/interactive/theme/theme.js")));
+  const { initTheme, theme } = await importPi("dist/modes/interactive/theme/theme.js");
   initTheme();
   const { registerCodexSettingsCommand } = await load("settings-command.ts");
   const { subscribeCodexNativeSettings } = await load("settings.ts");

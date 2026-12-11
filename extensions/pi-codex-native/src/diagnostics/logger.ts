@@ -28,7 +28,10 @@ export function codexDiagnosticsLogPath(options: {
 	const sessionFileStem = options.sessionFile ? safeFilenamePart(basename(options.sessionFile, ".jsonl")) : "";
 	const identity = sessionFileStem || safeFilenamePart(options.sessionId) || "session";
 	const name = options.sessionName ? safeFilenamePart(options.sessionName) : "";
-	return join(options.agentDir, "logs", "codex-native", `${name ? `${name}--` : ""}${identity}.log`);
+	const filename = `${name ? `${name}--` : ""}${identity}.log`;
+	// Windows reserves device names even before a file extension.
+	const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./i.test(filename);
+	return join(options.agentDir, "logs", "codex-native", reserved ? `-${filename}` : filename);
 }
 
 function safeText(value: string): string {

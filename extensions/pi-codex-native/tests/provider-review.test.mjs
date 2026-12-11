@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
+import { importPi, piRoot } from "./pi-host.mjs";
 
-const piPackages = "/home/Si/.bun/install/global/node_modules/@earendil-works";
-const { createJiti } = await import(`${piPackages}/pi-coding-agent/dist/core/extensions/jiti-loader.js`);
+const piPackages = dirname(piRoot);
+const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
 const load = createJiti(import.meta.url, {
   fsCache: false,
   alias: {
-    "@earendil-works/pi-ai/providers/all": `${piPackages}/pi-ai/dist/providers/all.js`,
-    "@earendil-works/pi-ai": `${piPackages}/pi-ai/dist/index.js`,
-    "@earendil-works/pi-coding-agent": `${piPackages}/pi-coding-agent/dist/index.js`,
-    "@earendil-works/pi-tui": `${piPackages}/pi-tui/dist/index.js`,
+    "@earendil-works/pi-ai/providers/all": join(piPackages, "pi-ai", "dist", "providers", "all.js"),
+    "@earendil-works/pi-ai": join(piPackages, "pi-ai", "dist", "index.js"),
+    "@earendil-works/pi-coding-agent": join(piRoot, "dist", "index.js"),
+    "@earendil-works/pi-tui": join(piPackages, "pi-tui", "dist", "index.js"),
   },
 });
 const source = (path) => load.import(fileURLToPath(new URL(`../src/${path}.ts`, import.meta.url)));
