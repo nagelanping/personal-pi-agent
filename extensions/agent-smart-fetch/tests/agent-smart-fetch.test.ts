@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -9,15 +10,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const PI_HOST_ROOT =
+const PI_HOST_ROOT = resolve(
   process.env.PI_TEST_HOST_ROOT ??
-  "/home/Si/.bun/install/global/node_modules";
+    join(process.env.BUN_INSTALL ?? join(homedir(), ".bun"), "install", "global", "node_modules"),
+);
 const PI_AGENT_PKG = join(PI_HOST_ROOT, "@earendil-works/pi-coding-agent");
 const EXT_DIR = fileURLToPath(new URL("..", import.meta.url));
 const EXT_ENTRY = join(EXT_DIR, "src/index.ts");
@@ -244,7 +246,6 @@ test("runtime dependencies resolve exclusively from extensions/agent-smart-fetch
   );
   const extJiti = createJiti(EXT_ENTRY, { moduleCache: false });
   const extRequire = createRequire(EXT_ENTRY);
-  const expectedPrefix = `${resolve(EXT_NODE_MODULES)}/`;
 
   const resolvedDefuddleNode = fileURLToPath(extJiti.esmResolve("defuddle/node"));
   const resolvedLinkedom = fileURLToPath(extJiti.esmResolve("linkedom"));
@@ -259,8 +260,12 @@ test("runtime dependencies resolve exclusively from extensions/agent-smart-fetch
     ["mime-types", resolvedMimeTypes],
     ["wreq-js", resolvedWreq],
   ] as const) {
+    const relativePath = relative(EXT_NODE_MODULES, resolvedPath);
     assert.ok(
-      resolve(resolvedPath).startsWith(expectedPrefix),
+      relativePath !== "" &&
+        relativePath !== ".." &&
+        !relativePath.startsWith(`..${sep}`) &&
+        !isAbsolute(relativePath),
       `${name} resolved outside extension node_modules: ${resolvedPath}`,
     );
   }
@@ -470,6 +475,33 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
   assert.equal(resolvedSettings.os, "linux");
 });
 
+test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
+  const { createJiti } = await import(
+    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
+  );
+  const { loadPiSmartFetchSettings } = (await createExtensionJiti(createJiti).import(
+    join(EXT_DIR, "src/settings.ts"),
+  )) as typeof import("../src/settings");
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-settings-"));
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+  const projectDir = join(agentDir, "project");
+  const projectSettingsDir = join(projectDir, ".pi");
+  mkdirSync(projectSettingsDir, { recursive: true });
+
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    `\uFEFF${JSON.stringify({ smartFetchVerboseByDefault: true, smartFetchDefaultMaxChars: 40000 })}`,
+  );
+  writeFileSync(
+    join(projectSettingsDir, "settings.json"),
+    `\uFEFF${JSON.stringify({ smartFetchDefaultMaxChars: 12000 })}`,
+  );
+
+  const settings = await loadPiSmartFetchSettings(projectDir, agentDir);
+  assert.equal(settings.verboseByDefault, true);
+  assert.equal(settings.maxChars, 12000);
+});
+
 test("attachment downloads preserve existing files and remove interrupted downloads", async (t) => {
   const { createJiti } = await import(
     pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
@@ -497,7 +529,9 @@ test("attachment downloads preserve existing files and remove interrupted downlo
   assert.equal(result.kind, "file", String(result.error ?? ""));
   assert.equal(result.filePath, newPath);
   assert.equal(result.fileSize, bytes.byteLength);
-  assert.equal(statSync(newPath).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(newPath).mode & 0o777, 0o600);
+  }
   assert.deepEqual(readFileSync(newPath), Buffer.from(bytes));
   assert.equal(readFileSync(existingPath, "utf8"), "previous report");
 
@@ -538,6 +572,49 @@ test("attachment downloads preserve existing files and remove interrupted downlo
   assert.equal(missing.code, "http_error");
   assert.equal(missing.statusCode, 404);
   assert.equal(cancelled, true);
+});
+
+test("attachment downloads rename Windows device names and preserve ordinary names", async (t) => {
+  const { createJiti } = await import(
+    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
+  );
+  const { createDefuddleFetch } = (await createExtensionJiti(createJiti).import(
+    join(EXT_DIR, "src/core/extract.ts"),
+  )) as typeof import("../src/core/extract");
+  const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-filenames-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+
+  async function checkDownload(url: string, expectedName: string, filename?: string) {
+    const headers = new Headers({ "content-type": "application/pdf" });
+    if (filename) headers.set("content-disposition", `attachment; filename="${filename}"`);
+    const fetch = createDefuddleFetch({
+      fetch: async () => Object.defineProperty(new Response("report", { headers }), "url", { value: url }),
+      defuddle: async () => {
+        throw new Error("PDF should download without extraction");
+      },
+      getProfiles: () => [],
+    });
+    const result = await fetch({ url, tempDir });
+    if ("error" in result) assert.fail(result.error);
+    assert.equal(result.kind, "file");
+    const expectedPath = join(tempDir, expectedName);
+    assert.equal(result.filePath, expectedPath);
+    assert.equal(readFileSync(expectedPath, "utf8"), "report");
+  }
+
+  const reportUrl = "https://example.invalid/report.pdf";
+  if (process.platform !== "win32") {
+    await checkDownload(reportUrl, "CON.2026.pdf", "CON.2026.pdf");
+  }
+
+  t.mock.property(process, "platform", "win32");
+  await checkDownload(reportUrl, "_CON.2026.pdf", "CON.2026.pdf");
+  await checkDownload(reportUrl, "_prn.pdf", "prn.pdf");
+  await checkDownload(reportUrl, "_AuX.summary.pdf", "AuX.summary.pdf");
+  await checkDownload(reportUrl, "_NUL.pdf", "NUL.pdf");
+  await checkDownload(reportUrl, "_LPT1.pdf", "LPT1.pdf");
+  await checkDownload("https://example.invalid/COM9.report.pdf", "_COM9.report.pdf");
+  await checkDownload(reportUrl, "CONSOLE.pdf", "CONSOLE.pdf");
 });
 
 async function loadCancellationTestCore() {
@@ -910,7 +987,10 @@ test("security sanitization strips stealth hidden prompt injections, invisible u
     false,
   );
   assert.equal(
-    core.isSafeAutomaticRedirect("https://example.com/a", "file:///etc/passwd"),
+    core.isSafeAutomaticRedirect(
+      "https://example.com/a",
+      pathToFileURL(join(EXT_DIR, "README.md")).href,
+    ),
     false,
   );
   // Direct local-to-local redirect remains allowed for local dev servers

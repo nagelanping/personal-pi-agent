@@ -209,9 +209,13 @@ function resolveDownloadTarget(
   const extension =
     fromDisposition.extension || resolveExtensionFromMimeType(contentType);
 
+  // Win32 checks the part before the first dot. Sanitization removes `$` and superscript digits.
+  const isWindowsDevice =
+    process.platform === "win32" &&
+    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(baseName);
   return {
-    fileName: `${baseName}${extension || ".dat"}`,
-    extension: extension || ".dat",
+    fileName: `${isWindowsDevice ? "_" : ""}${baseName}${extension}`,
+    extension,
   };
 }
 

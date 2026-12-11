@@ -2,13 +2,25 @@
 
 Local Pi extension extracted from `nagelanping/agent-smart-fetch` for browser-grade TLS/HTTP fingerprinting (`wreq-js`) and readable content extraction (`defuddle` + `linkedom`).
 
+## Installation
+
+With Pi already installed, run this command in the extension directory after a fresh checkout:
+
+```sh
+npm install --legacy-peer-deps
+```
+
+This installs the runtime dependencies without installing a second copy of Pi's host packages. Pi supplies the peer dependencies when it loads the extension.
+
+On Windows, the `wreq-js` 2.3.1 package ships a native binding for x64 only. It does not support native Windows ARM64.
+
 ## Entry & Layout
 
 - `package.json`: Declares `pi.extensions: ["./src/index.ts"]` and runtime dependencies.
 - `src/index.ts`: Pi extension entry registering tools and TUI renderers.
 - `src/settings.ts`: Global (`~/.pi/agent/settings.json`) and project (`.pi/settings.json`) settings loader.
 - `src/core/`: Fetch, extraction, formatting, DOM helper, and tool execution modules.
-- `node_modules/`: Bundled runtime dependencies only (host packages such as `@earendil-works/*` and `@sinclair/typebox` remain peer dependencies).
+- `node_modules/`: Local runtime dependencies installed by npm.
 
 ## Registered Tools
 

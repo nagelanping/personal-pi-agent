@@ -179,7 +179,8 @@ export function resolvePiSmartFetchSettings(
 
 async function readSettingsFile(path: string): Promise<unknown> {
   try {
-    return JSON.parse(await readFile(path, "utf-8"));
+    const contents = await readFile(path, "utf-8");
+    return JSON.parse(contents.replace(/^\uFEFF/, ""));
   } catch {
     return {};
   }
