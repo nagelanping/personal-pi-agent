@@ -1,6 +1,6 @@
-// Run separately: bun test ~/.pi/agent/tests/hashline-apply-patch-failure.test.ts
+// Run separately: bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-failure.test.ts
 import { afterAll, afterEach, expect, mock, test } from "bun:test";
-import { link, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -12,9 +12,23 @@ mock.module("@earendil-works/pi-tui", () => tui);
 mock.module("typebox", () => typebox);
 mock.module("diff", () => diff);
 
+const { link, mkdtemp, readFile, realpath, rm, stat, unlink: realUnlink, writeFile } = fs;
 const root = await mkdtemp(join(tmpdir(), "hashline-patch-failure-"));
 const previousDir = process.env.PI_HASHLINE_DIR;
 process.env.PI_HASHLINE_DIR = join(root, "store");
+
+let deniedUnlink: { path: string; error: Error } | undefined;
+mock.module("node:fs/promises", () => ({
+  ...fs,
+  unlink: async (path: Parameters<typeof realUnlink>[0]) => {
+    if (deniedUnlink && path === deniedUnlink.path) {
+      const { error } = deniedUnlink;
+      deniedUnlink = undefined;
+      throw error;
+    }
+    return realUnlink(path);
+  },
+}));
 
 const fsWrite = await import("../../../npm/node_modules/pi-hashline-edit-pro/src/fs-write.ts");
 const realWriteAtomic = fsWrite.writeAtomic;
@@ -60,6 +74,7 @@ const { shutdownHashStore } = await import("../../../npm/node_modules/pi-hashlin
 await initHasher();
 
 afterEach(() => {
+  deniedUnlink = undefined;
   fault = undefined;
   injected = 0;
   failUndoCleanupFor = undefined;
@@ -115,7 +130,10 @@ async function harness() {
     add: (name: string) => executePatch(
       `*** Begin Patch\n*** Add File: ${name}\n+new\n*** End Patch\n`, ctx,
     ),
-    undo: () => tools.get("undo_last_change")!.execute("failure-test/undo", { path }, undefined, undefined, ctx),
+    move: (name: string) => executePatch(
+      `*** Begin Patch\n*** Update File: sample.txt\n*** Move to: ${name}\n*** End Patch\n`, ctx,
+    ),
+    undo: (undoPath = path) => ctx.executeTool("undo_last_change", { path: undoPath }),
     assertBytes: async (bytes: Buffer) => {
       expect(await readFile(path)).toEqual(bytes);
       expect(await readFile(alias)).toEqual(bytes);
@@ -136,7 +154,40 @@ async function failureOf(run: Promise<unknown>): Promise<Error> {
     expect(error).toBeInstanceOf(Error);
     return error as Error;
   }
-  throw new Error("Expected executePatch to reject after injected EIO");
+  throw new Error("Expected executePatch to reject after the injected fault");
+}
+
+for (const targetKind of ["new", "existing"]) {
+  test(`Move reports its ${targetKind} target when source unlink fails`, async () => {
+    const h = await harness();
+    const target = join(h.cwd, "moved.txt");
+    const oldTarget = Buffer.from("old target\r\n");
+    const targetExists = targetKind === "existing";
+    if (targetExists) await writeFile(target, oldTarget);
+    await h.patch("before", "updated");
+    const sourceAtMove = Buffer.from("\ufeffupdated\r\n保留\r\n");
+
+    const unlinkError = Object.assign(
+      new Error(`EPERM: operation not permitted, unlink '${h.path}'`),
+      { code: "EPERM", syscall: "unlink", path: h.path },
+    );
+    deniedUnlink = { path: h.path, error: unlinkError };
+    const error = await failureOf(h.move("moved.txt"));
+    expect(error.cause).toBe(unlinkError);
+    expect(error.message).toContain(
+      `${unlinkError.message}\nCompleted operations (not rolled back):\nA ${target}\n`,
+    );
+    expect(error.message.split("\n")).not.toContain(`D ${h.path}`);
+    expect(error.message).not.toContain("Write outcome unknown");
+    await h.assertBytes(sourceAtMove);
+    expect(await readFile(target)).toEqual(sourceAtMove);
+
+    expect((await h.undo()).isError).not.toBe(true);
+    await h.assertBytes(h.original);
+    expect(await readFile(target)).toEqual(sourceAtMove);
+    expect((await h.undo(target)).isError).toBe(!targetExists);
+    expect(await readFile(target)).toEqual(targetExists ? oldTarget : sourceAtMove);
+  });
 }
 
 test("EIO after real hardlink update reports changed despite error and undo restores both links' bytes", async () => {

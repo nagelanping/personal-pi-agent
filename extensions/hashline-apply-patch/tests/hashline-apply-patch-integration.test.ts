@@ -1,6 +1,6 @@
-// Run separately: bun test ~/.pi/agent/tests/hashline-apply-patch-integration.test.ts
+// Run separately: bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-integration.test.ts
 import { afterAll, afterEach, expect, mock, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -52,7 +52,7 @@ async function harness(
   configure: ExtensionFactory = () => {},
   paths = extensionPaths,
 ) {
-  const cwd = await mkdtemp(join(root, "case-"));
+  const cwd = await realpath(await mkdtemp(join(root, "case-")));
   const events = host.createEventBus();
   const extensions = await loadExtensions(
     paths,

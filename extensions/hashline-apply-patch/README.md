@@ -79,7 +79,9 @@
 - Move：对源路径撤销恢复源；目标可另行撤销。
 - 新建：记录不包含“恢复到文件不存在”。
 
-**补丁并非原子事务。** 权限变化、I/O 故障或锚点刷新失败可能导致部分操作完成。错误将列出已完成的操作。重试前需检查路径状态，按需撤销或删除新文件。
+**补丁并非原子事务。** 权限变化、I/O 故障或锚点刷新失败可能导致部分操作完成。错误将列出已完成的操作，扩展不会自动回滚。
+
+Windows 上，即使源文件和父目录通过访问预检，删除权限或文件共享限制仍可能阻止移除源文件。若 Move 已写入目标但删除源文件的 `unlink` 调用失败，诊断会显示源路径的删除错误，并将目标列为已完成的 `A` 操作。若源内容未变，保留源原有的 undo 状态。重试前须检查两条路径。若需要恢复目标，覆盖的文件可单独撤销，新建的文件须另行删除。
 
 写入函数抛错后，扩展重新检查文件。正文未变时恢复此前的 undo；正文已变时按实际结果保存恢复快照，并报告 `changed despite error`。若 SQLite 更新也失败，错误会同时说明写入故障和 undo 故障。若结果无法读取，则报告状态未知并保留预备 undo；此时须先检查文件，预备 undo 可能因结果不匹配而拒绝恢复。
 
@@ -88,13 +90,12 @@
 - 仅处理有效 UTF-8 普通文本。
 - Delete/Move 拒绝 symlink 源。
 - 拒绝解析为同一路径的 Move，及重叠的更新 chunk。
-- Windows 虚拟状态按不区分大小写匹配。
 - 同一补丁若涉及多个 hardlink 别名且向其中一个写入，在预检阶段拒绝。单路径更新沿用 hashline 的原地写入，也会改变该文件的其他 hardlink。
 - 撤销不恢复 symlink/hardlink、所有者、ACL 或扩展属性。
 
 ## Linux / Windows
 
-扩展使用 Node 文件系统与原生路径 API，不依赖 Bash。Windows 支持本机盘符路径；补丁路径不作 shell 转义。默认按 Windows 不区分大小写规则归并虚拟状态，不支持利用大小写区分文件的目录。
+扩展使用 Node 文件系统与原生路径 API，不依赖 Bash。Windows 支持本机盘符路径；补丁路径不作 shell 转义。Windows 的虚拟状态按不区分大小写的路径归并。扩展不支持启用区分大小写的目录，也不保证在写入前识别并拒绝这些目录。请在不区分大小写的目录中使用。
 
 新文件通过同目录临时文件及独占 hardlink 发布，文件系统需支持 hardlink（如 Linux 常用文件系统、Windows NTFS）。不支持 hardlink 的文件系统会返回错误，不降级为可能覆盖已有目标的写入。Windows 的只读属性按系统规则检查；POSIX 可执行位与 umask 不作为 Windows 权限保证。
 
@@ -119,4 +120,4 @@ bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-p
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-failure.test.ts"
 ```
 
-Linux 已运行行为、真实 Pi 嵌套工具及故障注入测试。Windows 测试入口已移除 Linux 绝对路径，POSIX 权限和需额外权限的 symlink 测试单独跳过；尚未进行 Windows 实机验证。
+Linux 已运行行为、真实 Pi 嵌套工具及故障注入测试。故障注入覆盖了 Move 已写入目标但源文件删除失败的情况，不依赖实际的 Windows ACL 或文件共享设置。Windows 测试跳过 POSIX 权限和需额外权限的 symlink 用例，尚未在 Windows 实机运行。
