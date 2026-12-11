@@ -20,7 +20,7 @@
 
 ## 本地环境
 
-当前操作系统：Arch Linux (KDE Wayland)。包管理器：Paru/Pacman。
+当前操作系统：Arch Linux (KDE Wayland)。包管理器：Paru/Pacman。`/tmp` 为 tmpfs，断电丢失。
 无 sudo 权限，需要时提供命令，请求用户执行。
 绝不污染系统环境。如对于 Python 项目，使用仓库现有的 `uv run`；若不存在，使用 `uv venv`。
 
