@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
-import { SessionManager } from "/home/Si/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js";
 import { buildParentContext } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts";
+import { hostModuleURL } from "./pi-test-host.mjs";
+
+const { SessionManager } = await import(hostModuleURL("core/session-manager.js"));
 
 function fixture() {
   const sessionManager = SessionManager.inMemory();

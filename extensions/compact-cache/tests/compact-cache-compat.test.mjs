@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { hostModuleURL } from "./pi-test-host.mjs";
 
 test("recall preserves text whitespace and marks omitted images", async () => {
   const { formatRecalledEntry } = await import("../recall.ts");
@@ -24,7 +25,6 @@ test("recall preserves text whitespace and marks omitted images", async () => {
 });
 
 test("compact-cache compatibility with Pi 1.9", async () => {
-  const root = "/home/Si/.bun/install/global/node_modules/@earendil-works/pi-coding-agent";
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-context-compact-cache-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousRetention = process.env.PI_CACHE_RETENTION;
@@ -33,12 +33,12 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     process.env.PI_CODING_AGENT_DIR = temp;
     delete process.env.PI_CACHE_RETENTION;
     globalThis.fetch = () => { throw new Error("network forbidden"); };
-    const { discoverAndLoadExtensions, loadExtensions } = await import(`${root}/dist/core/extensions/loader.js`);
-    const { ExtensionRunner } = await import(`${root}/dist/core/extensions/runner.js`);
-    const { DefaultPackageManager } = await import(`${root}/dist/core/package-manager.js`);
-    const { SettingsManager } = await import(`${root}/dist/core/settings-manager.js`);
-    const { buildSessionProjection } = await import(`${root}/dist/core/session-manager.js`);
-    const { prepareCompaction } = await import(`${root}/dist/core/compaction/compaction.js`);
+    const { discoverAndLoadExtensions, loadExtensions } = await import(hostModuleURL("core/extensions/loader.js"));
+    const { ExtensionRunner } = await import(hostModuleURL("core/extensions/runner.js"));
+    const { DefaultPackageManager } = await import(hostModuleURL("core/package-manager.js"));
+    const { SettingsManager } = await import(hostModuleURL("core/settings-manager.js"));
+    const { buildSessionProjection } = await import(hostModuleURL("core/session-manager.js"));
+    const { prepareCompaction } = await import(hostModuleURL("core/compaction/compaction.js"));
     const extDir = fileURLToPath(new URL("..", import.meta.url));
     const path = fileURLToPath(new URL("../index.ts", import.meta.url));
     const configPath = fileURLToPath(new URL("../config.ts", import.meta.url));
@@ -57,9 +57,12 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       },
     });
     const resources = await new DefaultPackageManager({ cwd: temp, agentDir, settingsManager }).resolve();
-    const orderedPaths = resources.extensions.filter(e => e.enabled && [rewriterPath, path].includes(e.path));
-    assert.deepEqual(orderedPaths.map(e => [e.path, e.metadata.origin]), [
-      [rewriterPath, "package"], [path, "package"],
+    const expectedOrder = [rewriterPath, path];
+    const extensionOrder = (extensionPath) =>
+      expectedOrder.findIndex(expected => relative(expected, extensionPath) === "");
+    const orderedPaths = resources.extensions.filter(e => e.enabled && extensionOrder(e.path) >= 0);
+    assert.deepEqual(orderedPaths.map(e => [extensionOrder(e.path), e.metadata.origin]), [
+      [0, "package"], [1, "package"],
     ]);
     const configuredNative =
       readFileSync(configPath, "utf8").match(/^\s*(?:export\s+)?const\s+NATIVE_SUMMARY_MODEL\s*=\s*"([^"]*)"/m)?.[1] ?? "";
@@ -71,7 +74,7 @@ test("compact-cache compatibility with Pi 1.9", async () => {
     const discovered = await discoverAndLoadExtensions([extDir], temp, temp);
     assert.deepEqual(discovered.errors, []);
     assert.equal(discovered.extensions.length, 1);
-    assert.equal(discovered.extensions[0].resolvedPath, path);
+    assert.equal(relative(path, discovered.extensions[0].resolvedPath), "");
     const loaded = await loadExtensions(orderedPaths.map(e => e.path), temp);
     assert.deepEqual(loaded.errors, []);
     assert.equal(loaded.extensions.length, 2);
@@ -191,11 +194,14 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       await start();
       assert.match(extensionErrors.pop()?.error ?? "", /26\.0\.2 context patch not detected/);
     }
-    writeFileSync(subagentContext, readFileSync(join(
+    const patchedContext = readFileSync(join(
       agentDir, "npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts",
-    )));
-    await start();
-    assert.deepEqual(extensionErrors, [], "patched source is accepted");
+    ), "utf8").replaceAll("\r\n", "\n");
+    for (const [name, lineEnding] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
+      writeFileSync(subagentContext, patchedContext.replaceAll("\n", lineEnding));
+      await start();
+      assert.deepEqual(extensionErrors, [], `patched source with ${name} line endings is accepted`);
+    }
     writeManifest("99.0.0");
     rmSync(subagentContext);
     await start();

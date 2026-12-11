@@ -24,7 +24,16 @@ git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
   extensions/compact-cache/compat/pi-subagents-26.0.2.patch
 ```
 
-`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents` 26.0.2（通过 `packages` 或 `-e`），`compact-cache` 会在启动时检查补丁；即使工具白名单排除了 `subagent`，检查仍会运行。未检测到补丁时，Pi 报告扩展错误并继续启动。缺少补丁时，应避免使用 `inherit_context`。如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出传给上方 `git apply` 命令，并加上 `--reverse`，再应用当前补丁。重装同一版本后需重新应用补丁，再执行 `/reload`。其他版本不纳入检查，升级时须重新验证继承行为。
+Windows 原生 PowerShell（使用 Git for Windows）：
+
+```powershell
+Set-Location "$HOME\.pi\agent"
+git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents extensions/compact-cache/compat/pi-subagents-26.0.2.patch
+```
+
+如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。应用补丁后执行 `/reload`；重装同一版本后需重新应用。
+
+`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents` 26.0.2（通过 `packages` 或 `-e`），`compact-cache` 会在启动时将 `context.ts` 的 CRLF 换行转为 LF 后校验 SHA-256，即使工具白名单排除了 `subagent`。未检测到补丁时，Pi 报告扩展错误并继续启动，此时应避免使用 `inherit_context`。其他版本不纳入检查，升级时须重新验证继承行为。
 
 ## 目录结构
 
@@ -120,9 +129,11 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 
 快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
 
-默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放 `version: 2` 的快照，避免复用可能在 payload 改写前采集的旧数据。超过 32M 字符不写，启动时清理 7 天未更新的文件。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。
+默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放 `version: 2` 的快照，避免复用可能在 payload 改写前采集的旧数据。超过 32M 字符不写，启动时清理 7 天未更新的文件。
 
-快照不收集请求头，追加摘要由模型注册表为本次请求解析鉴权与请求头。快照的 payload 仍含对话内容。本扩展的 `before_provider_request` 须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
+快照不收集请求头，但 payload 仍含对话内容。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。Windows 由文件系统 ACL 控制访问，扩展不设置或检查 ACL。请将 agent 目录放在受限位置，并确认快照目录和已有快照未向其他普通用户开放。
+
+追加摘要由模型注册表为本次请求解析鉴权与请求头。本扩展的 `before_provider_request` 须在所有改写 payload 的扩展（如 `pi-cache-optimizer`）之后运行。
 
 ### TTL 猜测
 
@@ -161,11 +172,28 @@ native 保留两次尝试：
 
 每次压缩的成功或失败信息写入 `~/.pi/agent/compact-cache.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
 
-在 agent 目录运行：
+集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi 1.9。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 26.0.2。
+
+在 agent 目录用 Bash 运行：
 
 ```bash
 COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
 PI_CACHE_RETENTION=long COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
+node --test extensions/compact-cache/tests/compact-cache-compat.test.mjs
+bun test extensions/compact-cache/tests/subagent-inheritance.test.ts
+```
+
+Windows 原生 PowerShell：
+
+```powershell
+Set-Location "$HOME\.pi\agent"
+$env:COMPACT_CACHE_SELFTEST = '1'
+$env:PI_CACHE_RETENTION = $null
+bun extensions/compact-cache/index.ts
+$env:PI_CACHE_RETENTION = 'long'
+bun extensions/compact-cache/index.ts
+$env:COMPACT_CACHE_SELFTEST = $null
+$env:PI_CACHE_RETENTION = $null
 node --test extensions/compact-cache/tests/compact-cache-compat.test.mjs
 bun test extensions/compact-cache/tests/subagent-inheritance.test.ts
 ```
