@@ -1,6 +1,11 @@
 ---
 name: autonomous-dev
-description: "Universal project organization, documentation writing guide, engineering discipline, and multi-agent workflow for autonomous LLM agent development across any codebase, environment, or human skill level. Use when bootstrapping or organizing a repository for agent-led iteration, writing or refactoring AGENTS.md and companion project docs, preventing quality drift in long-running sessions, or coordinating subagents. Triggers: 自主开发, 项目组织, 防劣化, 文档规范, autonomous dev, project orchestration, harness engineering."
+description: >-
+  Repository harness and agent-documentation architecture guide for multi-session software projects.
+  Use only when bootstrapping a new repository's engineering guardrails and doc layout from scratch,
+  or when designing and overhauling a full project documentation system (AGENTS.md, WORKFLOW, HANDOFF,
+  DECISIONS, and architecture docs). Not for routine coding, minor doc edits, normal subagent use, or
+  general instructions to work autonomously on an ongoing task.
 ---
 
 ## Autonomous Dev — Agent 自主开发与项目组织规范
@@ -53,8 +58,8 @@ description: "Universal project organization, documentation writing guide, engin
 
 ### 五、参考手册路由
 
-按当前任务阶段按需读取，不一次性全量加载：
+以下参考手册合计约 30 KB，**严禁在加载本 skill 时预读全量手册**；仅在真正进入对应具体产物的编写或配置阶段时，按需读取单一对应文件（优先只读目标小节）：
 
-- 文档三档分档、默认路径表、`.gitignore` 边界与各类 `.md` 编写指导 → `references/docs-and-layout.md`
-- 冷启动工程脚手架、编码规范、自我纠偏细则、凭据安全与测试分层 → `references/engineering-and-qa.md`
-- 人类接口（需求转译/白话汇报/演示验收）、会话恢复、预算控制、精确收尾顺序与多代理编排 → `references/workflow-and-coordination.md`
+- 仅在搭建/重构项目文档体系、编写根 `AGENTS.md` 或拆分 `architecture/` 时读取 → `references/docs-and-layout.md`
+- 仅在冷启动工程脚手架、配置机械化护栏/测试分层或制定自我纠偏机制时读取 → `references/engineering-and-qa.md`
+- 仅在设计面向 L1/L2 的汇报验收接口、跨会话恢复/收尾规程或编排多代理长程流程时读取 → `references/workflow-and-coordination.md`
