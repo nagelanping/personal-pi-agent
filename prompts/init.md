@@ -1,124 +1,96 @@
 ---
-description: Guided AGENTS.md setup — scan the repo and create or refine high-signal, LLM-friendly project agent rules
-argument-hint: "[focus or constraints]"
+description: 引导式初始化项目 Agent 文档——先确认工作范围，再生成或实质性重写高信号 AGENTS.md，或引导按体系重组织项目文档
+argument-hint: "[范围、重点或约束条件]"
 ---
-Create or update `AGENTS.md` for this repository (project root / current working directory).
+为当前仓库（项目根目录或当前工作目录）初始化或更新面向 LLM agent 的项目文档。
 
-The goal is a compact, durable instruction file that helps future agents ramp up quickly and avoid real mistakes. Every line must pass two tests:
-
-1. **"Would an agent likely get this wrong without being told?"**
-2. **"Can an agent NOT get this faster and more accurately by grepping the code?"**
-
-If a line fails either test, replace it with a code pointer or leave it out.
-
-User-provided focus or constraints (honor these):
+用户提供的范围、重点或约束（优先遵循）：
 $ARGUMENTS
 
-## How to investigate
+## 第一步：快速勘察并确认工作范围
 
-Read the highest-value sources first:
+先快速读取仓库中最高价值的文件，掌握项目形态、技术栈与现有文档布局，不在此阶段通读大量业务源码：
 
-- `README*`, root manifests, workspace/monorepo config, lockfiles
-- build, test, lint, formatter, typecheck, and codegen config
-- CI workflows, task runners, and pre-commit hooks
-- existing instruction files (`AGENTS.md`, `CLAUDE.md`, rules, scoped sub-directory `AGENTS.md`)
-- companion project docs if present (`WORKFLOW.md`, `HANDOFF.md`, `docs/`, `design/`, ADRs, logs) — map their roles and spot cross-doc duplication or drift rather than copying their contents
+- `README*`、根清单文件、工作区或 Monorepo 配置、锁文件
+- 构建、测试、lint、格式化、类型检查与代码生成配置
+- CI 流程、任务脚本与提交前钩子
+- 既有的 agent 指令与项目文档（如根或子目录 `AGENTS.md`、`CLAUDE.md`、`WORKFLOW.md`、`HANDOFF.md`、`DECISIONS.md`、`docs/`、`dev-docs/`、`architecture/` 等）
 
-If architecture or invariants are still unclear, inspect a small set of representative files that show how the system is wired together (real entrypoints, shared boundaries, persistence/lock/auth layers) rather than random leaf files.
+随后，除非用户已明确指定本次模式，须先向用户简要说明当前项目与文档现状，并请求用户确认本次采用哪种工作方式：
 
-Respect repository boundaries while investigating: do not read or print ignored/private data, secrets, credentials, or personal fixtures.
+1. **仅根据当前项目现状生成或改写 `AGENTS.md`**：保持现有目录结构与配套文档布局不变，仅创建或实质性重写根 `AGENTS.md`（若为大型仓库或 Monorepo，可按需梳理子目录 `AGENTS.md`）。
+2. **先重组织项目文档体系，再编写各类 agent 文档**：先规划并调整项目文档布局与工程护栏，再成套编写或重写面向 agent 的文档（如根与子目录 `AGENTS.md`、工作流规范、交接文件、决策记录与架构索引等）。
 
-Prefer executable sources of truth over prose. When docs conflict with config, scripts, or code — or with each other — trust the executable source and only write down what you directly verified.
+若快速勘察中发现仓库本身无法回答的关键问题（例如未文档化的团队约定、分支与发布规范、隐藏的环境前置条件，或需受保护的付费及有副作用命令），可与上述模式确认合并在同一轮简短询问中提出，避免多轮打断。仓库已能明确回答的内容不得发问。
 
-## What to extract
+- **用户选择方式 2**（或已经明确要求体系化搭建与重构）：触发 `skill:autonomous-dev` 并遵循其规范执行，创建或改写各种 agent 文档。
+- **用户选择方式 1**：按本文后续章节直接执行，无需加载额外技能。
 
-Focus on hard-earned, repo-specific context that takes reading multiple files (or hitting a bug) to learn:
+## 第二步：深入调研与核实
 
-1. **Orientation & doc map**
-   - 1–2 sentences on project purpose, runtime/stack shape, and current scope.
-   - Pointers to companion docs by responsibility (workflow, on-demand domain architecture docs, active handoff/open issues, open decisions, append-only logs). Each topic should have **one** source of truth; link instead of duplicating.
-2. **Exact commands & verification loop**
-   - Real commands for dev, build, lint, typecheck, full test, and focused single-file/single-package test — plus required order when it matters (e.g., `check -> test`).
-   - Non-obvious flags, env vars, runtime matrices, or traps (e.g., commands that scan the whole repo, reserved ports, unsafe process-kill patterns, cleanup scope).
-   - Clear separation between routine offline verification and expensive or side-effectful commands (real APIs, paid models, deploys, migrations).
-3. **Hard constraints & safety boundaries**
-   - Non-negotiable technical boundaries (runtime compatibility, forbidden APIs, version pinning, dependency approval policy).
-   - Paths or artifacts agents must not read, edit, or delete (generated code, private/ignored data, local state, archive conventions).
-   - Operational safety: actions requiring explicit user approval (external network/API calls, destructive git commands, schema/data migrations) and preserving uncommitted user changes.
-4. **Architecture, module ownership & canonical implementations**
-   - Major directory/package boundaries, real entrypoints, and module responsibilities that are not obvious from filenames.
-   - **Canonical single sources of truth**: existing helpers/modules agents must reuse instead of reinventing (e.g., path resolution, atomic writes, locks, validation, error-to-status mapping).
-   - **Grep anchors instead of summaries**: point to authoritative route headers, config files, section markers (e.g., `// ── section ──`), or key symbol names rather than copying full route tables, field catalogs, or step-by-step code walkthroughs.
-5. **Repo-specific conventions & testing quirks**
-   - Conventions that differ from language/framework defaults and are **not** already enforced by linters/formatters.
-   - Testing architecture: fixtures, fake servers/mocks, isolation rules, UI/browser verification flow, flaky or prerequisite-heavy suites, and project-specific test invariants.
-6. **Known pitfalls & invariants**
-   - Separate **external dependency/framework/SDK quirks** from **internal system invariants** (locking order, reentrancy, persistence/recovery order, state-machine edges, TOCTOU).
-   - Record only verified or measured facts; never speculate.
+确认仅维护 `AGENTS.md` 后，针对尚未明确的架构边界与系统不变量，抽查少量关键源码文件（真实入口、共享边界、持久化、锁与鉴权层），不随机通读叶子文件。
 
-## Questions
+调研须遵守以下边界：
 
-Only ask the user if the repo cannot answer something important. Keep it to one short batch at most.
+- 尊重仓库隐私与安全边界，不得读取或输出被忽略的私有数据、密钥、凭据或个人测试样本。
+- 以可执行真相源为准。当文档与配置、脚本或源码冲突，或文档之间互相冲突时，以源码、配置和实测输出为准；仅记录已直接核实的事实，不得推测。
 
-Good questions:
+## 第三步：信息筛选与提取重点
 
-- undocumented team conventions or ownership boundaries
-- branch, commit, PR, or release expectations
-- hidden setup prerequisites, environment secrets, or side-effectful commands to guard
+写入 `AGENTS.md` 的每一条信息都须通过三项检验，未通过则改用源码检索锚点或直接省略：
 
-Do not ask about anything the repo already makes clear.
+1. **机械化前移检验**：该规则能否交由 linter、formatter、typechecker、CI 或自动化测试强制执行？若可，优先配置工具链，不写入文档作口头提醒。
+2. **必要性检验**：若未在文档中说明，后续 agent 是否大概率会出错或重复试错？
+3. **不可替代检验**：后续 agent 是否无法通过检索源码更快、更准确地获得该信息？
 
-## Writing rules
+重点提取需要跨文件阅读或实际调试才能掌握的项目特有上下文：
 
-### Judgment & flexibility first
+- **项目定位与文档地图**：用一至两句说明项目目标、技术栈形态与当前范围。按职责列出配套文档路径（如工作流、架构子域、交接文件、决策记录与日志），每类信息只保留单一真相源，其余位置用相对路径链接指向。
+- **精确命令与验证循环**：开发、构建、lint、类型检查、全套离线测试与单文件（或单包）测试的真实命令，以及必要的执行顺序。注明容易误用的参数、环境变量、端口预留与进程清理范围，并明确区分离线常规验证与付费或有副作用的操作（真实外部接口、付费模型、部署、数据迁移）。
+- **硬约束与授权边界**：不可妥协的技术边界（运行时兼容性、禁用接口、版本锁定、依赖引入政策）；禁止读取、修改或删除的路径（生成产物、私有数据、本地状态、归档目录）；须由用户明确同意的操作及保留用户未提交改动的纪律。若用户曾对某类高频操作给出一次性预授权，须原样记录授权范围与日期，不得自行扩大适用范围。注明交接与决策类动态文件不构成自动实施授权。
+- **架构边界与唯一权威实现**：仅凭文件名无法判断的目录与包职责、真实入口链路与单向依赖方向。明确列出项目已有的唯一权威实现（如路径解析、原子写、锁原语、配置读取、输入校验、错误映射等模块与函数名），要求后续 agent 直接复用。对路由表、配置字段表或长流程，提供权威文件、配置或分段注释等检索锚点，不抄录全表。
+- **项目特有约定与测试架构**：偏离语言或框架默认习惯且未被工具链强制的约定；测试夹具、假服务、环境隔离规则、界面核验流程以及依赖前置条件的特殊测试套件。
+- **已知限制与系统不变量**：将外部依赖、框架或 SDK 的实测反直觉行为，与内部系统不变量（锁顺序、重入限制、持久化与恢复顺序、状态机边界、检查与使用竞态）分开记录，且只写已验证事实。
 
-Treat the checklists and outline in this prompt as **guides, not a rigid template**. Exercise judgment to tailor `AGENTS.md` to the specific repository's shape, stack, maturity, and real risks (a tiny CLI, a library, a research repo, a monorepo, and a vibe-coded full-stack app should not look identical):
+## 编写准则
 
-- Choose whatever section names, order, and grouping fit the repo most naturally (one common pattern for non-trivial repos is `Overview & Doc Map` → `Commands` → `Hard Constraints` → `Architecture & Canonical Modules` → `Conventions & Testing` → `Pitfalls & Invariants`, but freely merge, rename, add, or drop sections).
-- Use short sections and crisp, single-idea bullets (avoid dense wall-of-text paragraphs).
-- **Scale to the repo & respect context budget**: keep small repos minimal; for large repos or monorepos, keep the root `AGENTS.md` lean in both lines and bytes (roughly ~150–200 lines / ~20 KB as a loose rule of thumb, not a hard cap) and push subsystem details into on-demand domain docs or scoped subdirectory `AGENTS.md` files referenced from the root.
-- Match the repository's primary documentation language (or the language requested in `$ARGUMENTS`). Write in clear, direct, objective prose — no filler or motivational fluff.
+### 按项目裁剪与篇幅控制
 
-### Exclude
+上述提取清单是参考指南，而非固定模板。须根据仓库规模、技术栈、成熟度与实际风险自行决定章节名称、顺序与详略（例如小型脚本库、研究仓库、Monorepo 与全栈应用的结构应当各有侧重）。
 
-- Details easily and more reliably obtained by grepping source (full API route tables, complete config/field tables, per-function walkthroughs, fine-grained UI/CSS implementation details)
-- Generic software engineering advice or obvious language idioms (except the optional starter blocks below when setting up a greenfield / vibe-coded repo without established standards)
-- Rules already mechanically enforced by the repo's linter, formatter, or compiler
-- Exhaustive directory trees, line numbers, test counts, or other brittle details that rot quickly
-- Long tutorials, design rationale essays, or speculative claims you could not verify
-- Task progress, TODO lists, changelogs, or debugging history (these belong in handoff/log/issue files, never in `AGENTS.md`)
+小型仓库保持极简；大型仓库或 Monorepo 的根 `AGENTS.md` 宜控制在约 150 至 200 行（约 20 KB 内），将子系统局部规则下沉至按需读取的子域文档或子目录 `AGENTS.md`，并在根文件中给出索引。
 
-When in doubt, omit or replace with a pointer to the authoritative source file.
+语言与仓库既有主文档保持一致（若用户指定语言则以其为准）。全文使用准确、直白、自明的书面表达，主体信息以完整陈述句和自然段或平级清单呈现，不堆砌修辞、客套语或空洞的强调词。
 
-### Optional starter blocks (for greenfield / vibe-coded repos)
+### 排除内容
 
-For greenfield or vibe-coded repositories that lack established engineering or UI standards (or when requested in `$ARGUMENTS`), draw from the starter blocks below — freely trimming, adapting, or rewriting them in the repo's language and stack rather than copying verbatim. Skip them for mature repos that already enforce their own standards; include the frontend block only if the repo has a UI.
+以下内容不得写入 `AGENTS.md`，确需提及的改用源码路径指针：
 
-- **Code Standards (optional)**
-  - Follow **DRY, KISS, YAGNI**, aiming for four qualities: **self-robustness** (type constraints, boundary checks, invariant validation, explicit errors/fallbacks), **mutual robustness** (clean, idiomatic, consistent patterns that guide future agents), **maintainability** (single responsibility, intuitive flow), and **extensibility** (reusable without speculative frameworks).
-  - **Before editing**: read the target module, its callers, and its tests to understand existing invariants; reuse existing canonical implementations instead of reinventing; fix bugs at their root cause in the owning module rather than adding caller special-cases, blind retries, `try/catch` error swallowing, or compensatory patches.
-  - **Writing & wrap-up**: keep functions single-purpose; implement only current requirements (extract on second reuse, refactor before a third special-case); express constraints with types (avoid `any`, unnecessary casts, and unexhaustive branches); validate inputs at trust boundaries and trust validated internal data downstream; keep errors visible with named error types and preserved causes; when replacing an old implementation, delete dead code, unused exports, and stale comments in the same change (no `_old` copies or speculative compatibility shims); comment only *why*, never restating code; review the full diff before finishing to strip duplication, dead parameters, and naming drift.
-- **Frontend Aesthetic & Verification Standards (optional, UI repos only)**
-  - Derive polish and visual order from typography, scale, weight, layout, spacing, hierarchy, and restrained color — never from piling on visual decoration.
-  - Keep a cohesive visual language across the app: natural, calm surfaces with restrained, well-paced motion and interaction feedback.
-  - Avoid gratuitous visual effects, flashy palettes, or jarring elements that break the established aesthetic.
-  - Judge UI changes by real browser inspection/screenshots across light mode, dark mode, keyboard navigation, and narrow/mobile viewports — never from reading code alone.
+- 可通过检索源码更准确获取的细节（完整接口路由表、完整配置字段表、逐函数说明、细粒度样式实现）
+- 通用软件工程常识或显而易见的语言习惯（下节面向新建或原型仓库的可选起步条款除外）
+- 已被项目 linter、formatter 或编译器机械强制的规则
+- 全量目录树、代码行号、实时测试总数等易过时细节
+- 长篇教程、设计演进论文或未经核实的猜测
+- 任务进度、待办清单、变更日志与排障过程（此类动态内容属于交接或日志文件）
 
-### Updating an existing `AGENTS.md` (Substantive Rewrite)
+### 新建或原型仓库的可选起步条款
 
-- Improve in place rather than rewriting blindly: preserve verified, high-signal guidance and reconcile every claim against the current codebase.
-- Actively clear **stale "TBD / unverified" claims** and **cross-document conflicts** (e.g., rules duplicated in `WORKFLOW.md` or design docs that have drifted).
-- Apply **substantive rewrite**: rewrite affected sections to describe the **current state** cleanly and delete stale or superseded rules. Never append "Update:", "Previously:", or changelog-style patches to `AGENTS.md`.
+对于尚无既定工程或前端规范的新建仓库、原型项目（或用户明确要求时），可参考以下要点并结合项目语言栈改写精简；已有成熟规范的仓库直接略过，前端条款仅适用于包含界面的仓库：
 
-### Keep `AGENTS.md` self-maintaining
+- **工程与代码规范（可选）**：遵循 DRY、KISS、YAGNI，注重类型约束、边界校验、清晰可维护的控制流与适度抽象。修改前先阅读目标模块、调用方及测试，复用唯一权威实现；在负责模块内解决根因，不得在调用方加特判绕过、宽泛吞错或放宽断言。函数职责单一，同一规则第二次复用时提取共用，同类特判出现第三处前先重构；输入校验集中在信任边界，错误保留具名类型与原始原因；替换旧实现时同次删除死代码与过时注释；注释只写原因不复述代码；收尾前通读完整变更差异，清理冗余与命名漂移。
+- **前端审美与视觉核验（可选，仅含界面仓库）**：视觉秩序源于排版、字号、字重、间距、层级与克制配色，避免堆砌无意义的装饰效果或冲突配色，保持全站统一的视觉语言与克制的交互反馈。界面改动须通过真实浏览器查看或截图核验浅色模式、深色模式、键盘导航与窄屏视口；若当前环境缺乏可用浏览器，改用组件或样式单测覆盖逻辑，并在汇报与交接中显式注明未做真实浏览器视觉核验，不得仅凭读代码宣称界面正常。
 
-Include brief maintenance guidance (if not already present) reminding future agents to:
+### 实质性重写与自维护
 
-- update module ownership, canonical helpers, and newly discovered pitfalls in `AGENTS.md` (via substantive rewrite) whenever code changes invalidate them — keeping code-derivable details in source rather than mirroring them in docs
-- track active progress, handoffs, open decisions, and history in dedicated companion files (e.g., `HANDOFF.md`, `WORKFLOW.md`, `LOG.md`, or the repo's existing equivalents) rather than in `AGENTS.md`
+更新既有的 `AGENTS.md` 时，在原有基础上对照当前代码库逐条核实与精简，保留仍有效的高信号规则，清理过时的“待定/未验证”表述以及与配套文档的冲突。修改遵循**实质性重写**：直接改写受影响段落以完整描述当前状态，删除过时或已被替代的条款，不得在文末追加“更新”“此前”等补丁段落。
 
-## Before finishing
+若文件中尚未包含维护说明，在末尾补充简短的自维护提示，提醒后续 agent：
 
-Verify that every command, file path, doc link, and symbol name mentioned in `AGENTS.md` exists in the repo, check that no rule contradicts companion docs or executable configs, and drop any line that fails the signal/grep-first tests.
+- 代码改动导致模块归属、唯一权威实现或已知限制失效时，须以实质性重写同步更新 `AGENTS.md`，仍将可由源码直接查得的细节留在代码中。
+- 进行中的进度、未结缺陷、待决分歧与历史记录写入专门的配套文件（如交接文档、决策记录、日志或仓库既有对应文件），不写入 `AGENTS.md`。
 
-Write the file. After writing, tell the user to run `/reload` (or start a new session) so pi picks up the updated context file.
+## 完成前核验
+
+落盘前逐一核实：`AGENTS.md` 中提及的全部命令、文件路径、文档链接与符号名均在当前仓库真实存在；所有条款与可执行配置及配套文档无冲突；删去未通过三项过滤检验的内容。
+
+写入文件后，告知用户已更新的文件路径，并提示运行 `/reload` 或开启新会话以使新的项目上下文生效。

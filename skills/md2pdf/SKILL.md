@@ -1,7 +1,7 @@
 ---
 name: md2pdf
 description: "Convert Markdown to PDF with math, images, tables and syntax highlighting. Use when the user wants a .md turned into a PDF, asks to export Markdown as PDF, needs LaTeX formulas in a printable document, or says '转 PDF、导出 PDF、渲染 md、打印成 pdf'. Two engine: pandoc + chromium (default, styles are controlled by CSS) and pandoc + typst (small footprint, built-in pagination)."
-allowed-tools: Bash(md2pdf *), Bash(pandoc *), Bash(chromium *), Bash(uv *), Bash(pdftoppm *), Bash(pdfinfo *)
+disable-model-invocation: true
 ---
 
 ## md2pdf
