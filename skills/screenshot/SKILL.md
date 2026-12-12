@@ -5,7 +5,6 @@ description: >-
   Use when the user explicitly asks for a desktop, monitor, window, or region screenshot,
   or when an OS-level visual check is needed and no better app-specific tool (e.g. Playwright/browser/Figma MCP) applies.
 ---
-
 ## Screenshot (KDE Wayland & Windows 11)
 
 面向前沿模型的精简截图环境指南：不绑定僵化的封装脚本，直接根据当前系统组合原生工具与 `uv` Python 环境完成截图与后处理。
@@ -14,11 +13,13 @@ description: >-
 
 1. **工具优先级**：网页/Electron 应用优先用浏览器/Playwright 工具，设计稿优先用 Figma MCP 等专用工具；仅在需要桌面级截图、原生窗口截图或无专用工具时使用本 skill。
 2. **保存路径**：
+
    - 用户指定了路径 → 保存到指定位置（必要时先创建父目录）。
    - 用户要“截张图”但未指定路径 → 保存到系统默认目录（Linux / Windows 均为 `~/Pictures/Screenshots`，不存在则回退到 `~/Pictures`），文件名带时间戳如 `screenshot-YYYY-MM-DD_HH-MM-SS.png`。
    - Agent 自查画面 → 保存到临时目录（Linux `/tmp`，Windows `$env:TEMP`）。
 3. **验证与回报**：截图完成后确认目标文件存在且非空，再读取图片或向用户回报最终路径。
 4. **配套 Python 环境**：本 skill 目录已配置 `pyproject.toml`、`uv.lock` 与预建的隐藏 `.venv`（Linux 安装 `pillow`；Windows 安装 `pillow` + `mss`）。需要裁剪、缩放、查分辨率、格式转换或 Windows 截屏时，直接用：
+
    ```bash
    uv run --directory <skill-dir> python -c "..."
    ```
@@ -33,15 +34,15 @@ description: >-
 
 本机已装 KDE 原生 `spectacle`（Plasma 6）。非交互截图**务必**加 `-b -n`（后台执行、不弹通知）：
 
-| 需求 | 命令 | 分辨率 / 适用场景 |
-| --- | --- | --- |
-| 当前显示器 | `spectacle -b -n -m -o /path/out.png` | **1:1 物理原生像素**，最清晰；看终端/报错/UI 文字优先 |
-| 活动窗口 | `spectacle -b -n -a -o /path/out.png` | 窗口原生清晰度；检查单个应用优先 |
-| 全屏（所有显示器） | `spectacle -b -n -f -o /path/out.png` | 多屏小数缩放下按`逻辑虚拟屏 × 整数倍`输出，略软且图大 |
-| 全屏（逻辑缩放） | `spectacle -b -n -f --scaled -o /path/out.png` | **1:1 逻辑分辨率**，体积最小；适合快速概览或按逻辑坐标裁剪 |
-| 鼠标所在窗口 | `spectacle -b -n -u -o /path/out.png` | 含父级弹出菜单；仅子窗用 `-t` |
-| 延迟截图 | `spectacle -b -n -a -d 2000 -o /path/out.png` | 单位 ms，方便切焦或展开悬停菜单 |
-| 写入剪贴板 | `spectacle -b -n -f -c` | 也可配合 `wl-copy < out.png` / `wl-paste -t image/png > out.png` |
+| 需求               | 命令                                             | 分辨率 / 适用场景                                                    |
+| ------------------ | ------------------------------------------------ | -------------------------------------------------------------------- |
+| 当前显示器         | `spectacle -b -n -m -o /path/out.png`          | **1:1 物理原生像素**，最清晰；看终端/报错/UI 文字优先          |
+| 活动窗口           | `spectacle -b -n -a -o /path/out.png`          | 窗口原生清晰度；检查单个应用优先                                     |
+| 全屏（所有显示器） | `spectacle -b -n -f -o /path/out.png`          | 多屏小数缩放下按`逻辑虚拟屏 × 整数倍`输出，略软且图大             |
+| 全屏（逻辑缩放）   | `spectacle -b -n -f --scaled -o /path/out.png` | **1:1 逻辑分辨率**，体积最小；适合快速概览或按逻辑坐标裁剪     |
+| 鼠标所在窗口       | `spectacle -b -n -u -o /path/out.png`          | 含父级弹出菜单；仅子窗用 `-t`                                      |
+| 延迟截图           | `spectacle -b -n -a -d 2000 -o /path/out.png`  | 单位 ms，方便切焦或展开悬停菜单                                      |
+| 写入剪贴板         | `spectacle -b -n -f -c`                        | 也可配合 `wl-copy < out.png` / `wl-paste -t image/png > out.png` |
 
 常用附加参数：`-p` 包含鼠标指针、`-e` 去掉窗口装饰、`-S` 去掉窗口阴影。
 
@@ -89,6 +90,7 @@ ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).save(r"C:\path\regio
 ```
 
 - **按显示器编号截取**（`mss`）：`monitors[0]` 为全部虚拟桌面，`monitors[1]` 为主屏，`monitors[2]` 等为副屏：
+
   ```python
   import ctypes, mss, mss.tools
   ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
@@ -96,6 +98,7 @@ ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).save(r"C:\path\regio
       shot = sct.grab(sct.monitors[1])
       mss.tools.to_png(shot.rgb, shot.size, output=r"C:\path\mon1.png")
   ```
+
 - **活动窗口 / 指定窗口**：用 `ctypes.windll.user32.GetForegroundWindow()`（或 `EnumWindows` 按标题匹配句柄），再用 `dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect))`（`DWMWA_EXTENDED_FRAME_BOUNDS = 9`）拿去阴影后的精确矩形，交给 `ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)`。若目标窗口被遮挡，改用 `user32.PrintWindow(hwnd, hdc, 2)`（`PW_RENDERFULLCONTENT`）。
 
 #### 方案 B：纯 PowerShell 兜底（零 Python 依赖）
@@ -114,6 +117,7 @@ ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).save(r"C:\path\regio
 ### 后处理速查（双端通用）
 
 利用 skill 环境的 Pillow，可直接在一条命令内完成：
+
 - 查尺寸：`Image.open(p).size`
 - 裁剪：`img.crop((x, y, x + w, y + h))`
 - 缩放减体积（如 4K 截屏用于视觉自检）：`img.thumbnail((1920, 1920))`

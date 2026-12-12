@@ -2,7 +2,6 @@
 name: anti-ai-vibes
 description: "Human-facing prose, prompt, and code-style correction before drafting or during revision. Use when writing or polishing academic text, code/comments, documentation/README, system prompts/tool descriptions, persona/agent instructions, Git commit messages, pull requests, issues, reviews, or GitHub replies; triggers include 去 AI 味、反 AI 感、说人话、润色、人类文风、自然表达, humanize, AI slop, AI-sounding, rewrite naturally. Preserve facts and technical meaning; not for detector evasion claims."
 ---
-
 ## Anti-AI Vibes
 
 ### Core constraints

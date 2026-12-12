@@ -35,14 +35,14 @@ Pi cancellation stops active requests and response streams and removes incomplet
 
 Project settings override global settings. Legacy `webFetch*` aliases remain supported.
 
-| Setting | Default | Description |
-|---|---:|---|
-| `smartFetchVerboseByDefault` | `false` | Compatibility `verbose` flag default |
-| `smartFetchDefaultMaxChars` | `50000` | Default `maxChars` limit |
-| `smartFetchDefaultTimeoutMs` | `15000` | Default request timeout in milliseconds |
-| `smartFetchDefaultBrowser` | `chrome_145` | Default browser fingerprint profile |
-| `smartFetchDefaultOs` | `windows` | Default OS fingerprint profile |
-| `smartFetchDefaultRemoveImages` | `false` | Strip image references by default |
-| `smartFetchDefaultIncludeReplies` | `extractors` | Include replies/comments (`"extractors"`, `true`, or `false`) |
-| `smartFetchDefaultBatchConcurrency` | `8` | Default bounded concurrency for `smart_batch_fetch` |
-| `smartFetchTempDir` | `<tmpdir>/smart-fetch-pi` | Base directory for downloaded attachments/binaries |
+| Setting                               |                     Default | Description                                                         |
+| ------------------------------------- | --------------------------: | ------------------------------------------------------------------- |
+| `smartFetchVerboseByDefault`        |                   `false` | Compatibility `verbose` flag default                              |
+| `smartFetchDefaultMaxChars`         |                   `50000` | Default `maxChars` limit                                          |
+| `smartFetchDefaultTimeoutMs`        |                   `15000` | Default request timeout in milliseconds                             |
+| `smartFetchDefaultBrowser`          |              `chrome_145` | Default browser fingerprint profile                                 |
+| `smartFetchDefaultOs`               |                 `windows` | Default OS fingerprint profile                                      |
+| `smartFetchDefaultRemoveImages`     |                   `false` | Strip image references by default                                   |
+| `smartFetchDefaultIncludeReplies`   |              `extractors` | Include replies/comments (`"extractors"`, `true`, or `false`) |
+| `smartFetchDefaultBatchConcurrency` |                       `8` | Default bounded concurrency for `smart_batch_fetch`               |
+| `smartFetchTempDir`                 | `<tmpdir>/smart-fetch-pi` | Base directory for downloaded attachments/binaries                  |

@@ -37,16 +37,16 @@ git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents ext
 
 ## 目录结构
 
-| 文件 | 职责 |
-| --- | --- |
-| `index.ts` | Pi 扩展主入口：会话生命周期、快照采集钩子、`session_before_compact` 编排、公共导出与 `COMPACT_CACHE_SELFTEST` 触发。 |
-| `config.ts` | 用户可改配置（`NATIVE_SUMMARY_MODEL`、`NATIVE_SUMMARY_EFFORT`）与预算、TTL、目录、折叠/召回常量。 |
-| `shared.ts` | 共享 TypeScript 类型定义与跨模块基础纯函数（`isRecord`、`modelKey`、`isNativeCodex`、`messageText`、`mergeFiles`、`fileSection`、`stripFileSections` 等）。 |
-| `replay.ts` | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。 |
-| `summary.ts` | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。 |
-| `fold.ts` | 增量上下文折叠核心算法（`foldableTurns` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
-| `recall.ts` | 原始分支记录格式化（`formatRecalledEntry`）、码点安全分页（`paginateText`）与 `recall_context` 工具。 |
-| `selftest.ts` | 完整自检套件，由 `COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts` 触发，也可直接运行。 |
+| 文件            | 职责                                                                                                                                                                                                                                                                              |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `index.ts`    | Pi 扩展主入口：会话生命周期、快照采集钩子、`session_before_compact` 编排、公共导出与 `COMPACT_CACHE_SELFTEST` 触发。                                                                                                                                                          |
+| `config.ts`   | 用户可改配置（`NATIVE_SUMMARY_MODEL`、`NATIVE_SUMMARY_EFFORT`）与预算、TTL、目录、折叠/召回常量。                                                                                                                                                                             |
+| `shared.ts`   | 共享 TypeScript 类型定义与跨模块基础纯函数（`isRecord`、`modelKey`、`isNativeCodex`、`messageText`、`mergeFiles`、`fileSection`、`stripFileSections` 等）。                                                                                                         |
+| `replay.ts`   | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。                                                                     |
+| `summary.ts`  | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。                            |
+| `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
+| `recall.ts`   | 原始分支记录格式化（`formatRecalledEntry`）、码点安全分页（`paginateText`）与 `recall_context` 工具。                                                                                                                                                                       |
+| `selftest.ts` | 完整自检套件，由 `COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts` 触发，也可直接运行。                                                                                                                                                                          |
 
 ## 增量上下文折叠
 
@@ -61,7 +61,7 @@ git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents ext
 `/fold` 仅在空闲时执行：先本地检查是否存在可折叠旧回合（无候选时直接提示，不发起模型请求），存在候选时通过 `sendUserMessage` 发送精简折叠指令，引导模型先调 `context_status` 再一次性批量调用 `fold_context`。日常工具提示保持低频成批原则，避免频繁零碎折叠破坏 KV 前缀缓存。
 
 | 工具 | 作用 |
-| --- | --- |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表、受保护的最近 4 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`），以及按时间从早到晚排列的可折叠候选回合（含 `startId`、`endId`、摘录与 token 估算）。 |
 | `fold_context` | 串行执行（`executionMode: "sequential"`）。校验 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息、工具结果的总投影字符数，无净节省时不提交）。`core` 作为简短线索留在活跃窗口中，`body` 保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项）。 |
 | `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要；仅传 `name` 时读取提要正文；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
@@ -137,13 +137,13 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 
 ### TTL 猜测
 
-| 类别 | TTL 猜测 |
-| --- | --- |
-| 本地地址、provider 名含 local，或量化模型名 | 1h |
-| `model.promptCache` 声明的 short / long | 声明值 |
-| DeepSeek | 3d |
-| Anthropic API 或 Claude 模型名 | short 为 5m，`PI_CACHE_RETENTION=long` 为 1h |
-| 其他 | 15m |
+| 类别                                        | TTL 猜测                                       |
+| ------------------------------------------- | ---------------------------------------------- |
+| 本地地址、provider 名含 local，或量化模型名 | 1h                                             |
+| `model.promptCache` 声明的 short / long   | 声明值                                         |
+| DeepSeek                                    | 3d                                             |
+| Anthropic API 或 Claude 模型名              | short 为 5m，`PI_CACHE_RETENTION=long` 为 1h |
+| 其他                                        | 15m                                            |
 
 TTL 大于 5m 时减去 5m 作为门限。以上均为启发式门限，实际命中以返回 usage 为准。
 

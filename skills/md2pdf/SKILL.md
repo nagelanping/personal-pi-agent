@@ -3,7 +3,6 @@ name: md2pdf
 description: "Convert Markdown to PDF with math, images, tables and syntax highlighting. Use when the user wants a .md turned into a PDF, asks to export Markdown as PDF, needs LaTeX formulas in a printable document, or says '转 PDF、导出 PDF、渲染 md、打印成 pdf'. Two engine: pandoc + chromium (default, styles are controlled by CSS) and pandoc + typst (small footprint, built-in pagination)."
 disable-model-invocation: true
 ---
-
 ## md2pdf
 
 Markdown 转 PDF。脚本位于 `~/.pi/agent/skills/md2pdf/bin/md2pdf`，已软链到 `~/.local/bin/md2pdf`。
@@ -21,16 +20,16 @@ md2pdf --katex-dir ~/katex/dist <DOC>.md    # 指定 KaTeX 目录，仅对 chrom
 
 ### 双引擎
 
-| 差异     | chromium（默认）                                                      | typst                                                     |
-| -------- | --------------------------------------------------------------------- | --------------------------------------------------------- |
+| 差异     | chromium（默认）                                                          | typst                                                       |
+| -------- | ------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | 链路     | pandoc → HTML（KaTeX 渲染公式）→ `chromium --headless --print-to-pdf` | `pandoc --pdf-engine=typst`                               |
-| 样式     | 全部在 `style.css`：标题色条、表头底色、代码块底纹、图片圆角          | 全部在 `typst-header.typ`：标题层级、代码块底纹、中文图注 |
-| 排版观感 | 符合人类阅读与打印习惯                                                | 朴素，但结构完整                                          |
-| 页码     | 需 `--page-numbers`，由 pypdf 叠加居中页号                            | 原生，居中                                                |
-| 公式     | 系统 KaTeX，找不到时依次退到 MathJax、MathML                          | typst 原生数学                                            |
-| 体积     | 大：整套 CJK 字体嵌入                                                 | 小：字体子集化                                            |
-| 表格     | 宽 100%，单元格自动换行                                               | 列宽由 pandoc 生成的 `auto` 决定，长标识会折成多行        |
-| 适用     | 交付物、表格多，或需要改样式                                          | 长文档、在意体积，或只需要页码                            |
+| 样式     | 全部在 `style.css`：标题色条、表头底色、代码块底纹、图片圆角            | 全部在 `typst-header.typ`：标题层级、代码块底纹、中文图注 |
+| 排版观感 | 符合人类阅读与打印习惯                                                    | 朴素，但结构完整                                            |
+| 页码     | 需 `--page-numbers`，由 pypdf 叠加居中页号                              | 原生，居中                                                  |
+| 公式     | 系统 KaTeX，找不到时依次退到 MathJax、MathML                              | typst 原生数学                                              |
+| 体积     | 大：整套 CJK 字体嵌入                                                     | 小：字体子集化                                              |
+| 表格     | 宽 100%，单元格自动换行                                                   | 列宽由 pandoc 生成的 `auto` 决定，长标识会折成多行        |
+| 适用     | 交付物、表格多，或需要改样式                                              | 长文档、在意体积，或只需要页码                              |
 
 ### 资源与定制
 

@@ -4,7 +4,6 @@ description: >-
   使用 uv tool 管理的 Microsoft MarkItDown，将 PDF、DOCX、PPTX、XLSX/XLS、HTML、EPUB、CSV、ZIP 等文件提取为 Markdown，适配 Linux Bash 和 Windows PowerShell。适用于“转 Markdown / 转 md”、文档批量文本提取、为 LLM 准备文档内容，以及 MarkItDown 安装与排错。只提取内容，不负责编辑原文档、保真排版、生成 Office 文件或默认执行 OCR。
 compatibility: Linux (Bash) or Windows (PowerShell), uv, and a Python version supported by MarkItDown; format-specific extras required.
 ---
-
 ## MarkItDown
 
 将文件内容转换成 Markdown，保留可提取的标题、列表、表格和链接。默认使用本地文件和内置转换器，不启用云服务或第三方插件。
@@ -26,8 +25,8 @@ markitdown --help
 
 找不到命令时，先检查 PATH：
 
-| 检查               | Linux Bash              | Windows PowerShell       |
-| ------------------ | ----------------------- | ------------------------ |
+| 检查               | Linux Bash                | Windows PowerShell         |
+| ------------------ | ------------------------- | -------------------------- |
 | 定位命令           | `command -v markitdown` | `Get-Command markitdown` |
 | 工具可执行文件目录 | `uv tool dir --bin`     | `uv tool dir --bin`      |
 | 工具环境目录       | `uv tool dir`           | `uv tool dir`            |
@@ -135,8 +134,8 @@ Windows 优先传文件路径，并用 `-o` 保存输出。`Get-Content file.pdf
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 文本型 PDF              | 可提取文本，但多栏阅读顺序、公式和复杂表格可能失真；要求保真时改用专门流程。                                                                                                                                               |
 | 扫描 PDF、截图、图片    | 普通 CLI 缺少完整 OCR 流程。0.1.8 图片转换默认仅尝试元数据，图像描述需另配 LLM。遇到扫描件或图片中的文字，使用 OCR skill/工具，或经允许配置云服务；输出为空时也应检查原图。                                                |
-| Word、PowerPoint、Excel | 用于内容提取；版式、图表、公式语义、批注和嵌入对象可能丢失或改变。编辑原文档应使用对应 Office skill，旧版 `.doc`/`.ppt` 需另选转换工具。                                                                                   |
-| 音频                    | 0.1.8 内置转录调用 Google 识别服务，会发送音频；先取得联网和数据外发许可。MP3 解码可能依赖 PATH 中的 FFmpeg，`all` 不会安装它。                                                                                            |
+| Word、PowerPoint、Excel | 用于内容提取；版式、图表、公式语义、批注和嵌入对象可能丢失或改变。编辑原文档应使用对应 Office skill，旧版 `.doc`/`.ppt` 需另选转换工具。                                                                               |
+| 音频                    | 0.1.8 内置转录调用 Google 识别服务，会发送音频；先取得联网和数据外发许可。MP3 解码可能依赖 PATH 中的 FFmpeg，`all` 不会安装它。                                                                                          |
 | 图片/音频元数据         | 元数据提取可能依赖外部 ExifTool；缺少该工具时，相关字段可能为空。普通文档转换无需为此安装它。                                                                                                                              |
 | YouTube                 | 需要网络、相应 extra 和可获取的字幕。字幕缺失或访问受限时，报告具体原因。                                                                                                                                                  |
 | HTML                    | 提取静态内容，页面 JavaScript 不会执行。动态网页优先使用网页提取工具。                                                                                                                                                     |

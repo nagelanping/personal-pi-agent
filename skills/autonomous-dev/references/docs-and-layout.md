@@ -35,30 +35,30 @@
 
 #### 2.1 三档配置
 
-| 档位 | 适用场景 | 必备文档 |
-| --- | --- | --- |
-| **最小档** | 单脚本、工具库、短期原型 | `README.md`、根 `AGENTS.md`、根 `HANDOFF.md` |
-| **标准档** | 常规业务应用、跨多会话迭代 | `README.md`、根 `AGENTS.md`、`dev-docs/HANDOFF.md`、`dev-docs/DECISIONS.md`、`dev-docs/logs/<YYYY>-W<WW>.md`（L1/L2 另加 `REQUIREMENTS.md`） |
-| **完整档** | 中大型系统、多模块、多代理协作 | 标准档 + `dev-docs/WORKFLOW.md` + `dev-docs/architecture/` + `.agent/scratch/` + `archive/` |
+| 档位             | 适用场景                       | 必备文档                                                                                                                                                 |
+| ---------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **最小档** | 单脚本、工具库、短期原型       | `README.md`、根 `AGENTS.md`、根 `HANDOFF.md`                                                                                                       |
+| **标准档** | 常规业务应用、跨多会话迭代     | `README.md`、根 `AGENTS.md`、`dev-docs/HANDOFF.md`、`dev-docs/DECISIONS.md`、`dev-docs/logs/<YYYY>-W<WW>.md`（L1/L2 另加 `REQUIREMENTS.md`） |
+| **完整档** | 中大型系统、多模块、多代理协作 | 标准档 + `dev-docs/WORKFLOW.md` + `dev-docs/architecture/` + `.agent/scratch/` + `archive/`                                                      |
 
 > 档位升级（如最小档升至标准档）时，将根目录 `HANDOFF.md` 迁移至 `dev-docs/HANDOFF.md` 并同步更新根 `AGENTS.md` 文档地图，不保留双份。
 
 #### 2.2 默认路径与 Git 边界表
 
-| 默认路径 | 读者 | 核心职责 | 默认 Git 归属 | 维护方式 |
-| --- | --- | --- | --- | --- |
-| `README.md` | 人类 | 项目简介、一键启动方式、对外用法 | 入库 | 重写 |
-| `REQUIREMENTS.md`（L1/L2 可选） | 人类 + agent | 非技术语言描述目标、核心场景、验收示例与不做范围 | 入库 | 重写 |
-| 根 `AGENTS.md` | agent（常驻） | 长期约束、精确命令、预授权记录、唯一权威实现、模块归属与陷阱 | 入库 | 重写（约 100–200 行） |
-| 子目录 `AGENTS.md`（可选） | agent（按需） | Monorepo 或复杂子系统的局部命令与不变量 | 入库 | 重写 |
-| `dev-docs/WORKFLOW.md` | agent | 恢复、批次、验证矩阵、提交归档与文档分工规程 | 按团队约定 | 重写 |
-| `dev-docs/architecture/` | agent（按需） | 索引 `README.md` + 子域文档（不变量、恢复协议、实测事实表） | 按团队约定 | 重写 |
-| `dev-docs/HANDOFF.md`（最小档放根目录） | agent | 未结缺陷、待验证项、进行中任务断点、已知行为边界 | 单人默认入库；多人按需忽略 | 更新未结项；结案归档 |
-| `dev-docs/DECISIONS.md` | 人类 + agent | 待人类拍板的价值决策 + 已自主落地的技术决策简记 | 单人默认入库；多人按需忽略 | 重写；定案后清理 |
-| `dev-docs/logs/<YYYY>-W<WW>.md` | 人类 + agent | 按 ISO 周分卷的开发日志 | 单人默认入库；多人按需忽略 | 仅顶部追加 |
-| `.agent/scratch/<YYYY-MM-DD>_<主题>/` | 当前任务 agent | 任务草稿、调研笔记、临时验证脚本与子代理报告（宿主已有约定则沿用） | `.gitignore` | 结案沉淀后整目录归档 |
-| `archive/<YYYY-MM-DD>_<主题>/` | 历史追溯 | 退役文档、审查原件、已结束 `scratch/`、待删文件（`_deleted/`） | `.gitignore` | 只移入不修改；现行文档不链接 |
-| `PAPERCUTS.md` | 人类 + agent | 未获授权或暂无法修复的环境/工具/配置摩擦（不记 agent 自身错误） | `.gitignore` | 临时记录，解决后删除 |
+| 默认路径                                  | 读者           | 核心职责                                                           | 默认 Git 归属              | 维护方式                     |
+| ----------------------------------------- | -------------- | ------------------------------------------------------------------ | -------------------------- | ---------------------------- |
+| `README.md`                             | 人类           | 项目简介、一键启动方式、对外用法                                   | 入库                       | 重写                         |
+| `REQUIREMENTS.md`（L1/L2 可选）         | 人类 + agent   | 非技术语言描述目标、核心场景、验收示例与不做范围                   | 入库                       | 重写                         |
+| 根 `AGENTS.md`                          | agent（常驻）  | 长期约束、精确命令、预授权记录、唯一权威实现、模块归属与陷阱       | 入库                       | 重写（约 100–200 行）       |
+| 子目录 `AGENTS.md`（可选）              | agent（按需）  | Monorepo 或复杂子系统的局部命令与不变量                            | 入库                       | 重写                         |
+| `dev-docs/WORKFLOW.md`                  | agent          | 恢复、批次、验证矩阵、提交归档与文档分工规程                       | 按团队约定                 | 重写                         |
+| `dev-docs/architecture/`                | agent（按需）  | 索引 `README.md` + 子域文档（不变量、恢复协议、实测事实表）      | 按团队约定                 | 重写                         |
+| `dev-docs/HANDOFF.md`（最小档放根目录） | agent          | 未结缺陷、待验证项、进行中任务断点、已知行为边界                   | 单人默认入库；多人按需忽略 | 更新未结项；结案归档         |
+| `dev-docs/DECISIONS.md`                 | 人类 + agent   | 待人类拍板的价值决策 + 已自主落地的技术决策简记                    | 单人默认入库；多人按需忽略 | 重写；定案后清理             |
+| `dev-docs/logs/<YYYY>-W<WW>.md`         | 人类 + agent   | 按 ISO 周分卷的开发日志                                            | 单人默认入库；多人按需忽略 | 仅顶部追加                   |
+| `.agent/scratch/<YYYY-MM-DD>_<主题>/`   | 当前任务 agent | 任务草稿、调研笔记、临时验证脚本与子代理报告（宿主已有约定则沿用） | `.gitignore`             | 结案沉淀后整目录归档         |
+| `archive/<YYYY-MM-DD>_<主题>/`          | 历史追溯       | 退役文档、审查原件、已结束 `scratch/`、待删文件（`_deleted/`） | `.gitignore`             | 只移入不修改；现行文档不链接 |
+| `PAPERCUTS.md`                          | 人类 + agent   | 未获授权或暂无法修复的环境/工具/配置摩擦（不记 agent 自身错误）    | `.gitignore`             | 临时记录，解决后删除         |
 
 > 单人或个人项目默认将 `HANDOFF.md`、`DECISIONS.md` 与周日志纳入 git，确保换设备、换宿主或重新 clone 时交接状态不丢失；多人协作仓库或含私有信息时可整体忽略 `dev-docs/`（L1/L2 场景可在入库的 `REQUIREMENTS.md` 中保留简短“当前进度”段落作为最低限度持久状态）。具体归属须在 `WORKFLOW.md` 或根 `AGENTS.md` 中写明。
 
