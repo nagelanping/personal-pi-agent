@@ -995,24 +995,31 @@ test("remote compaction failure only permits Pi fallback with a readable prior s
   assert.match(notifications.at(-1), /Pi compaction will run/);
 });
 
-test("ordinary request replay fails closed only when there is no readable summary", async (t) => {
+test("opaque checkpoints block once per entry and preserve late results on retry", async (t) => {
   const { handlers, ctx, branch, payload, notifications } = await nativeCompactionFixture(t);
   const { assertCompactionReplayAllowed } = await importCodexModule("compaction/request-guard.ts");
   const request = { payload };
   branch[0].summary = "[OpenAI native compaction checkpoint]";
   const wrongEndpoint = { ...ctx, model: { ...ctx.model, baseUrl: "https://other.example" } };
   const mismatch = await handlers.get("before_provider_request")(request, wrongEndpoint);
-  assert.throws(() => assertCompactionReplayAllowed({ ...mismatch }), /Request blocked.*mismatch/);
+  assert.throws(() => assertCompactionReplayAllowed({ ...mismatch }), /Request blocked.*mismatch.*可以继续发送.*全新对话/);
   assert.equal(JSON.stringify(mismatch), JSON.stringify(payload));
+  const result = { role: "user", content: [{ type: "input_text", text: "Late subagent result" }] };
+  payload.input.push(result);
+  const retry = await handlers.get("before_provider_request")(request, ctx) ?? payload;
+  assertCompactionReplayAllowed(retry);
+  assert.deepEqual(retry.input.at(-1), result);
+  assert.equal(await handlers.get("before_provider_request")(request, wrongEndpoint), undefined);
+  branch.push({ ...branch[0], id: "next", parentId: "cmp", firstKeptEntryId: "next" });
   const historyMismatch = await handlers.get("before_provider_request")(request, ctx);
   assert.throws(() => assertCompactionReplayAllowed(historyMismatch), /expected-pi-replay-mismatch/);
 
-  branch[0].summary = "Test summary";
+  branch.at(-1).summary = "Test summary";
   assert.equal(await handlers.get("before_provider_request")(request, wrongEndpoint), undefined);
   assert.match(notifications.at(-1), /Using the readable summary/);
 });
 
-test("recovery requests fail closed on invalid checkpoints and allow valid replay", async (t) => {
+test("recovery blocks once per window and retries replay after repair", async (t) => {
   const { handlers, ctx, branch, checkpoint, payload } = await nativeCompactionFixture(t);
   const { assertCompactionReplayAllowed } = await importCodexModule("compaction/request-guard.ts");
   const key = Symbol.for("pi-context/window/v1");
@@ -1034,8 +1041,11 @@ test("recovery requests fail closed on invalid checkpoints and allow valid repla
   };
   const blocked = await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx);
   assert.throws(() => assertCompactionReplayAllowed(blocked), /Request blocked: recovery window checkpoint/);
+  assert.equal(await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx), undefined);
   assert.equal(await handlers.get("before_provider_request")({ payload }, ctx), undefined);
 
+  window.id = "next-window";
+  recoveryPayload.input[0].content[0].text = `Current window: ${window.id}`;
   window.providerCheckpoint = JSON.stringify(branch[0].details);
   const wrongEndpoint = { ...ctx, model: { ...ctx.model, baseUrl: "https://other.example" } };
   const mismatch = await handlers.get("before_provider_request")({ payload: recoveryPayload }, wrongEndpoint);

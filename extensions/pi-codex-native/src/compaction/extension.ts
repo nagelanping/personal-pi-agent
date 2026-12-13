@@ -42,16 +42,25 @@ import {
 
 const reportedReplayFailures = new Map<string, Set<string>>();
 
-function reportReplayFailureOnce(ctx: ExtensionContext, failureKey: string, message: string): void {
+function firstReplayFailure(ctx: ExtensionContext, failureKey: string): boolean {
 	const sessionId = ctx.sessionManager.getSessionId();
 	let seen = reportedReplayFailures.get(sessionId);
-	if (seen?.has(failureKey)) return;
+	if (seen?.has(failureKey)) return false;
 	if (!seen) {
 		seen = new Set<string>();
 		reportedReplayFailures.set(sessionId, seen);
 	}
 	seen.add(failureKey);
-	notify(ctx, message, "warning");
+	return true;
+}
+
+function blockLostCheckpoint(ctx: ExtensionContext, payload: Record<string, unknown>, key: string, reason: string) {
+	if (!firstReplayFailure(ctx, key)) return undefined;
+	return blockCompactionReplay(
+		payload,
+		`Request blocked: ${reason} 本次请求已停止。可以继续发送，无需回滚。` +
+			"若压缩点仍不可用，模型将看不到已压缩的历史，接近全新对话。压缩后的消息和子代理结果会保留，请补充必要背景。",
+	);
 }
 
 function clearReportedReplayFailures(sessionId: string): void {
@@ -378,17 +387,20 @@ async function handleBeforeProviderRequest(
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			return blockCompactionReplay(payload, `Request blocked: recovery window checkpoint could not be replayed (${message}).`);
+			return blockLostCheckpoint(ctx, payload, `window:${window.id}`, `recovery window checkpoint could not be replayed (${message}).`);
 		}
 	}
 	const branch = ctx.sessionManager.getBranch();
 	const latest = resolveLatestNativeCompactionEntry(branch);
 	const failed = (reason: string) => {
 		const message = `Remote compaction checkpoint could not be replayed (${reason}).`;
-		if (requiresNativeReplay(latest)) {
-			return blockCompactionReplay(payload, `Request blocked: ${message} Restore the checkpoint or rebuild a readable summary.`);
+		const entry = latest.ok ? latest.entry : latest.latestCompaction;
+		if (entry && requiresNativeReplay(latest)) {
+			return blockLostCheckpoint(ctx, payload, `checkpoint:${entry.id}`, message);
 		}
-		if (latest.ok) reportReplayFailureOnce(ctx, `${latest.entry.id}:${reason}`, `${message} Using the readable summary.`);
+		if (latest.ok && firstReplayFailure(ctx, `summary:${latest.entry.id}:${reason}`)) {
+			notify(ctx, `${message} Using the readable summary.`, "warning");
+		}
 		return undefined;
 	};
 	if (!latest.ok) return failed(latest.reason);
