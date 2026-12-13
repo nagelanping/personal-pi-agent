@@ -1,146 +1,97 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { codexCompatibility } from "./compatibility.ts";
-import {
-	type CodexNativeSettings,
-	DEFAULT_CODEX_NATIVE_SETTINGS,
-	getCodexNativeSettings,
-} from "./settings.ts";
+import { type CodexNativeSettings, getCodexNativeSettings } from "./settings.ts";
 
-const FAST_SERVICE_TIER = "priority";
 const FAST_MODE_ENTRY_TYPE = "pi-codex-native/fast-mode/v1";
+const tiers = { fast: "priority", ultrafast: "ultrafast" } as const;
+type Speed = keyof typeof tiers;
+type Mode = Speed | "off";
+const labels = { fast: "Fast", ultrafast: "Ultra Fast", off: "Standard" };
 
-type State = { enabled: boolean };
-type ModelServiceTier = "standard" | "priority";
-type ModelWithServiceTier = NonNullable<ExtensionContext["model"]> & { serviceTier?: ModelServiceTier };
-// type-boundary: Pi exposes provider payloads without a type; isRecord narrows the payload before mutation.
-type UntrustedProviderValue = unknown;
-type Payload = Record<string, UntrustedProviderValue>;
-
-function isRecord(value: UntrustedProviderValue): value is Payload {
+function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function eligible(ctx: ExtensionContext): boolean {
-	return codexCompatibility(ctx.model)?.features.fastMode === true;
+function roleMode(ctx: ExtensionContext): Speed | undefined {
+	const model = ctx.model;
+	if (!model || !("serviceTier" in model)) return undefined;
+	if (model.serviceTier === "ultrafast") return "ultrafast";
+	return model.serviceTier === "priority" || model.serviceTier === "fast" ? "fast" : undefined;
 }
 
-function fastModeEnabled(ctx: ExtensionContext, state: State): boolean {
-	const serviceTier = (ctx.model as ModelWithServiceTier | undefined)?.serviceTier;
-	return state.enabled || serviceTier === "priority";
-}
-
-function updateStatus(ctx: ExtensionContext, enabled: boolean): void {
-	if (!ctx.hasUI) return;
-	ctx.ui.setStatus("codex-native-fast", enabled && eligible(ctx) ? "fast" : undefined);
-}
-
-function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" = "info"): void {
-	if (!ctx.hasUI) return;
-	ctx.ui.notify(message, level);
-}
-
-function restoreFastModeFromBranch(ctx: ExtensionContext): boolean | undefined {
-	let restored: boolean | undefined;
+function restoreMode(ctx: ExtensionContext): Mode | undefined {
+	let mode: Mode | undefined;
 	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type !== "custom" || entry.customType !== FAST_MODE_ENTRY_TYPE) continue;
-		if (entry.data && typeof entry.data === "object" && "enabled" in entry.data && typeof entry.data.enabled === "boolean") {
-			restored = entry.data.enabled;
-		}
+		if (entry.type !== "custom" || entry.customType !== FAST_MODE_ENTRY_TYPE || !isRecord(entry.data)) continue;
+		const { mode: saved, enabled } = entry.data;
+		if (saved === "fast" || saved === "ultrafast" || saved === "off") mode = saved;
+		else if (typeof enabled === "boolean") mode = enabled ? "fast" : "off";
 	}
-	return restored;
+	return mode;
 }
 
 export default function registerFastMode(
 	pi: ExtensionAPI,
 	getSettings: () => CodexNativeSettings = getCodexNativeSettings,
-): {
-	toggle(ctx: ExtensionContext): void;
-	setEnabled(ctx: ExtensionContext, enabled: boolean): void;
-	getStatus(ctx: ExtensionContext): { eligible: boolean; enabled: boolean; forcedByRole: boolean };
-	settingsChanged(settings: Readonly<CodexNativeSettings>): void;
-	dispose(): void;
-} {
-	const states = new WeakMap<object, State>();
+) {
+	const selections = new WeakMap<object, Mode | undefined>();
 	let currentContext: ExtensionContext | undefined;
-	let defaultEnabled = DEFAULT_CODEX_NATIVE_SETTINGS.fastModeDefault;
+	let defaultEnabled = getSettings().fastModeDefault;
 
-	function stateFor(ctx: ExtensionContext): State {
-		const key = ctx.sessionManager as object;
-		let state = states.get(key);
-		if (!state) {
-			state = { enabled: restoreFastModeFromBranch(ctx) ?? defaultEnabled };
-			states.set(key, state);
-		}
-		return state;
+	function refresh(ctx: ExtensionContext): Mode | undefined {
+		currentContext = ctx;
+		const key = ctx.sessionManager;
+		if (!selections.has(key)) selections.set(key, restoreMode(ctx));
+		const mode = codexCompatibility(ctx.model)?.features.fastMode
+			? roleMode(ctx) ?? selections.get(key) ?? (defaultEnabled ? "fast" : "off")
+			: undefined;
+		if (ctx.hasUI) ctx.ui.setStatus("codex-native-fast", mode === "off" ? undefined : mode);
+		return mode;
 	}
 
-	function setEnabled(ctx: ExtensionContext, nextEnabled: boolean): void {
-		currentContext = ctx;
-		if (!eligible(ctx)) {
-			notify(ctx, "Fast mode is not supported by the active model", "warning");
+	function command(ctx: ExtensionContext, speed: Speed, args: string): void {
+		const current = refresh(ctx);
+		if (!current) {
+			ctx.ui.notify("Fast mode is not supported by the active model", "warning");
 			return;
 		}
-		const state = stateFor(ctx);
-		state.enabled = nextEnabled;
-		pi.appendEntry(FAST_MODE_ENTRY_TYPE, { enabled: nextEnabled });
-		const effective = fastModeEnabled(ctx, state);
-		updateStatus(ctx, effective);
-		notify(
-			ctx,
-			state.enabled
-				? "Fast mode enabled (active on next request)"
-				: effective
-					? "Fast mode remains enabled by the active role"
-					: "Fast mode disabled (active on next request)",
-			"info",
-		);
-	}
-
-	function toggle(ctx: ExtensionContext): void {
-		const state = stateFor(ctx);
-		setEnabled(ctx, !state.enabled);
-	}
-
-	function getStatus(ctx: ExtensionContext): { eligible: boolean; enabled: boolean; forcedByRole: boolean } {
-		const state = stateFor(ctx);
-		const forcedByRole = (ctx.model as ModelWithServiceTier | undefined)?.serviceTier === "priority";
-		return {
-			eligible: eligible(ctx),
-			enabled: state.enabled || forcedByRole,
-			forcedByRole,
-		};
+		const arg = args.trim().toLowerCase();
+		if (arg === "status" || roleMode(ctx)) {
+			ctx.ui.notify(`Codex speed: ${labels[current]}${roleMode(ctx) ? " (active role)" : ""}`, "info");
+			return;
+		}
+		let next: Mode;
+		if (!arg || arg === "toggle") next = current === speed ? "off" : speed;
+		else if (["on", "true", "1"].includes(arg)) next = speed;
+		else if (["off", "false", "0"].includes(arg)) next = "off";
+		else if (arg === "fast") next = "fast";
+		else if (["ultra", "ultrafast", "ultra fast", "ultra-fast"].includes(arg)) next = "ultrafast";
+		else {
+			ctx.ui.notify(`Usage: /${speed} [on|off|fast|ultrafast|toggle|status]`, "warning");
+			return;
+		}
+		if (selections.get(ctx.sessionManager) !== next) {
+			pi.appendEntry(FAST_MODE_ENTRY_TYPE, { mode: next, enabled: next !== "off" });
+			selections.set(ctx.sessionManager, next);
+			refresh(ctx);
+		}
+		ctx.ui.notify(`Codex speed: ${labels[next]} (next request)`, "info");
 	}
 
 	function syncFromSession(ctx: ExtensionContext): void {
-		currentContext = ctx;
 		defaultEnabled = getSettings().fastModeDefault;
-		const restored = restoreFastModeFromBranch(ctx);
-		const state = { enabled: restored ?? defaultEnabled };
-		states.set(ctx.sessionManager as object, state);
-		updateStatus(ctx, fastModeEnabled(ctx, state));
+		selections.delete(ctx.sessionManager);
+		refresh(ctx);
 	}
 
-	pi.on("session_start", (_event, ctx) => {
-		syncFromSession(ctx);
-	});
-	pi.on("session_tree", (_event, ctx) => {
-		syncFromSession(ctx);
-	});
-	pi.on("model_select", (_event, ctx) => {
-		currentContext = ctx;
-		const state = stateFor(ctx);
-		updateStatus(ctx, fastModeEnabled(ctx, state));
-	});
+	pi.on("session_start", (_event, ctx) => syncFromSession(ctx));
+	pi.on("session_tree", (_event, ctx) => syncFromSession(ctx));
+	pi.on("model_select", (_event, ctx) => { refresh(ctx); });
 	pi.on("before_provider_request", (event, ctx) => {
-		currentContext = ctx;
-		const state = stateFor(ctx);
-		const enabled = fastModeEnabled(ctx, state);
-		updateStatus(ctx, enabled);
-		if (!eligible(ctx) || !isRecord(event.payload)) return undefined;
-		if (enabled) {
-			return { ...event.payload, service_tier: FAST_SERVICE_TIER };
-		}
-		if (event.payload.service_tier === FAST_SERVICE_TIER) {
+		const mode = refresh(ctx);
+		if (!mode || !isRecord(event.payload)) return undefined;
+		if (mode !== "off") return { ...event.payload, service_tier: tiers[mode] };
+		if (event.payload.service_tier === tiers.fast || event.payload.service_tier === tiers.ultrafast) {
 			const { service_tier: _removed, ...rest } = event.payload;
 			return rest;
 		}
@@ -148,20 +99,15 @@ export default function registerFastMode(
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (currentContext?.sessionManager === ctx.sessionManager) currentContext = undefined;
-		states.delete(ctx.sessionManager as object);
+		selections.delete(ctx.sessionManager);
 	});
 	return {
-		toggle,
-		setEnabled,
-		getStatus,
-		settingsChanged(settings) {
-			const changed = settings.fastModeDefault !== defaultEnabled;
+		command,
+		settingsChanged(settings: Readonly<CodexNativeSettings>) {
+			if (settings.fastModeDefault === defaultEnabled) return;
 			defaultEnabled = settings.fastModeDefault;
-			if (!changed || !currentContext) return;
-			const state = stateFor(currentContext);
-			state.enabled = defaultEnabled;
-			updateStatus(currentContext, fastModeEnabled(currentContext, state));
+			if (currentContext) refresh(currentContext);
 		},
-		dispose() {},
+		dispose() { currentContext = undefined; },
 	};
 }

@@ -330,7 +330,7 @@ export function createCodexTransportStream<TApi extends Api>(
 			const websocketRequestId = effectiveOptions?.sessionId || createCodexRequestId();
 			const routing = resolveCodexRequestRouting({
 				model: body.model,
-				fast: runtimeConfig?.openai?.fast === true || body.service_tier === "priority",
+				fast: runtimeConfig?.openai?.fast === true || body.service_tier === "priority" || body.service_tier === "ultrafast",
 				serviceTier: body.service_tier,
 				normalOriginator: "pi",
 			});

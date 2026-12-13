@@ -431,7 +431,7 @@ test("/codex fast switches service_tier and footer status live across model chan
     const fastCompletions = codexCmd.getArgumentCompletions?.("fast ") ?? [];
     assert.deepEqual(
       fastCompletions.map((c) => c.label),
-      ["on", "off", "toggle", "status"],
+      ["on", "off", "toggle", "status", "fast", "ultrafast"],
     );
 
     const statusByKey = new Map();
@@ -546,6 +546,30 @@ test("/codex fast switches service_tier and footer status live across model chan
     assert.equal(statusByKey.get("codex-native-fast"), "fast");
     const reenabledPayload = await callHandlers("before_provider_request", { payload: { model: "gpt-5.4" } }, codexCtx);
     assert.equal(reenabledPayload?.service_tier, "priority");
+
+    const fast = ext.commands.get("fast");
+    const ultra = ext.commands.get("ultrafast");
+    const request = (tier) => callHandlers("before_provider_request",
+      { payload: { model: codexModel.id, service_tier: tier } }, codexCtx);
+    await ultra.handler("", codexCtx);
+    await callHandlers("session_tree", {}, codexCtx);
+    assert.equal(statusByKey.get("codex-native-fast"), "ultrafast");
+    assert.equal((await request("priority")).service_tier, "ultrafast");
+    const count = appendedEntries.length;
+    await fast.handler("status", codexCtx);
+    await ultra.handler("on", codexCtx);
+    await ultra.handler("", { ...baseCtx, model: localModel });
+    assert.equal(appendedEntries.length, count);
+    await fast.handler("", codexCtx);
+    assert.equal((await request("ultrafast")).service_tier, "priority");
+    await codexCmd.handler("fast ultra fast", codexCtx);
+    assert.equal((await request("priority")).service_tier, "ultrafast");
+    await ultra.handler("", codexCtx);
+    assert.equal(statusByKey.get("codex-native-fast"), undefined);
+    assert.equal("service_tier" in (await request("ultrafast")), false);
+    appendedEntries.push({ type: "custom", customType: "pi-codex-native/fast-mode/v1", data: { enabled: true } });
+    await callHandlers("session_tree", {}, codexCtx);
+    assert.equal((await request("ultrafast")).service_tier, "priority");
 
     await callHandlers("session_shutdown", { reason: "quit" }, codexCtx);
   } finally {

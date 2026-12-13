@@ -125,7 +125,7 @@ export interface CachedWebSocketRequestBodyResult {
 	decision: WebSocketContinuationDecision;
 }
 
-export type ServiceTier = "auto" | "default" | "flex" | "priority";
+export type ServiceTier = "auto" | "default" | "flex" | "priority" | "ultrafast";
 export type ProviderEnv = Record<string, string>;
 export type CodexProviderStreamOptions = SimpleStreamOptions & {
 	serviceTier?: ServiceTier | undefined;

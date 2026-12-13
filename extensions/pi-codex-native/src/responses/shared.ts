@@ -16,7 +16,7 @@ type ResponseInput = Record<string, unknown>[];
 type ResponseInputItem = Record<string, unknown>;
 type ResponseToolSearchOutputItemParam = Record<string, unknown>;
 type OpenAITool = Record<string, unknown>;
-type ServiceTier = "auto" | "default" | "flex" | "priority";
+import type { ServiceTier } from "../provider/types.ts";
 
 import {
 	getGrammarToolInput,

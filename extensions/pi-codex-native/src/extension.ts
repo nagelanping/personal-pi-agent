@@ -107,9 +107,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	registerTextVerbosity(pi);
 	const lifecycle = registerCodexNativeLifecycle(pi, runtime, diagnostics);
 	registerCodexSettingsCommand(pi, {
-		toggleFastMode: (ctx) => fastMode.toggle(ctx),
-		setFastMode: (ctx, enabled) => fastMode.setEnabled(ctx, enabled),
-		getFastModeStatus: (ctx) => fastMode.getStatus(ctx),
+		fastMode: fastMode.command,
 		cycleContextWindow: (ctx) => contextWindow.cycle(ctx),
 		setContextWindowPreset: (ctx, preset) => contextWindow.setPreset(ctx, preset),
 		openQuota: (ctx) => quota.open(ctx),

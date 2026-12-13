@@ -22,16 +22,14 @@ import {
 } from "./settings.ts";
 
 export interface CodexCommandActions {
-	toggleFastMode(ctx: ExtensionContext): void;
-	setFastMode(ctx: ExtensionContext, enabled: boolean): void;
-	getFastModeStatus(ctx: ExtensionContext): { eligible: boolean; enabled: boolean; forcedByRole: boolean };
+	fastMode(ctx: ExtensionContext, speed: "fast" | "ultrafast", args: string): void;
 	cycleContextWindow(ctx: ExtensionContext): Promise<void>;
 	setContextWindowPreset(ctx: ExtensionContext, preset: ContextWindowPreset): Promise<void>;
 	openQuota(ctx: ExtensionContext): Promise<void>;
 }
 
-const SUBCOMMANDS = ["get", "reset", "fast", "context", "usage", "help"] as const;
-const FAST_MODES = ["on", "off", "toggle", "status"] as const;
+const SUBCOMMANDS = ["get", "reset", "fast", "ultrafast", "context", "usage", "help"] as const;
+const FAST_MODES = ["on", "off", "toggle", "status", "fast", "ultrafast"] as const;
 
 function restoreSessionSettingsFromBranch(ctx: ExtensionContext): void {
 	const sessionId = ctx.sessionManager.getSessionId();
@@ -197,7 +195,7 @@ function formatHelp(): string {
 		"  /codex <key> <value>         Set a setting (persisted to pi-codex-native.json)",
 		"  /codex get [key]             Show current setting(s)",
 		"  /codex reset [key]           Reset one or all settings to defaults",
-		"  /codex fast [on|off|status]  Toggle, set, or inspect Fast mode immediately",
+		"  /fast or /ultrafast [on|off|status]  Toggle or inspect speed (also /codex fast or /codex ultrafast)",
 		"  /codex context [preset]      Cycle or set context window (smart|balanced|enhanced|large|max)",
 		"  /codex usage                 Open Codex usage and reset credits",
 	].join("\n");
@@ -214,6 +212,17 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 		clearSessionSettings(ctx.sessionManager.getSessionId());
 	});
 
+	for (const speed of ["fast", "ultrafast"] as const) {
+		pi.registerCommand(speed, {
+			description: `Toggle Codex ${speed === "fast" ? "Fast" : "Ultra Fast"} mode`,
+			getArgumentCompletions(prefix) {
+				return FAST_MODES.filter((m) => m.startsWith(prefix.trim())).map((m) => ({ value: m, label: m }));
+			},
+			async handler(args, ctx) {
+				actions.fastMode(ctx, speed, args);
+			},
+		});
+	}
 	pi.registerCommand("codex", {
 		description: "Configure pi-codex-native settings, fast mode, context window, and usage",
 		getArgumentCompletions(argumentPrefix: string) {
@@ -238,9 +247,9 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 			const first = parts[0] ?? "";
 			const valuePrefix = trailingSpace ? "" : (parts[1] ?? "");
 
-			if (first === "fast") {
+			if (first === "fast" || first === "ultrafast") {
 				return FAST_MODES.filter((m) => m.startsWith(valuePrefix)).map((m) => ({
-					value: `fast ${m}`,
+					value: `${first} ${m}`,
 					label: m,
 				}));
 			}
@@ -298,33 +307,8 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 				return;
 			}
 
-			if (head === "fast") {
-				const arg = rest[0]?.toLowerCase();
-				if (!arg || arg === "toggle") {
-					actions.toggleFastMode(ctx);
-					return;
-				}
-				if (arg === "on" || arg === "true" || arg === "1") {
-					actions.setFastMode(ctx, true);
-					return;
-				}
-				if (arg === "off" || arg === "false" || arg === "0") {
-					actions.setFastMode(ctx, false);
-					return;
-				}
-				if (arg === "status") {
-					const status = actions.getFastModeStatus(ctx);
-					const label = !status.eligible
-						? "Fast mode: unsupported by active model"
-						: status.enabled
-							? status.forcedByRole
-								? "Fast mode: on (active role)"
-								: "Fast mode: on"
-							: "Fast mode: off";
-					ctx.ui.notify(label, "info");
-					return;
-				}
-				ctx.ui.notify(`Invalid /codex fast option "${rest[0]}". Allowed: on, off, toggle, status.`, "warning");
+			if (head === "fast" || head === "ultrafast") {
+				actions.fastMode(ctx, head, rest.join(" "));
 				return;
 			}
 

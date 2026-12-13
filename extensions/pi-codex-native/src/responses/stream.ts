@@ -8,7 +8,7 @@ import type { OpenAIResponsesStreamOptions } from "./shared.ts";
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 type JsonObject = { [key: string]: JsonValue };
-type ResponseServiceTier = "auto" | "default" | "flex" | "priority";
+import type { ServiceTier as ResponseServiceTier } from "../provider/types.ts";
 type CustomToolCallItem = {
 	type: "custom_tool_call";
 	id?: string;

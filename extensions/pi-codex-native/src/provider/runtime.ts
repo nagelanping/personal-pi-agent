@@ -285,7 +285,7 @@ export class CodexProviderRuntime {
 		const accountId = extractAccountId(auth.apiKey);
 		const routing = resolveCodexRequestRouting({
 			model: input.model.id,
-			fast: serviceTier === "priority",
+			fast: serviceTier === "priority" || serviceTier === "ultrafast",
 			serviceTier,
 			normalOriginator: "pi",
 		});

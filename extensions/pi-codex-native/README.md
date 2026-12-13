@@ -8,6 +8,12 @@ A clean checkout does not include `node_modules`. Run `npm install --omit=dev --
 
 Keep `assets/persistent-mode.md` and `assets/persistent-mode-astra.md` with the extension. The `@luan.sh/pi-libtui` package supplies the `native-revision` file used to locate or build the native tool.
 
+## Switch Codex speed
+
+Run `/fast` for Fast (`priority`) or `/ultrafast` for Ultra Fast (`ultrafast`). Repeat the same command to return to standard speed, or run the other command to switch tiers. `/fast status` shows the selection. `/fast off` clears either tier.
+
+The `/codex fast` and `/codex ultrafast` commands use the same branch-specific selection. Changes apply to the next request. The footer shows the requested tier. Availability and charges depend on the model and account.
+
 ## `web__run` on Windows
 
 `web__run` needs a standalone `web-run.exe`, which the JavaScript dependencies do not include. To use an existing build, set `PI_CODEX_WEB_RUN_BIN` to its full path before starting Pi. Cargo is not needed to run that executable.
