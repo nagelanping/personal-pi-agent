@@ -1,87 +1,37 @@
 ## Git and GitHub Prompt
 
-Apply the always-on rules in `SKILL.md` first. Read this file completely for commit messages, pull requests, issues, review comments, discussions, and maintainer replies.
-
-### Execution order
-
-1. Read the staged or supplied diff, observed behavior, verification output, and repository templates.
-2. Freeze issue references, breaking-change markers, commands, measured results, compatibility facts, and explicit decisions.
-3. Apply the existing Git and GitHub workflow below.
-4. Apply the upstream Voice guidance below.
-5. Compare every claim with the diff or supplied evidence. Remove claims that were not verified.
+Apply the always-on rules in `SKILL.md` first. Use this file for commit messages, pull requests, issues, review comments, discussions, and maintainer replies. Follow the repository's commit, issue, and PR templates when present.
 
 ### Protected content
 
-Do not claim a fix, test result, benchmark, compatibility guarantee, cause, consensus, or delivery date without evidence or authority. Keep facts, inference, and unknowns separate.
+- Do not claim a fix, test result, benchmark, compatibility guarantee, root cause, consensus, or delivery timeline without evidence or authority.
+- Preserve issue references, breaking-change markers, commands, measured results, and explicit decisions.
+- Keep confirmed facts, inferences, and unknowns separate.
 
-### Domain workflow
-
-Follow the repository's commit, issue, and PR templates when present.
+### Domain rules
 
 #### Commit messages
 
-##### Draft mode
-
-State the change in the subject using the repository's established tense and format, adding the component name when it helps retrieval. In the body, explain why the change was needed, what behavior changed, and any migration or compatibility effect; omit the body when the subject is sufficient.
-Describe the actual diff without claiming tests, fixes, performance gains, or compatibility that were not verified. Do not add generated signatures, promotional language, or a file-by-file narration unless required.
-
-##### Revision mode
-
-Compare the message with the staged or supplied diff, preserving issue references and breaking-change markers.
-Remove vague subjects such as `update code`, `improve system`, and `various fixes`. Split unrelated claims in the message rather than presenting an unrelated diff as one coherent change.
+- State the actual change in the subject using the repository's tense and format (include the component name when it aids retrieval). Replace vague subjects (`update code`, `improve system`, `various fixes`) with the specific behavior change.
+- Use the body only when needed to explain why the change was required, what behavior changed, and any migration or compatibility impact.
+- Match the staged or supplied diff exactly: split unrelated changes rather than framing them as one coherent change, and omit generated signatures, promotional phrasing, or file-by-file narration unless required.
 
 #### Pull requests
 
-##### Draft mode
-
-Use only the sections that carry information:
-
-1. concise title describing the behavior change;
-2. context or problem;
-3. exact change;
-4. verification performed and its result;
-5. risk, compatibility, rollout, or follow-up only when applicable.
-
-Prefer `Tested: <command/result>` over “thoroughly tested.” If not tested, say so directly with the reason.
-
-##### Revision mode
-
-Remove restatements of the title, inflated impact, exhaustive file tours, and boilerplate checklists with no evidence. Keep decisions, trade-offs, known limits, screenshots, benchmarks, migration steps, and reproducible checks.
-Ensure the title and summary match the final diff rather than the initial plan.
+- Include only sections that carry information: (1) concise title stating the behavior change, (2) context or problem, (3) exact change, (4) verification performed and its result (`Tested: <command/result>`, or state directly if untested and why), and (5) risk, compatibility, rollout, or follow-up only when applicable.
+- Keep title and summary aligned with the final diff rather than the initial plan. Strip title restatements, inflated impact, exhaustive file tours, and empty checklists while preserving decisions, trade-offs, known limits, benchmarks, and migration steps.
 
 #### Issues, reviews, and discussions
 
-Lead with the observed behavior or requested decision. Separate reproduction, expected result, actual result, environment, and impact when those fields exist.
-Distinguish confirmed facts from inference, and write `原因未查明。` when investigation has not established a cause. Quote the relevant code or error rather than characterizing the author or intent.
+- **Issues**: Lead with observed behavior or the requested decision. Separate reproduction, expected result, actual result, environment, and impact. Quote relevant code or errors rather than characterizing author intent; write `原因未查明。` when the cause is unconfirmed.
+- **Reviews**: State the location, consequence, and a concrete fix or question without praise padding or rhetorical questions.
+- **Maintainer replies**: Answer directly—state acceptance, rejection, missing information, or next action without canned gratitude or unauthorized timeline promises.
 
-In review comments, state the location, consequence, and a concrete fix or question without praise padding or rhetorical questions.
-In maintainer replies, answer the request directly, stating acceptance, rejection, missing information, or the next action without canned gratitude. Do not promise timelines or future work without authority.
+### Corporate and process jargon
 
-#### Examples
-
-Weak commit subject:
-
-`Improve robustness and streamline configuration handling`
-
-Direct commit subject:
-
-`Reject config files without a port`
-
-Weak review comment:
-
-`Could we perhaps consider a more robust approach here?`
-
-Direct review comment:
-
-`This catch block discards the parse error, so callers receive an empty config. Return the error or wrap it with the file path.`
-
-#### Corporate and process jargon
-
-Prohibited by default in commit messages, PRs, issues, and maintainer replies:
+Prohibited by default in commits, PRs, issues, and replies:
 
 `leverage`, `utilize`, `initiate`, `finalize`, `remediate`, `facilitate`, `operationalize`, `institutionalize`, `streamline`, `synergy`, `seamless`, `holistic`, `actionable`, `proactive`, `paradigm`, `bandwidth`, `value-add`, `deliverable`, `workstream`, `touchpoint`, `buy-in`, `circle back`, `touch base`, `drill down`, `deep dive`, `moving forward`, `best practice`, `playbook`, `low-hanging fruit`, `win-win`, `move the needle`, `boil the ocean`, `raise the bar`, `push the envelope`, `hit the ground running`, `think outside the box`
-
-Common replacements:
 
 | Trigger             | Prefer when accurate                 |
 | ------------------- | ------------------------------------ |
@@ -98,44 +48,15 @@ Common replacements:
 | deliverable         | report, file, draft, result          |
 | best practice       | name the rule or supporting evidence |
 
-#### Final check
+### Examples
 
-- The text matches the diff or observed behavior.
-- Verification claims name the check and result.
-- Facts, inferences, and unknowns are separate.
-- The requested action is explicit.
-- No filler, praise padding, generated signature, or unsupported promise remains.
+- **Commit subject** — Weak: "Improve robustness and streamline configuration handling" → Direct: "Reject config files without a port"
+- **PR verification** — Weak: "Thoroughly tested and should work seamlessly across environments." → Direct: "Tested: `npm test` (128 passed). Windows was not tested."
+- **Review comment** — Weak: "Could we perhaps consider a more robust approach here?" → Direct: "This catch block discards the parse error, returning an empty config. Return the error or wrap it with the file path."
+- **Issue / reply** — Weak: "Thanks for bringing this to our attention! We will definitely look into this ASAP." → Direct: "Please provide the full error and `tool --version` output. No maintainer is assigned yet."
 
----
+### Final check
 
-### Upstream Voice Guidance
-
-Write each message in plain words and short sentences because a human reader will rely on it. Do not use the prohibited words or AI-tell phrases from `SKILL.md` or this file; replace any match with the simplest accurate term.
-
----
-
-### Additional before-and-after examples
-
-Weak PR verification:
-
-> This change has been thoroughly tested and should work seamlessly across environments.
-
-Direct PR verification:
-
-> Tested: `npm test` (128 tests passed). Windows was not tested.
-
-Weak issue report:
-
-> The new release is completely broken and probably has a race condition.
-
-Direct issue report:
-
-> Version 2.4 exits with code 1 when two uploads start concurrently. Reproduction steps are below. 原因未查明。
-
-Weak maintainer reply:
-
-> Thanks for bringing this to our attention! We will definitely look into this as soon as possible.
-
-Direct maintainer reply:
-
-> Please provide the full error and the output of `tool --version`. No maintainer is assigned yet.
+- Every claim matches the diff, verification output, or observed behavior.
+- Verification names the exact command and result; facts, inferences, and unknowns stay separate.
+- Requested actions or decisions are explicit, with no praise padding, generated signatures, or unsupported promises.
