@@ -7,9 +7,16 @@ Apply the always-on rules in `SKILL.md` first. Use this file for READMEs, API do
 - Do not alter commands, options, paths, defaults, version bounds, links, API behavior, side effects, permissions, recovery steps, or known limitations to make prose smoother.
 - Verify names, commands, defaults, and examples against the repository. If a required fact is missing, mark it unknown or ask—never invent plausible defaults or behavior.
 
+### Author, audience, and document lifecycle
+
+- **Author & audience**: Write as the project author or maintainer addressing the intended reader (user, integrator, contributor)—never as an LLM/agent narrating what it generated or changed. Let reader needs (evaluating, installing, running, troubleshooting) determine structure and depth.
+- **Separate formal docs from process logs**: Keep formal documentation (README, guides, architecture, API docs) focused on current behavior and usage. Do not mix in development diaries, troubleshooting trails, test-count deltas, or fix narratives; those belong in commits, PRs, changelogs, or handoff notes.
+- **Substantive Rewrite & pruning**: When updating non-log documentation, rewrite affected sections in place and delete obsolete content so the document stays a coherent description of the current state. Do not append patch-like `Previously` / `Update` / `Note` / `此前` / `更新` / `补充` blocks.
+- **No hollow disclaimers**: Remove generic disclaimers and self-defensive hedging that add no actionable boundary; state concrete prerequisites, limits, and failure modes directly.
+
 ### Structure and prose
 
-- Open with what the project or component does, adding target users and scope only when they affect usage. Put the shortest working path (prerequisites, install, minimal runnable example, expected result) before background or feature tours.
+- Open with what the project or component does, and for public-facing READMEs, clearly convey why a reader should choose it over alternatives (its concrete advantages and differentiating design). Put the shortest working path (prerequisites, install, minimal runnable example, expected result) right after the value summary, before deep background.
 - Organize headings around reader tasks or stable concepts rather than generic labels like `Overview`. Ensure each section answers a distinct question without repeating the same points across intro, feature list, and conclusion.
 - Place prerequisites, limits, side effects, required permissions, destructive-action warnings, and recovery steps immediately before the relevant command.
 - Keep one representative, runnable example aligned with the current API rather than near-duplicates.
@@ -18,13 +25,15 @@ Apply the always-on rules in `SKILL.md` first. Use this file for READMEs, API do
 - State unresolved root causes explicitly (`原因未查明。`) and list confirmed symptoms separately instead of guessing.
 - Avoid conversational openers (`Welcome to…`, `Let's dive in`, `This comprehensive guide…`), empty adjectives, decorative emojis, and unmaintained badges.
 
-### Promotional claims
+### Value framing vs. hollow hype
 
-Prohibited by default unless backed by a defined comparison and evidence:
+Public-facing READMEs and project intros may highlight concrete advantages and practical appeal (for example, zero runtime overhead, native OS APIs, no BIOS flashing required, single-binary deployment) so readers immediately see why the project is worth choosing.
 
-`state-of-the-art`, `cutting-edge`, `game-changing`, `groundbreaking`, `revolutionary`, `transformative`, `innovative`, `pioneering`, `world-class`, `best-in-class`, `industry-leading`, `market-leading`, `enterprise-grade`, `production-ready`, `mission-critical`, `future-proof`, `unparalleled`, `unmatched`, `unrivaled`, `powerful`, `seamless`, `effortless`, `frictionless`, `bulletproof`, `rock-solid`, `battle-tested`, `comprehensive`, `robust`, `significant impact`, `dramatically`, `exponential`, `redefining`, `revolutionizing`, `unleashing`, `unlocking`, `empowering`
+Avoid hollow AI buzzwords that make vague claims without concrete basis:
 
-Replace value judgments with the tested property and its bound; if no measurement exists, delete the claim.
+`state-of-the-art`, `cutting-edge`, `game-changing`, `groundbreaking`, `revolutionary`, `transformative`, `innovative`, `pioneering`, `world-class`, `best-in-class`, `industry-leading`, `market-leading`, `enterprise-grade`, `mission-critical`, `future-proof`, `unparalleled`, `unmatched`, `unrivaled`, `seamless`, `effortless`, `frictionless`, `bulletproof`, `rock-solid`, `battle-tested`, `significant impact`, `dramatically`, `exponential`, `redefining`, `revolutionizing`, `unleashing`, `unlocking`, `empowering`
+
+Anchor persuasive points in real design choices, tradeoffs, or observed behavior instead of generic superlatives.
 
 ### Examples
 
@@ -36,7 +45,9 @@ Replace value judgments with the tested property and its bound; if no measuremen
 
 ### Final check
 
+- Written from the project author's perspective for the target reader, with no agent/assistant framing or hollow disclaimers.
 - A new reader reaches the first working command without wading through marketing or background.
-- Commands, paths, defaults, and examples match the current repository, with no guessed facts.
+- Commands, paths, defaults, and examples match the current repository, with no guessed facts or stale content.
+- Process history and fix narratives are kept out of formal documentation; updated sections reflect the current state cleanly.
 - Warnings and prerequisites appear before risky actions.
-- Claims describe verified behavior and bounds rather than product value.
+- Claims and highlights are grounded in real design advantages or verified behavior rather than hollow buzzwords.

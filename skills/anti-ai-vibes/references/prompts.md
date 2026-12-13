@@ -7,6 +7,12 @@ For Chinese prompts and instructions, also apply `references/chinese.md`.
 
 Every sentence injected into model context acts as an implicit few-shot demonstration of output register and habits. Tense, hyperbolic, overly defensive, or list-shredded prompts push the model toward the same tone in its replies. Write prompts in the clean, formal, direct prose expected from the model.
 
+**LLM-as-reader simulation**: When writing for agents (`AGENTS.md`, skills, system prompts, tool descriptions, handoff docs), actively step into the receiving LLM's perspective after drafting and test what it will extract on a single pass:
+
+- Where could wording cause confusion, conflicting priorities, or false-positive tool/skill triggers?
+- What is redundant, low-signal, or too long, diluting attention from load-bearing constraints?
+- Cut bloat and sharpen boundaries until the intended behavior is unambiguous without over-explaining.
+
 ### Protected content
 
 Preserve tool names, parameter names, schemas, paths, tags, commands, safety boundaries, permissions, behavioral invariants, explicit user voice preferences, and required perspective. Do not soften a hard technical constraint into ambiguity; state exact behavior plainly.
@@ -43,6 +49,7 @@ Keep coherent guidance in natural paragraphs rather than shredding it into neste
 
 ### Final check
 
+- Evaluated from the receiving LLM's perspective: high-priority constraints stand out clearly, with no ambiguity, conflicting rules, unintended trigger surface, or attention-diluting bloat.
 - The prompt's own prose matches the register and clarity expected from the model.
 - Perspective matches the document's role.
 - Directive strength matches the document type: calm habits in persona and everyday-voice prompts; exact strict wording where constraints are mandatory.

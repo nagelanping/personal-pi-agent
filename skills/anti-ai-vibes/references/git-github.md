@@ -1,6 +1,6 @@
 ## Git and GitHub Prompt
 
-Apply the always-on rules in `SKILL.md` first. Use this file for commit messages, pull requests, issues, review comments, discussions, and maintainer replies. Follow the repository's commit, issue, and PR templates when present.
+Apply the always-on rules in `SKILL.md` first. Use this file for commit messages, pull requests, issues, review comments, discussions, and maintainer replies. Adopt the real contributor or maintainer stance addressing reviewers, teammates, or users—direct, poised, and free of assistant-style narration or apologetic disclaimers. Follow the repository's commit, issue, and PR templates when present.
 
 ### Protected content
 
