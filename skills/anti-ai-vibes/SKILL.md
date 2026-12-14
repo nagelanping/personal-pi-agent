@@ -1,8 +1,10 @@
 ---
 name: anti-ai-vibes
-description: "Polish human-facing prose and technical writing before drafting or during revision. Use when writing or polishing READMEs/docs, Git commits, PRs, issues, academic text, or system prompts/agent instructions, or when the user asks to humanize, polish, or remove AI-sounding phrasing/AI slop (去 AI 味、反 AI 感、说人话、润色、人类文风、自然表达, rewrite naturally). Do NOT trigger for routine coding, implementation, debugging, refactoring, or ordinary code edits unless the user explicitly asks to clean up AI slop or polish comments/code style. Preserves facts and technical meaning; not for detector evasion claims."
+description: "Remove AI-sounding phrasing, clichés, and structural tics (AI slop) from human-facing Chinese or English prose. Trigger when the user asks to humanize, polish, or de-AI text (去 AI 味、反 AI 感、说人话、润色、人类文风、自然表达, rewrite naturally), or when revising public/long-form prose that must read naturally (papers, academic text, public READMEs/docs, release notes, PR/issue write-ups). Do NOT trigger for routine coding, implementation, debugging, refactoring, or ordinary edits to internal/agent instruction files (AGENTS.md, GEMINI.md, SKILL.md, tool specs) unless explicitly asked to clean up AI slop or polish wording/comments. Preserves facts and technical meaning; not for detector evasion claims."
 ---
 ## Anti-AI Vibes
+
+Focus on eliminating recognizable AI tone, filler, and mechanical prose habits while keeping facts and technical meaning intact. (General documentation structure, author–reader stance, and Substantive Rewrite are handled by `AGENTS.md`.)
 
 ### Core constraints
 
@@ -14,17 +16,12 @@ description: "Polish human-facing prose and technical writing before drafting or
 ### Execution
 
 1. Identify Draft mode vs. Revision mode; follow any user-supplied style guide, template, or repo convention before domain defaults.
-2. Apply the core screen below, then read each matching domain file under `references/` (combine files when an artifact spans domains).
-3. Run the final check against the source before returning.
-
-- **Author–reader stance**: Write in the real author's voice for the specific reader (researcher → advisor/reviewer, maintainer → user, engineer → teammate, architect → LLM/agent), never as an assistant narrating or auditing a task. Calibrate persuasion to the genre: public intros (such as GitHub READMEs) should clearly show what the project is, what it solves, and why to choose it using concrete, fact-backed advantages rather than dry understatement or hollow hype.
-- **Draft mode**: Lead with the result, claim, action, or question. Keep wording self-evident (explicit actor, action, scope, condition, logical relation), use one consistent term per concept, and let content and reader needs determine paragraph length, headings, and lists.
-- **Revision mode**: Freeze protected content (numbers, citations, quotes, qualifiers, technical terms, code, links, user decisions). Rewrite only defective passages and preserve clear text unless structural defects or mixed register require a broader rewrite. Return revised text directly unless a change log is requested.
-- **Formal docs & Substantive Rewrite**: Keep formal documentation (README, guides, architecture/API docs) separate from process logs (debugging trails, fix history, test-count deltas). When updating non-log docs, rewrite affected sections in place and remove obsolete content so the file describes the current state as a whole, rather than appending `此前`/`更新`/`补充` patch blocks.
+2. Apply the language and structural screen below, then read each matching domain file under `references/` (combine files when a text spans domains).
+3. In Revision mode, freeze protected content (numbers, citations, quotes, qualifiers, technical terms, code, links, user decisions). Rewrite only AI-sounding or defective passages, keep clear text intact, and return revised text directly unless a change log is requested.
 
 ### Always-on language screen
 
-Apply to all human-facing prose. Keep a matched phrase only when it is a standard discipline term, literal rather than figurative, quoted/required wording, or the most precise phrasing available. Domain-specific word lists live in `references/*.md`.
+Apply to human-facing prose. Keep a matched phrase only when it is a standard discipline term, literal rather than figurative, quoted/required wording, or the most precise phrasing available. Domain-specific word lists live in `references/*.md`.
 
 #### Phrase and pattern groups
 
@@ -60,13 +57,11 @@ Read each matching prompt under `references/`:
 - source code, tests, identifiers, inline comments, docstrings, code review (only when explicitly asked to clean up AI slop or polish code/comments) → `references/code.md`
 - README, API docs, guides, changelogs, release notes, architecture or project documentation → `references/docs-readme.md`
 - commit message, PR title/body, issue, review comment, discussion, maintainer reply → `references/git-github.md`
-- system prompt, tool description, agent/persona instructions, memory or style examples → `references/prompts.md`
+- system prompt, tool description, agent/persona instructions, memory or style examples (only when explicitly asked to polish/de-AI wording) → `references/prompts.md`
 - any Chinese human-facing prose → `references/chinese.md` (combine with the domain prompt)
 
 ### Final check
 
-- **Reader-side audit**: Step into the actual reader's shoes (human reader or receiving LLM/agent) and check what they extract on a single pass. Cut or clarify anything confusing, misleading, or long enough to dilute attention from key points.
-- The first useful sentence appears immediately; no meta-commentary predicts what the text will do.
-- Every sentence is self-evident in context, every transition names a real relation, and every qualifier/limit matches the source evidence without stacked disclaimers.
+- No empty framing, filler transitions, forced triads, or repeated binary-contrast tics remain.
 - No new factual content was introduced and no protected fact, number, citation, or uncertainty was altered.
-- Stop once defects are fixed; do not over-rewrite clear passages.
+- Stop once AI-sounding defects are fixed; do not over-rewrite clear passages.
