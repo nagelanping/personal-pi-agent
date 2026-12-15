@@ -84,12 +84,9 @@ git commit 默认使用声明式提交，说明内容保持自明性。
 - Qwen4-35B-A3B 本地模型。
   适合：简单琐碎小任务（low/high），作为请求测试 LLM（low）。
   缺点：A3B 小模型。占用一定系统资源。
-- ~~gpt-6.2-sol 价格中等偏低。~~ 使用 gpt-6.3-astra。
-  适合：
-  缺点：
 - gpt-6.3-astra 价格中等。
   适合：通用任务、编程、审查修复（low/medium），深度 debug、统筹编排（medium/high），架构规划、跨领域工作（high）。
-  缺点：文档写作相对一般，不必要的防御性冗余。
+  缺点：不必要的防御性冗余。
 - deepseek-flash 价格较高。
   适合：Computer Use、红队操作和对抗视角的代码修复（low/high）。
   缺点：性价比低，文档写作相对一般，flash 级别幻觉率一般。

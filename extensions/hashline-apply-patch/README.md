@@ -16,7 +16,7 @@
 - 在 Pi 用户目录安装 `pi-hashline-edit-pro`（`pi install npm:pi-hashline-edit-pro`），确保没有其他扩展注册同名 `apply_patch`。
 - Pi 自动发现 `~/.pi/agent/extensions/hashline-apply-patch/index.ts`；若在 `~/.pi/agent/settings.json` 显式列出扩展路径，指向 `./extensions/hashline-apply-patch/index.ts`（或 `./extensions/hashline-apply-patch`）。
 - 执行 `/reload`。工具标签为 `Hashline Apply Patch`。
-- 默认不启用。扩展仅在 `openai-responses` / `openai-codex-responses` 的 `gpt-*` 模型下启用工具，并要求 `read` 已激活且声明 hashline 的结构化行结果。即使手动启用 `apply_patch`，缺少可调用的 hashline `read` 时也会在写入前拒绝补丁。
+- 默认不启用。扩展仅在 `openai-responses` / `openai-codex-responses` 下、模型 id 的家族段以 `gpt` 或 `deepseek` 开头（位于 id 开头或 `/` 之后，不区分大小写）时启用工具；`GPTQ` 和 `qwen-distill-deepseek` 这类名称不会启用，并要求 `read` 已激活且声明 hashline 的结构化行结果。即使手动启用 `apply_patch`，缺少可调用的 hashline `read` 时也会在写入前拒绝补丁。
 
 提交普通文件文本，不要复制工具输出前缀：
 

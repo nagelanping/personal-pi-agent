@@ -144,6 +144,34 @@ test("Codex activation and model switching", async () => {
   });
   expect(h.pi.getActiveTools()).toContain("apply_patch");
   await h.event("model_select", {
+    model: { provider: "deepseek", api: "openai-responses", id: "deepseek-chat" },
+  });
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
+  await h.event("model_select", {
+    model: { provider: "deepseek", api: "anthropic-messages", id: "deepseek-chat" },
+  });
+  expect(h.pi.getActiveTools()).not.toContain("apply_patch");
+  await h.event("model_select", {
+    model: { api: "openai-responses", id: "openai/gpt-test" },
+  });
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
+  await h.event("model_select", {
+    model: { provider: "Local", api: "openai-responses", id: "Qwen-72B-GPTQ" },
+  });
+  expect(h.pi.getActiveTools()).not.toContain("apply_patch");
+  await h.event("model_select", {
+    model: { provider: "Local", api: "openai-responses", id: "org/qwen-distill-deepseek-32b" },
+  });
+  expect(h.pi.getActiveTools()).not.toContain("apply_patch");
+  await h.event("model_select", {
+    model: { provider: "Local", api: "openai-responses", id: "jesdga/DeepSeek-V4.1-Flash" },
+  });
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
+  await h.event("model_select", {
+    model: { provider: "openai-codex", api: "openai-codex-responses", id: "GPT-6.3-Astra" },
+  });
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
+  await h.event("model_select", {
     model: { api: "anthropic-messages", id: "claude-test" },
   });
   expect(h.pi.getActiveTools()).not.toContain("apply_patch");

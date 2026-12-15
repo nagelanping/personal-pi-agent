@@ -71,7 +71,7 @@ export default function hashlineApplyPatch(pi: ExtensionAPI): void {
       model !== undefined &&
       (model.api === "openai-responses" ||
         model.api === "openai-codex-responses") &&
-      /^(?:openai\/)?gpt-/.test(model.id) &&
+      /(?:^|\/)(?:gpt|deepseek)(?:$|[^a-z0-9])/i.test(model.id) &&
       active.includes("read") &&
       hasHashlineRead(pi.getAllTools());
     if (eligible && !active.includes(name))
