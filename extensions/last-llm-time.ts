@@ -17,7 +17,7 @@ function formatStatus(timestampMs: number): string | undefined {
   const day = pad2(date.getDate());
   const hours = pad2(date.getHours());
   const minutes = pad2(date.getMinutes());
-  return `止于 ${month}/${day} ${hours}:${minutes}`;
+  return `止于 ${month}月${day}日 ${hours}:${minutes}`;
 }
 
 function findLastAssistantTimestamp(ctx: ExtensionContext): number | undefined {
