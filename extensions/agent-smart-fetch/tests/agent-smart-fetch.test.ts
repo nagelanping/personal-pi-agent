@@ -479,7 +479,7 @@ test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
   const { createJiti } = await import(
     pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
   );
-  const { loadPiSmartFetchSettings } = (await createExtensionJiti(createJiti).import(
+  const { loadPiSmartFetchSettings, resolvePiSmartFetchSettings } = (await createExtensionJiti(createJiti).import(
     join(EXT_DIR, "src/settings.ts"),
   )) as typeof import("../src/settings");
   const agentDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-settings-"));
@@ -500,6 +500,13 @@ test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
   const settings = await loadPiSmartFetchSettings(projectDir, agentDir);
   assert.equal(settings.verboseByDefault, true);
   assert.equal(settings.maxChars, 12000);
+  assert.equal(
+    resolvePiSmartFetchSettings(
+      { smartFetchTempDir: "~/smart-fetch-downloads" },
+      {},
+    ).tempDir,
+    join(homedir(), "smart-fetch-downloads"),
+  );
 });
 
 test("attachment downloads preserve existing files and remove interrupted downloads", async (t) => {
@@ -615,6 +622,14 @@ test("attachment downloads rename Windows device names and preserve ordinary nam
   await checkDownload(reportUrl, "_LPT1.pdf", "LPT1.pdf");
   await checkDownload("https://example.invalid/COM9.report.pdf", "_COM9.report.pdf");
   await checkDownload(reportUrl, "CONSOLE.pdf", "CONSOLE.pdf");
+  // Colons and long names must resolve identically on both path implementations.
+  await checkDownload("https://example.invalid/a:b.txt", "ab.pdf");
+  await checkDownload(reportUrl, "cd.txt", "c:d.txt");
+  await checkDownload(
+    reportUrl,
+    `${"a".repeat(100)}.pdf`,
+    `${"a".repeat(140)}.pdf`,
+  );
 });
 
 async function loadCancellationTestCore() {

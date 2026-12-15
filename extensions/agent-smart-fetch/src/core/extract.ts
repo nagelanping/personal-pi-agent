@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, parse } from "node:path";
+import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import deburr from "lodash/deburr.js";
 import { extension as mimeExtension } from "mime-types";
@@ -101,6 +101,20 @@ function isTextualContentType(contentType: string): boolean {
     normalized === "image/svg+xml"
   );
 }
+const MAX_BASE_NAME_CHARS = 100;
+const MAX_EXTENSION_CHARS = 16;
+
+function splitFilenamePart(value: string): {
+  name: string;
+  extension: string;
+} {
+  const dot = value.lastIndexOf(".");
+  if (dot <= 0) {
+    return { name: value, extension: "" };
+  }
+
+  return { name: value.slice(0, dot), extension: value.slice(dot) };
+}
 
 function sanitizeBaseName(value: string): string {
   const sanitized = deburr(value)
@@ -112,7 +126,8 @@ function sanitizeBaseName(value: string): string {
     .replace(/^\.+/, "")
     .replace(/[. -]+$/g, "");
 
-  return sanitized;
+  // Keep names well under the 255-unit component limit and Windows MAX_PATH.
+  return sanitized.slice(0, MAX_BASE_NAME_CHARS).replace(/[. -]+$/g, "");
 }
 
 function sanitizeExtension(value: string): string {
@@ -120,7 +135,8 @@ function sanitizeExtension(value: string): string {
     .replace(/^[.\s]+/, "")
     .replace(/[\\/]+/g, "")
     .replace(/[^A-Za-z0-9_-]+/g, "")
-    .toLowerCase();
+    .toLowerCase()
+    .slice(0, MAX_EXTENSION_CHARS);
 
   return raw ? `.${raw}` : "";
 }
@@ -158,10 +174,10 @@ function extractContentDispositionFilename(contentDisposition: string): {
   const sanitizedFilename = rawFilename
     .replace(/^"|"$/g, "")
     .replace(/[\\/]+/g, "-");
-  const parsed = parse(sanitizedFilename);
+  const { name, extension } = splitFilenamePart(sanitizedFilename);
   return {
-    baseName: sanitizeBaseName(parsed.name || sanitizedFilename),
-    extension: sanitizeExtension(parsed.ext),
+    baseName: sanitizeBaseName(name || sanitizedFilename),
+    extension: sanitizeExtension(extension),
   };
 }
 
@@ -178,10 +194,10 @@ function deriveUrlPathName(url: string): {
     }
 
     const decodedSegment = decodeContentDispositionFilename(lastSegment);
-    const parsedSegment = parse(decodedSegment);
+    const { name, extension } = splitFilenamePart(decodedSegment);
     return {
-      baseName: sanitizeBaseName(parsedSegment.name || decodedSegment),
-      extension: sanitizeExtension(parsedSegment.ext),
+      baseName: sanitizeBaseName(name || decodedSegment),
+      extension: sanitizeExtension(extension),
     };
   } catch {
     return {};
@@ -322,7 +338,7 @@ async function streamResponseToFile(
   try {
     let fileSize: number;
     try {
-      await file.chmod(0o600);
+      if (process.platform !== "win32") await file.chmod(0o600);
       signal?.throwIfAborted();
       const body = response.body;
       const source = body && signal
@@ -1116,7 +1132,7 @@ async function buildFileResult(
         error.code === "EEXIST"
       ) {
         const nextBaseName =
-          sanitizeBaseName(parse(fileName).name) || randomUUID();
+          sanitizeBaseName(splitFilenamePart(fileName).name) || randomUUID();
         filePath = join(tempDir, `${nextBaseName}-${attempt}${extension}`);
         attempt += 1;
         continue;

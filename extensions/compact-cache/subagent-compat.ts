@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const PACKAGE_SOURCE = "npm:@gotgenes/pi-subagents";
-const PATCHED_VERSION = "26.0.2";
-// SHA-256 of patched src/session/context.ts with LF line endings.
-const PATCHED_CONTEXT_HASH =
-  "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7";
+// Supported versions and SHA-256 of patched src/session/context.ts with LF line endings.
+const PATCHED_CONTEXTS: Record<string, string> = {
+  "26.0.2": "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7",
+  "27.0.0": "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7",
+};
 
 export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
   pi.on("session_start", () => {
@@ -41,11 +42,24 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
           continue;
         throw error;
       }
-      if (
-        manifest.name !== "@gotgenes/pi-subagents" ||
-        manifest.version !== PATCHED_VERSION
-      )
+      if (manifest.name !== "@gotgenes/pi-subagents") {
+        if (declared)
+          throw new Error(
+            `compact-cache: command ${name} declares ${PACKAGE_SOURCE} but its package is ${String(manifest.name)}.`,
+          );
         continue;
+      }
+
+      const version = manifest.version ?? "unknown";
+      const expectedHash = PATCHED_CONTEXTS[version];
+      if (!expectedHash) {
+        throw new Error(
+          `compact-cache: @gotgenes/pi-subagents ${version} is not supported. ` +
+            "Do not use inherit_context until a patch for this version is added to " +
+            "extensions/compact-cache/compat/ and compact-cache is reloaded. " +
+            "See extensions/compact-cache/README.md.",
+        );
+      }
 
       const contextFile = join(srcDir, "session", "context.ts");
       const context = readFileSync(contextFile, "utf8").replaceAll(
@@ -53,9 +67,9 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
         "\n",
       );
       const hash = createHash("sha256").update(context).digest("hex");
-      if (hash !== PATCHED_CONTEXT_HASH) {
+      if (hash !== expectedHash) {
         throw new Error(
-          `compact-cache: @gotgenes/pi-subagents ${manifest.version} context patch not detected. ` +
+          `compact-cache: @gotgenes/pi-subagents ${version} context patch not detected. ` +
             "Do not use inherit_context until the patch is applied and Pi reloaded. " +
             "See extensions/compact-cache/README.md.",
         );

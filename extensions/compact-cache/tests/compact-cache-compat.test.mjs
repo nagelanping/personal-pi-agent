@@ -358,19 +358,6 @@ test("compact-cache compatibility with Pi 1.9", async () => {
         manifest,
         JSON.stringify({ name: "@gotgenes/pi-subagents", version }),
       );
-    writeManifest("26.0.2");
-    writeFileSync(subagentContext, "unpatched context");
-    for (const source of ["npm:@gotgenes/pi-subagents", "cli"]) {
-      loaded.runtime.getCommands = () => [
-        ...extensionCommands,
-        subagentCommand(source),
-      ];
-      await start();
-      assert.match(
-        extensionErrors.pop()?.error ?? "",
-        /26\.0\.2 context patch not detected/,
-      );
-    }
     const patchedContext = readFileSync(
       join(
         agentDir,
@@ -378,28 +365,57 @@ test("compact-cache compatibility with Pi 1.9", async () => {
       ),
       "utf8",
     ).replaceAll("\r\n", "\n");
-    for (const [name, lineEnding] of [
-      ["LF", "\n"],
-      ["CRLF", "\r\n"],
-    ]) {
-      writeFileSync(
-        subagentContext,
-        patchedContext.replaceAll("\n", lineEnding),
-      );
-      await start();
-      assert.deepEqual(
-        extensionErrors,
-        [],
-        `patched source with ${name} line endings is accepted`,
-      );
+    for (const version of ["26.0.2", "27.0.0"]) {
+      writeManifest(version);
+      writeFileSync(subagentContext, "unpatched context");
+      for (const source of ["npm:@gotgenes/pi-subagents", "cli"]) {
+        loaded.runtime.getCommands = () => [
+          ...extensionCommands,
+          subagentCommand(source),
+        ];
+        await start();
+        assert.match(
+          extensionErrors.pop()?.error ?? "",
+          new RegExp(
+            `${version.replaceAll(".", "\\.")} context patch not detected`,
+          ),
+        );
+      }
+      for (const [name, lineEnding] of [
+        ["LF", "\n"],
+        ["CRLF", "\r\n"],
+      ]) {
+        writeFileSync(
+          subagentContext,
+          patchedContext.replaceAll("\n", lineEnding),
+        );
+        await start();
+        assert.deepEqual(
+          extensionErrors,
+          [],
+          `patched ${version} source with ${name} line endings is accepted`,
+        );
+      }
     }
     writeManifest("99.0.0");
-    rmSync(subagentContext);
+    await start();
+    assert.match(
+      extensionErrors.pop()?.error ?? "",
+      /99\.0\.0 is not supported/,
+    );
+    writeFileSync(
+      manifest,
+      JSON.stringify({ name: "other-package", version: "1.0.0" }),
+    );
+    loaded.runtime.getCommands = () => [
+      ...extensionCommands,
+      subagentCommand("cli"),
+    ];
     await start();
     assert.deepEqual(
       extensionErrors,
       [],
-      "other versions are not checked against the 26.0.2 patch",
+      "non-subagents CLI command is ignored",
     );
     loaded.runtime.getCommands = () => extensionCommands;
     let result = await call("session_before_compact", event(), ctx);

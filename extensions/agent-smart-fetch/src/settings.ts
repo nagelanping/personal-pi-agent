@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
@@ -142,6 +142,14 @@ function normalizePiSmartFetchSettings(input: unknown): PiSmartFetchSettings {
   };
 }
 
+function expandHomePath(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return join(homedir(), value.slice(2));
+  }
+  return value;
+}
+
 export function resolvePiSmartFetchSettings(
   globalSettings: unknown,
   projectSettings: unknown,
@@ -170,10 +178,11 @@ export function resolvePiSmartFetchSettings(
     batchConcurrency:
       project.smartFetchDefaultBatchConcurrency ??
       global.smartFetchDefaultBatchConcurrency,
-    tempDir:
+    tempDir: expandHomePath(
       project.smartFetchTempDir ??
-      global.smartFetchTempDir ??
-      join(tmpdir(), "smart-fetch-pi"),
+        global.smartFetchTempDir ??
+        join(tmpdir(), "smart-fetch-pi"),
+    ),
   };
 }
 

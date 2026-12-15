@@ -15,25 +15,25 @@ Pi 可以自动发现 `compact-cache`。同时使用 `pi-cache-optimizer` 时，
 
 ### 子代理继承
 
-本机使用 `@gotgenes/pi-subagents` 26.0.2。该版本默认从原始分支继承历史；[本地补丁](compat/pi-subagents-26.0.2.patch) 改为从 Pi 的会话投影读取用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。后台子代理通知仍作为折叠边界，避免吞掉尚未领取的结果提示。
+本机使用 `@gotgenes/pi-subagents` 27.0.0，`compact-cache` 同时支持 26.0.2 与 27.0.0。两者默认从原始分支继承历史；对应的本地补丁（[26.0.2](compat/pi-subagents-26.0.2.patch)、[27.0.0](compat/pi-subagents-27.0.0.patch)）改为从 Pi 的会话投影读取用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。后台子代理通知仍作为折叠边界，避免吞掉尚未领取的结果提示。
 
-从 `~/.pi/agent` 在未修改的 26.0.2 安装上应用补丁：
+从 `~/.pi/agent` 在未修改的对应版本安装上应用补丁：
 
 ```sh
 git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
-  extensions/compact-cache/compat/pi-subagents-26.0.2.patch
+  extensions/compact-cache/compat/pi-subagents-27.0.0.patch
 ```
 
 Windows 原生 PowerShell（使用 Git for Windows）：
 
 ```powershell
 Set-Location "$HOME\.pi\agent"
-git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents extensions/compact-cache/compat/pi-subagents-26.0.2.patch
+git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents extensions/compact-cache/compat/pi-subagents-27.0.0.patch
 ```
 
-如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。应用补丁后执行 `/reload`；重装同一版本后需重新应用。
+如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。应用补丁后执行 `/reload`；重装或升级后需重新应用对应补丁。
 
-`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents` 26.0.2（通过 `packages` 或 `-e`），`compact-cache` 会在启动时将 `context.ts` 的 CRLF 换行转为 LF 后校验 SHA-256，即使工具白名单排除了 `subagent`。未检测到补丁时，Pi 报告扩展错误并继续启动，此时应避免使用 `inherit_context`。其他版本不纳入检查，升级时须重新验证继承行为。
+`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents`（通过 `packages` 或 `-e`），`compact-cache` 会在启动时将 `context.ts` 的 CRLF 换行转为 LF 后校验 SHA-256，即使工具白名单排除了 `subagent`。未检测到补丁时，Pi 报告扩展错误并继续启动，此时应避免使用 `inherit_context`。对于不在支持列表中的版本，`compact-cache` 同样报错并拒绝静默放行；新增支持版本时须同步添加补丁与校验哈希。
 
 ## 目录结构
 
@@ -172,7 +172,7 @@ native 保留两次尝试：
 
 每次压缩的成功或失败信息写入 `~/.pi/agent/compact-cache.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
 
-集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi 1.9。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 26.0.2。
+集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi 1.9。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
 在 agent 目录用 Bash 运行：
 

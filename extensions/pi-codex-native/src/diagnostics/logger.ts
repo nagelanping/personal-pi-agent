@@ -126,7 +126,7 @@ export async function createCodexDiagnosticsLog(options: {
 	const path = codexDiagnosticsLogPath(options);
 	const directory = join(options.agentDir, "logs", "codex-native");
 	await mkdir(directory, { recursive: true, mode: 0o700 });
-	await chmod(directory, 0o700);
+	if (process.platform !== "win32") await chmod(directory, 0o700);
 	const safeJson = (value: string) => JSON.stringify(safeText(value));
 	const header = [
 		"# Pi Codex cache diagnostics",
@@ -141,7 +141,7 @@ export async function createCodexDiagnosticsLog(options: {
 	].join("\n");
 	const handle = await open(path, "a", 0o600);
 	try {
-		await handle.chmod(0o600);
+		if (process.platform !== "win32") await handle.chmod(0o600);
 		await handle.appendFile(header, "utf8");
 	} catch (error) {
 		await handle.close();

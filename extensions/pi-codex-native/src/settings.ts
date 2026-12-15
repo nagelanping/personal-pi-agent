@@ -1,6 +1,6 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { TuiForegroundColor } from "@luan.sh/pi-libtui";
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ContextWindowPreset } from "./protocol/context-window.ts";
 
@@ -456,8 +456,19 @@ function writeGlobalSettings(values: CodexNativeSettings, agentDir?: string): vo
 	}
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmpPath = `${filePath}.${process.pid}.tmp`;
-	writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-	renameSync(tmpPath, filePath);
+	try {
+		writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+		renameSync(tmpPath, filePath);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// The temporary file may not exist or renaming may have consumed it.
+		}
+		throw error;
+	}
+	// Timestamp granularity (notably FAT/exFAT) can make the replaced file look unchanged.
+	cachedGlobal = undefined;
 	cachedGlobal = readGlobalSettingsFromDisk(filePath);
 }
 
