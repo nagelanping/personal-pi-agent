@@ -1,4 +1,4 @@
-// Run: bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/gpt-enhance-codex.test.ts
+// Run: bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/codex-patch.test.ts
 import { afterAll, expect, mock, test } from "bun:test";
 import {
   chmod,
@@ -135,19 +135,61 @@ async function harness() {
   return { cwd, ctx, tools, pi, event, put, get, patch, undo };
 }
 
-test("Codex activation, model switching, and original FREEFORM grammar", async () => {
+test("Codex activation and model switching", async () => {
   const h = await harness();
   await h.event("session_start");
   expect(h.pi.getActiveTools()).toContain("apply_patch");
-  expect(
-    h.tools.get("apply_patch")?.constrainedSampling?.variants.openai_lark,
-  ).toContain("begin_patch");
+  await h.event("model_select", {
+    model: { api: "openai-responses", id: "openai/gpt-test" },
+  });
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
   await h.event("model_select", {
     model: { api: "anthropic-messages", id: "claude-test" },
   });
   expect(h.pi.getActiveTools()).not.toContain("apply_patch");
   await h.event("before_agent_start");
   expect(h.pi.getActiveTools()).toContain("apply_patch");
+});
+
+test("Pi Responses exposes a sequential FREEFORM tool and binds raw input", async () => {
+  const { tools } = await harness();
+  const tool = tools.get("apply_patch")!;
+  const { convertResponsesTools } = await import(
+    hostModuleURL("@earendil-works/pi-ai/dist/api/openai-responses-shared.js")
+  );
+  const { createGrammarToolInputProperties } = await import(
+    hostModuleURL("@earendil-works/pi-ai/dist/api/constrained-sampling.js")
+  );
+  expect(tool.executionMode).toBe("sequential");
+  expect(convertResponsesTools([tool], { supportsOpenAIGrammarTools: true })[0])
+    .toMatchObject({
+      type: "custom",
+      name: "apply_patch",
+      format: {
+        type: "grammar",
+        syntax: "lark",
+        definition: expect.stringContaining("start: begin_patch hunk+ end_patch"),
+      },
+    });
+  expect(createGrammarToolInputProperties([tool], true).get("apply_patch")).toBe("input");
+});
+
+test("CRLF patches support native absolute paths and relative Move destinations", async () => {
+  const h = await harness();
+  await h.put("源 文件.txt", "old\r\n");
+  const target = join("子 目录", "new.txt");
+  await executePatch([
+    "*** Begin Patch",
+    `*** Update File: ${join(h.cwd, "源 文件.txt")}`,
+    `*** Move to: ${target}`,
+    "@@",
+    "-old",
+    "+new",
+    "*** End Patch",
+  ].join("\r\n"), h.ctx);
+  expect(await h.get(target)).toBe("new\r\n");
+  await h.undo("源 文件.txt");
+  expect(await h.get("源 文件.txt")).toBe("old\r\n");
 });
 
 test("update uses real hashline diff, returned anchors, and shared undo", async () => {

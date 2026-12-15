@@ -91,7 +91,7 @@ git commit 默认使用声明式提交，说明内容保持自明性。
   适合：通用任务、编程、审查修复（low/medium），深度 debug、统筹编排（medium/high），架构规划、跨领域工作（high）。
   缺点：文档写作相对一般，不必要的防御性冗余。
 - deepseek-flash 价格较高。
-  适合：Computer Use、代码快速落地、红队操作和对抗视角的代码修复（low/high）。
+  适合：Computer Use、红队操作和对抗视角的代码修复（low/high）。
   缺点：性价比低，文档写作相对一般，flash 级别幻觉率一般。
 - claude-opus-5-5 价格极高。
   适合：高审美要求的前端设计奠基（medium/high）。

@@ -13,7 +13,7 @@
 
 ## 启用
 
-- 保持 `~/.pi/agent/gpt-enhance.json` 的 `applyPatch: false`，避免工具冲突。
+- 在 Pi 用户目录安装 `pi-hashline-edit-pro`（`pi install npm:pi-hashline-edit-pro`），确保没有其他扩展注册同名 `apply_patch`。
 - Pi 自动发现 `~/.pi/agent/extensions/hashline-apply-patch/index.ts`；若在 `~/.pi/agent/settings.json` 显式列出扩展路径，指向 `./extensions/hashline-apply-patch/index.ts`（或 `./extensions/hashline-apply-patch`）。
 - 执行 `/reload`。工具标签为 `Hashline Apply Patch`。
 - 默认不启用。扩展仅在 `openai-responses` / `openai-codex-responses` 的 `gpt-*` 模型下启用工具，并要求 `read` 已激活且声明 hashline 的结构化行结果。即使手动启用 `apply_patch`，缺少可调用的 hashline `read` 时也会在写入前拒绝补丁。
@@ -47,7 +47,7 @@
 
 对照源码为 OpenAI Codex [`59ac39addbbcd3499319c805a916846ca8ac5fef`](https://github.com/openai/codex/tree/59ac39addbbcd3499319c805a916846ca8ac5fef/codex-rs/apply-patch)。解析与匹配参考 `streaming_parser.rs`、`seek_sequence.rs` 和 `file_update.rs`。当前上游已默认保留行尾；`seek_sequence.rs` 的旧注释仍提到 EOF 回退，本扩展遵循实现中的严格尾部匹配。
 
-本扩展不调用 Codex，无需安装 Codex CLI。FREEFORM grammar 复用 `pi-gpt-enhance` 的无 Environment ID 版本；不处理 Codex 的远程环境路由。
+无需安装 Codex CLI。`index.ts` 内置不含 Environment ID 的 Lark 语法，不处理远程环境路由。模型兼容配置启用 `supportsOpenAIGrammarTools` 时，Pi 将 `apply_patch` 作为 FREEFORM 自定义工具发送，并把原始补丁映射到 `input`。否则 Pi 使用普通函数工具，调用时须将补丁放入 `input` 字段。
 
 ## 提交与权限
 
@@ -104,7 +104,7 @@ Windows 上，即使源文件和父目录通过访问预检，删除权限或文
 不新增依赖。解析与匹配保存在本地模块。文件提交、diff 和 SQLite 复用 `pi-hashline-edit-pro` 内部接口。
 
 ```bash
-bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/gpt-enhance-codex.test.ts
+bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/codex-patch.test.ts
 bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-integration.test.ts
 bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-failure.test.ts
 ```
@@ -115,7 +115,7 @@ Windows PowerShell：
 
 ```powershell
 $env:PI_TEST_HOST_ROOT = 'C:\path\to\node_modules'
-bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/gpt-enhance-codex.test.ts"
+bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/codex-patch.test.ts"
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-integration.test.ts"
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-failure.test.ts"
 ```
