@@ -15,6 +15,8 @@ import type { CodexProviderRuntime } from "./provider/runtime.ts";
 import { registerTextVerbosity } from "./provider/text-verbosity.ts";
 import { createWebRunTool } from "./tools/web-run/definition.ts";
 import { registerWebCitations } from "./ui/web-citations.ts";
+import { registerAudio } from "./audio.ts";
+import { Type } from "@earendil-works/pi-ai";
 
 function reportDiagnosticsFailure(ctx: ExtensionContext, action: string, error: unknown): void {
 	if (!ctx.hasUI) return;
@@ -74,6 +76,17 @@ export function registerCodexNativeLifecycle(
 }
 
 export default function codexNativeExtension(pi: ExtensionAPI): void {
+	const listen = registerAudio(pi);
+	pi.registerTool({
+		name: "read_audio",
+		label: "Listen to audio",
+		description: "Listen directly to a local WAV, MP3, M4A, WebM or Ogg recording. Sends the recording to the model. Prefer native listening for audio questions; use available ASR for transcription when appropriate. Only send recordings the user wants analyzed; respect local-only requests.",
+		parameters: Type.Object({ path: Type.String() }),
+		async execute(_id, { path }, signal, _update, ctx) {
+			const text = await listen(ctx, path, signal);
+			return { content: [{ type: "text", text }], details: undefined };
+		},
+	});
 	registerWebCitations(pi);
 	const unregisterPromptPayloadAdapter = registerCodexPromptPayloadAdapter();
 	const unregisterModelToolPolicy = registerModelToolPolicy(pi);

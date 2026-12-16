@@ -8,6 +8,14 @@ A clean checkout does not include `node_modules`. Run `npm install --omit=dev --
 
 Keep `assets/persistent-mode.md` and `assets/persistent-mode-astra.md` with the extension. The `@luan.sh/pi-libtui` package supplies the `native-revision` file used to locate or build the native tool.
 
+## Audio and reasoning
+
+Paste a path and ask a question, e.g. `How many voices are in ./meeting.wav?`. On supported Codex models the agent can choose `read_audio` for native listening or an available transcription tool. Mentioning a path alone does not trigger an automatic upload.
+
+With `openai-codex/gpt-6.3-astra` selected, run `/audio "recording.wav" How many speakers are there?` in an idle interactive session. WAV, MP3, M4A, WebM and Ogg recordings go directly to Codex. The extension holds up to 50 MiB of audio in memory per session. Reattach after reload or resume; the saved prompt contains the filename and question, not the recording.
+
+`/codex reasoningMode ultra` selects the model's multi-agent effort (`xhigh` on GPT-6.3 Astra) and encourages delegation when Pi exposes `subagent`. Use `/codex reasoningMode persistent` for long-running work or `/codex reasoningMode pi` to restore Pi's thinking level. These settings apply to the session, independently of speed.
+
 ## Switch Codex speed
 
 Run `/fast` for Fast (`priority`) or `/ultrafast` for Ultra Fast (`ultrafast`). Repeat the same command to return to standard speed, or run the other command to switch tiers. `/fast status` shows the selection. `/fast off` clears either tier.

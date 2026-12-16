@@ -1,5 +1,6 @@
 import { getCurrentTools, normalizeContext } from "@earendil-works/pi-ai";
 import { reasoningHistory, reasoningRequest, type ReasoningEntry } from "./reasoning-updates.ts";
+import { ultraRequest } from "./ultra-mode.ts";
 import { conversationToolAllowed } from "./conversation-policy.ts";
 import { isNonRootAgent } from "../contributions/model-tool-policy.ts";
 import { createHash } from "node:crypto";
@@ -392,6 +393,7 @@ export class CodexProviderRuntime {
 				if (nextBody !== undefined) body = nextBody as ResponsesBody;
 				assertCompactionReplayAllowed(body);
 				if (requestOptions?.canonicalCompaction) {
+					if (settings.reasoningMode === "ultra") body = ultraRequest(body, false);
 					const entries = manager?.getBranch() ?? [];
 					const trigger = body.input.at(-1);
 					const hasTrigger =
@@ -421,6 +423,9 @@ export class CodexProviderRuntime {
 					window?.id,
 				);
 				body = persistent.body;
+				if (settings.reasoningMode === "ultra") {
+					body = ultraRequest(body, tools.some((tool) => tool.name === "subagent"));
+				}
 				const entries = manager?.getBranch() ?? [];
 				const reasoning = reasoningRequest(
 					body,

@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { join } from 'node:path';
+import { importPi, piRoot } from './pi-host.mjs';
+import { ultraRequest } from '../src/provider/ultra-mode.ts';
+import { reasoningRequest } from '../src/provider/reasoning-updates.ts';
+
+const body = {
+  model: 'gpt-6-astra', reasoning: { effort: 'low', summary: 'auto' },
+  tools: [{ type: 'function', name: 'subagent' }], tool_choice: 'auto',
+  input: [{ role: 'user', content: 'test' }],
+};
+
+test('Ultra is a session option and leaves the default unchanged', async () => {
+  const { createJiti } = await importPi('dist/core/extensions/jiti-loader.js');
+  const jiti = createJiti(import.meta.filename, {
+    alias: { '@earendil-works/pi-coding-agent': join(piRoot, 'dist/index.js') }, fsCache: false,
+  });
+  const settings = await jiti.import('../src/settings.ts');
+  assert.equal(settings.DEFAULT_CODEX_NATIVE_SETTINGS.reasoningMode, 'pi');
+  assert.equal(settings.CODEX_NATIVE_SETTING_DEFINITIONS.reasoningMode.scope, 'session');
+  assert.deepEqual(settings.parseCodexNativeSettingInput('reasoningMode', 'ultra'), { ok: true, value: 'ultra' });
+});
+
+test('Ultra resolves catalog efforts without changing unsupported models', () => {
+  for (const model of ['gpt-6-astra', 'openai-codex/gpt-6.3-astra', 'gpt-6.2-sol']) {
+    assert.deepEqual(ultraRequest({ ...body, model }, true).reasoning, { effort: 'xhigh', summary: 'auto' });
+  }
+  assert.equal(ultraRequest({ ...body, model: 'gpt-6-sol' }, true).reasoning.effort, 'max');
+  const other = { ...body, model: 'gpt-5.5' };
+  assert.equal(ultraRequest(other, true), other);
+});
+
+test('only an available subagent enables proactive delegation', () => {
+  const result = ultraRequest(body, true);
+  assert.equal(result.tools, body.tools);
+  assert.equal(result.input[0].role, 'developer');
+  assert.match(result.input[0].content, /Proactive.*\n\n.*subagent tool/);
+  assert.doesNotMatch(result.input[0].content, /spawn_agent|persistent_mode/);
+  assert.deepEqual(result.input.slice(1), body.input);
+  for (const request of [ultraRequest(body, false), ultraRequest({ ...body, tools: [] }, true),
+    ultraRequest({ ...body, tool_choice: 'none' }, true)]) {
+    assert.equal(request.input, body.input);
+    assert.equal(request.reasoning.effort, 'xhigh');
+  }
+});
+
+test('Astra mode switches use native effort updates without leaking the policy', () => {
+  const initial = reasoningRequest(body, [], 'initial');
+  const active = reasoningRequest(ultraRequest(body, true), initial.entries, 'initial');
+  assert.deepEqual(active.body.input.at(-1), { type: 'configuration_update', reasoning: { effort: 'xhigh' } });
+  const restored = reasoningRequest(body, active.entries, 'initial');
+  assert.equal(restored.body.input.at(-1).reasoning.effort, 'low');
+  assert.doesNotMatch(JSON.stringify(restored.body), /multi_agent_mode/);
+});

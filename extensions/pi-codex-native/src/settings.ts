@@ -147,12 +147,17 @@ export const CODEX_NATIVE_SETTING_DEFINITIONS = {
 	reasoningMode: {
 		scope: "session",
 		label: "Reasoning mode (session)",
-		description: "Use Pi's selected thinking level, or Codex Persistent reasoning with its follow-up instructions.",
+		description: "Use Pi's thinking level, Ultra delegation on supported models, or Persistent reasoning.",
 		category: "behavior",
 		type: "enum",
 		default: "pi",
 		options: [
 			{ value: "pi", label: "Use Pi thinking level", description: "Keep the session's normal reasoning effort." },
+			{
+				value: "ultra",
+				label: "Ultra",
+				description: "Use the model's multi-agent effort and proactively delegate with subagent when available.",
+			},
 			{
 				value: "persistent",
 				label: "Persistent",
