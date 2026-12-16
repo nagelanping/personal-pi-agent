@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, resolve } from "node:path";
+import { basename, extname, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const formats = new Map(Object.entries({
@@ -34,7 +34,7 @@ async function snapshot(path: string, signal?: AbortSignal) {
 	signal?.throwIfAborted();
 	const mime = formats.get(extname(path).toLowerCase());
 	if (!mime) throw new Error("Expected WAV, MP3, M4A, WebM or Ogg audio.");
-	const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+	const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 	try {
 		const stat = await file.stat();
 		if (!stat.isFile() || !stat.size) throw new Error("Expected a nonempty audio file.");
@@ -65,7 +65,8 @@ export function registerAudio(pi: ExtensionAPI) {
 	let used = 0;
 	async function attach(name: string, cwd: string, question?: string, signal?: AbortSignal) {
 		name = name.replace(/^@/, "");
-		const path = name.startsWith("~/") ? resolve(homedir(), name.slice(2)) : resolve(cwd, name);
+		const fromHome = name.startsWith("~/") || name.startsWith(`~${sep}`);
+		const path = fromHome ? resolve(homedir(), `.${name.slice(1)}`) : resolve(cwd, name);
 		const started = generation;
 		const { key, mime, bytes } = await snapshot(path, signal);
 		signal?.throwIfAborted();

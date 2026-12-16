@@ -426,7 +426,7 @@ function readGlobalSettingsFromDisk(filePath: string): CachedGlobalSettings {
 	}
 
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
 		return {
 			path: filePath,
 			mtimeMs: stats.mtimeMs,
@@ -465,11 +465,7 @@ function replaceSync(staging: string, target: string): void {
 			!WINDOWS_REPLACE_CODES.has(error.code)
 		)
 			throw error;
-		try {
-			unlinkSync(target);
-		} catch {
-			// No previous target to clear.
-		}
+		// Retry a transient Windows sharing conflict without deleting the last good copy.
 		renameSync(staging, target);
 	}
 }

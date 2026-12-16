@@ -6,8 +6,13 @@ import { reminderIntervalMilliseconds, timeRemindersEnabled } from "./conversati
 import type { ResponsesBody } from "./types.ts";
 
 // Codex 16537b20: models-manager/models.json (Astra) and core/assets/persistent_mode.md (fallback).
-const fallback = readFileSync(new URL("../../assets/persistent-mode.md", import.meta.url), "utf8");
-const astra = readFileSync(new URL("../../assets/persistent-mode-astra.md", import.meta.url), "utf8");
+function readInstructions(file: string): string {
+	return readFileSync(new URL(`../../assets/${file}`, import.meta.url), "utf8")
+		.replace(/^\uFEFF/, "")
+		.replace(/\r\n?/g, "\n");
+}
+const fallback = readInstructions("persistent-mode.md");
+const astra = readInstructions("persistent-mode-astra.md");
 export const PERSISTENT_ENTRY = "pi-codex-native/persistent-context/v1";
 const REPLACEMENT = "These persistent-mode instructions replace all previously provided persistent-mode instructions.";
 const REMOVAL = "The previously provided persistent-mode instructions no longer apply.";

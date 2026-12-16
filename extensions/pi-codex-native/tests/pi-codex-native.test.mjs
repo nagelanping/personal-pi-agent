@@ -857,6 +857,43 @@ test("settings listeners and reset results use the requested agent profile", asy
   assert.deepEqual(reset, snapshots.at(-1));
 });
 
+test("settings accept UTF-8 BOM and CRLF in a Unicode directory", async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "Pi 配置 "));
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+  const settings = await importCodexModule("settings.ts");
+  const file = settings.getCodexNativeSettingsPath(agentDir);
+  writeFileSync(file, '\uFEFF{\r\n  "fastModeDefault": true\r\n}\r\n');
+  assert.equal(settings.getCodexNativeSettings(undefined, agentDir).fastModeDefault, true);
+  await settings.setCodexNativeSetting("fastModeDefault", false, { agentDir });
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).fastModeDefault, false);
+});
+
+test("Windows sharing conflicts leave the previous settings intact", async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-locked-"));
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+  const settings = await importCodexModule("settings.ts");
+  const file = settings.getCodexNativeSettingsPath(agentDir);
+  const previous = '{"fastModeDefault":true}';
+  writeFileSync(file, previous);
+  const fs = createRequire(import.meta.url)("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const rename = t.mock.method(fs, "renameSync", () => {
+    throw Object.assign(new Error("locked"), { code: "EBUSY" });
+  });
+  try {
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: "win32" });
+    await assert.rejects(settings.setCodexNativeSetting("fastModeDefault", false, { agentDir }), /locked/);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(rename.mock.callCount(), 2);
+  assert.equal(readFileSync(file, "utf8"), previous);
+});
+
 test("cache diagnostic log names avoid Windows device names before the first dot", async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-log-name-"));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -873,6 +910,10 @@ test("cache diagnostic log names avoid Windows device names before the first dot
     assert.equal(basename(codexDiagnosticsLogPath({ agentDir: temp, ...session })), expected);
   }
 
+  const sessionId = "会".repeat(80);
+  const name = basename(codexDiagnosticsLogPath({ agentDir: temp, sessionId, sessionName: "测".repeat(80) }));
+  assert.ok(Buffer.byteLength(name) <= 255);
+  assert.ok(name.endsWith(`${sessionId}.log`));
   const log = await createCodexDiagnosticsLog({ agentDir: temp, cwd: temp, sessionId: "AUX", onError: assert.fail });
   await log.close();
   assert.equal(basename(log.path), "-AUX.log");

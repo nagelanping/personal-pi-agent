@@ -16,7 +16,8 @@ function safeFilenamePart(value: string): string {
 		.replace(/[^\p{L}\p{N}._-]+/gu, "-")
 		.replace(/^[.-]+|[.-]+$/g, "")
 		.replace(/-{2,}/g, "-")
-		.slice(0, 80);
+		.slice(0, 80)
+		.replace(/[\uD800-\uDBFF]$/, "");
 }
 
 export function codexDiagnosticsLogPath(options: {
@@ -28,7 +29,12 @@ export function codexDiagnosticsLogPath(options: {
 	const sessionFileStem = options.sessionFile ? safeFilenamePart(basename(options.sessionFile, ".jsonl")) : "";
 	const identity = sessionFileStem || safeFilenamePart(options.sessionId) || "session";
 	const name = options.sessionName ? safeFilenamePart(options.sessionName) : "";
-	const filename = `${name ? `${name}--` : ""}${identity}.log`;
+	// Keep the session identity intact under Linux's 255-byte filename limit.
+	let prefix = name;
+	while (prefix && Buffer.byteLength(`${prefix}--${identity}.log`) > 254) {
+		prefix = prefix.replace(/.$/u, "");
+	}
+	const filename = `${prefix ? `${prefix}--` : ""}${identity}.log`;
 	// Windows reserves device names even before a file extension.
 	const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./i.test(filename);
 	return join(options.agentDir, "logs", "codex-native", reserved ? `-${filename}` : filename);

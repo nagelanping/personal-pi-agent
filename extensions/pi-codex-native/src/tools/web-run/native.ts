@@ -18,7 +18,7 @@ export function boundedWebRunDiagnostic(value: string): string {
 export function runWebRunBinary(binary: string, input: WebRunParameters, signal?: AbortSignal): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const request = JSON.stringify(input);
-		const child = spawn(binary, ["-"], { stdio: ["pipe", "pipe", "pipe"], signal });
+		const child = spawn(binary, ["-"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, signal });
 		let stdout = "";
 		let stdoutBytes = 0;
 		let stderr = "";
