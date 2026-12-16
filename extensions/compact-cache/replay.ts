@@ -69,6 +69,30 @@ const SNAPSHOT_VERSION = 2;
 const snapFile = (key: string): string =>
   join(SNAP_DIR, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
 
+const WINDOWS_REPLACE_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EEXIST"]);
+
+/** Replaces an existing file; Windows may refuse a direct rename over a locked target. */
+function replaceSync(staging: string, target: string): void {
+  try {
+    renameSync(staging, target);
+  } catch (error) {
+    if (
+      process.platform !== "win32" ||
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      typeof error.code !== "string" ||
+      !WINDOWS_REPLACE_CODES.has(error.code)
+    )
+      throw error;
+    try {
+      unlinkSync(target);
+    } catch {
+      /* no previous target to clear */
+    }
+    renameSync(staging, target);
+  }
+}
+
 export function persist(key: string, snap: Snapshot): void {
   try {
     const body = JSON.stringify({
@@ -84,7 +108,7 @@ export function persist(key: string, snap: Snapshot): void {
     const staging = join(SNAP_DIR, `.snapshot-${randomUUID()}.tmp`);
     try {
       writeFileSync(staging, body, { flag: "wx", mode: 0o600 });
-      renameSync(staging, file);
+      replaceSync(staging, file);
     } finally {
       rmSync(staging, { force: true });
     }

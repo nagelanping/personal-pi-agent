@@ -24,11 +24,11 @@ git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
   extensions/compact-cache/compat/pi-subagents-27.0.0.patch
 ```
 
-Windows 原生 PowerShell（使用 Git for Windows）：
+Windows 原生 PowerShell（使用 Git for Windows）。当前目录不要求是 Git 仓库：
 
 ```powershell
-Set-Location "$HOME\.pi\agent"
-git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents extensions/compact-cache/compat/pi-subagents-27.0.0.patch
+Set-Location "$HOME\.pi\agent\npm\node_modules\@gotgenes\pi-subagents"
+git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\compact-cache\compat\pi-subagents-27.0.0.patch"
 ```
 
 如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。应用补丁后执行 `/reload`；重装或升级后需重新应用对应补丁。

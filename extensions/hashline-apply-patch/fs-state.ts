@@ -95,6 +95,53 @@ export async function assertUnchanged(source: Snapshot): Promise<Snapshot> {
   return current;
 }
 
+const UNSUPPORTED_LINK_CODES = new Set([
+  "EACCES",
+  "EINVAL",
+  "EPERM",
+  "ENOSYS",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "EXDEV",
+]);
+
+/**
+ * Publishes a fully written temporary file as a new target without overwriting.
+ * POSIX uses a hard link; Windows volumes without hard links (FAT32/exFAT, some shares)
+ * fall back to an exclusive create plus direct write.
+ */
+async function publishNewFile(
+  temporary: string,
+  targetPath: string,
+  contents: string,
+  mode: number,
+): Promise<void> {
+  try {
+    await link(temporary, targetPath);
+    return;
+  } catch (error) {
+    if (
+      process.platform !== "win32" ||
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      typeof error.code !== "string" ||
+      !UNSUPPORTED_LINK_CODES.has(error.code)
+    ) {
+      throw error;
+    }
+  }
+  const handle = await open(targetPath, "wx", mode);
+  try {
+    await handle.writeFile(contents, "utf8");
+    await handle.sync();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await rm(targetPath, { force: true });
+    throw error;
+  }
+  await handle.close();
+}
+
 export async function createFile(
   target: Snapshot,
   contents: string,
@@ -118,7 +165,7 @@ export async function createFile(
     signal?.throwIfAborted();
     await assertUnchanged(target);
     signal?.throwIfAborted();
-    await link(temporary, target.path);
+    await publishNewFile(temporary, target.path, contents, mode);
   } finally {
     await rm(temporary, { force: true });
   }

@@ -446,6 +446,29 @@ function loadGlobalSettings(agentDir?: string): CodexNativeSettings {
 	return cachedGlobal.values;
 }
 
+const WINDOWS_REPLACE_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EEXIST"]);
+
+function replaceSync(staging: string, target: string): void {
+	try {
+		renameSync(staging, target);
+	} catch (error) {
+		if (
+			process.platform !== "win32" ||
+			!(error instanceof Error) ||
+			!("code" in error) ||
+			typeof error.code !== "string" ||
+			!WINDOWS_REPLACE_CODES.has(error.code)
+		)
+			throw error;
+		try {
+			unlinkSync(target);
+		} catch {
+			// No previous target to clear.
+		}
+		renameSync(staging, target);
+	}
+}
+
 function writeGlobalSettings(values: CodexNativeSettings, agentDir?: string): void {
 	const filePath = getCodexNativeSettingsPath(agentDir);
 	const payload: Record<string, unknown> = {};
@@ -455,10 +478,10 @@ function writeGlobalSettings(values: CodexNativeSettings, agentDir?: string): vo
 		payload[key] = values[key];
 	}
 	mkdirSync(dirname(filePath), { recursive: true });
-	const tmpPath = `${filePath}.${process.pid}.tmp`;
+	const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
 	try {
 		writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-		renameSync(tmpPath, filePath);
+		replaceSync(tmpPath, filePath);
 	} catch (error) {
 		try {
 			unlinkSync(tmpPath);
