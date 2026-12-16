@@ -16,7 +16,6 @@ export const NATIVE_SUMMARY_MODEL =
 export const NATIVE_SUMMARY_EFFORT = "high";
 
 // ───────────────────────── Compaction & Cache Constants ─────────────────────────
-export const PKG = "@earendil-works/pi-coding-agent";
 export const MARK = "compact-cache:prefix-mismatch";
 /** Below 16k, prefer the shorter native input over a likely truncated full-context summary. */
 export const MIN_HEADROOM = 16_384;

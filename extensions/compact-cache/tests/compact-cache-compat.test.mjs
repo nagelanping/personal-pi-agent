@@ -36,7 +36,7 @@ test("recall preserves text whitespace and marks omitted images", async () => {
   assert.ok(assistant.endsWith("\n  indented\n\n"));
 });
 
-test("compact-cache compatibility with Pi 1.9", async () => {
+test("compact-cache compatibility with installed Pi", async () => {
   const temp = mkdtempSync(
     join(tmpdir(), "pi-ext-review-context-compact-cache-"),
   );

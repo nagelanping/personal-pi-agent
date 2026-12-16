@@ -7,7 +7,7 @@
 
 当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时，本扩展不采集快照、不接管全量压缩，也禁用增量折叠（`fold_context`、`/fold`、`turn_end` 均拒绝写入 `context_edit`，`context_status` 返回 `foldingSupported: false` 且不返回候选），避免破坏 `pi-codex-native` 的远端压缩 replay 校验与前缀缓存；`recall_context` 保持只读可用，便于切模型后检索已有折叠笔记。
 
-本文按本机 Pi 1.9.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
+本文按本机 Pi 1.10.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
 
 ## 加载配置
 
@@ -172,7 +172,7 @@ native 保留两次尝试：
 
 每次压缩的成功或失败信息写入 `~/.pi/agent/compact-cache.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
 
-集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi 1.9。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
+集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
 在 agent 目录用 Bash 运行：
 

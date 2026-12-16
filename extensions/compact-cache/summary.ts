@@ -1,7 +1,9 @@
-import type * as Pi from "@earendil-works/pi-coding-agent";
-import type {
-  ExtensionContext,
-  SessionBeforeCompactEvent,
+import {
+  compact,
+  convertToLlm,
+  estimateTokens,
+  type ExtensionContext,
+  type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   ANCHOR_WIDTHS,
@@ -11,7 +13,6 @@ import {
   MIN_HEADROOM,
   NATIVE_SUMMARY_EFFORT,
   NATIVE_SUMMARY_MODEL,
-  PKG,
   REASONING_LEVELS,
   SUMMARY_OUTPUT_TOKENS,
   TRIM_CHARS,
@@ -355,7 +356,6 @@ export async function appendSummary(
   | string
   | { text: string; usage: CompactUsage; ratio: number; outputTokens: number }
 > {
-  const pkg: typeof Pi = await import(PKG);
   const proj = ctx.sessionManager.buildSessionProjection();
   const retainedIndex = proj.entries.findIndex(
     (e) => e.sourceEntry.id === event.preparation.firstKeptEntryId,
@@ -376,7 +376,7 @@ export async function appendSummary(
   const outputTokens = summaryBudget(
     model,
     event.preparation.tokensBefore +
-      pkg.estimateTokens({
+      estimateTokens({
         role: "user",
         content: prompt,
         timestamp: 0,
@@ -384,7 +384,7 @@ export async function appendSummary(
   );
   if (outputTokens < MIN_HEADROOM) return "headroom";
   const messages = [
-    ...pkg.convertToLlm(proj.messages),
+    ...convertToLlm(proj.messages),
     {
       role: "user" as const,
       content: [{ type: "text" as const, text: prompt }],
@@ -527,7 +527,6 @@ export async function nativeCompact(
       attempt.model.maxTokens,
     );
     try {
-      const pkg: typeof Pi = await import(PKG);
       const preparation = attempt.trim
         ? {
             ...event.preparation,
@@ -539,7 +538,7 @@ export async function nativeCompact(
             ),
           }
         : event.preparation;
-      const r = await pkg.compact(
+      const r = await compact(
         preparation,
         attempt.model,
         undefined,
