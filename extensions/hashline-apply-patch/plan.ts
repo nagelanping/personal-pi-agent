@@ -1,5 +1,6 @@
 import { lstat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { checkWindowsPath } from "./windows-path.ts";
 import { MAX_BYTES } from "../../npm/node_modules/pi-hashline-edit-pro/src/constants.ts";
 import { ANCHOR_COUNT } from "../../npm/node_modules/pi-hashline-edit-pro/src/hashline/alphabet.ts";
 import {
@@ -19,6 +20,7 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
   const directories = new Set<string>();
   const take = async (path: string): Promise<Snapshot> => {
     const logicalPath = resolve(cwd, path);
+    if (process.platform === "win32") checkWindowsPath(logicalPath);
     const target = await canonical(logicalPath);
     if (directories.has(pathKey(target)))
       throw new Error(`Patch path is a directory: ${path}`);
