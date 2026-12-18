@@ -475,10 +475,9 @@ export default function assessmentLedgerExtension(pi: ExtensionAPI) {
 				try {
 					const file = caseFilePath(ctx.cwd);
 					const { caseDir, data } = await withFileMutationQueue(file, () => initCase(ctx.cwd, CONFIG_DIR_NAME, name));
-					syncTools(ctx.cwd);
-					await ctx.reload();
-					await refreshStatus(ctx, caseDir);
 					ctx.ui.notify(`已创建评估工作区「${data.name}」：${caseDir}\n请用 /assessment scope allow <目标> 添加评估范围。`, "info");
+					await ctx.reload();
+					return;
 				} catch (error) {
 					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 				}
