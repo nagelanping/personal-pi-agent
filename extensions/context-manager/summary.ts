@@ -152,6 +152,7 @@ export function supportedEfforts(
 export function parseArgs(text: string): {
   c: boolean;
   nc: boolean;
+  codex: boolean;
   model?: string;
   effort?: string;
   focus: string;
@@ -159,15 +160,17 @@ export function parseArgs(text: string): {
   const out: {
     c: boolean;
     nc: boolean;
+    codex: boolean;
     model?: string;
     effort?: string;
     focus: string;
-  } = { c: false, nc: false, focus: "" };
+  } = { c: false, nc: false, codex: false, focus: "" };
   let rest = text.trim();
   for (;;) {
     let m: RegExpExecArray | null;
     if ((m = /^(?:-nc|--not-cached)(?:\s+|$)/.exec(rest))) out.nc = true;
     else if ((m = /^(?:-c|--cached)(?:\s+|$)/.exec(rest))) out.c = true;
+    else if ((m = /^(?:-codex|--codex)(?:\s+|$)/.exec(rest))) out.codex = true;
     else if (
       (m = /^(?:-m|--model)\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))(?:\s+|$)/.exec(
         rest,
@@ -243,7 +246,7 @@ export function resolveNativeChoice(ctx: ExtensionContext): NativePick | null {
       ctx.modelRegistry.getAvailable(),
     );
     if (typeof found === "string")
-      ctx.ui.notify(`compact-cache: ${found}`, "error");
+      ctx.ui.notify(`context-manager: ${found}`, "error");
     else model = found;
   }
   // Caching the model that happens to be active at session start would pin summaries to
@@ -254,17 +257,17 @@ export function resolveNativeChoice(ctx: ExtensionContext): NativePick | null {
     const wanted = EFFORT_LEVELS.find((name) => name === NATIVE_SUMMARY_EFFORT);
     if (!wanted)
       ctx.ui.notify(
-        `compact-cache: NATIVE_SUMMARY_EFFORT "${NATIVE_SUMMARY_EFFORT}" is not a thinking level. Valid: ${EFFORT_LEVELS.join(", ")}.`,
+        `context-manager: NATIVE_SUMMARY_EFFORT "${NATIVE_SUMMARY_EFFORT}" is not a thinking level. Valid: ${EFFORT_LEVELS.join(", ")}.`,
         "error",
       );
     else if (!probe)
       ctx.ui.notify(
-        "compact-cache: no active model to check the summary config against.",
+        "context-manager: no active model to check the summary config against.",
         "error",
       );
     else if (!supportedEfforts(probe).includes(wanted))
       ctx.ui.notify(
-        `compact-cache: ${modelKey(probe)} does not support ${wanted}. Valid there: ${supportedEfforts(probe).join(", ")}.`,
+        `context-manager: ${modelKey(probe)} does not support ${wanted}. Valid there: ${supportedEfforts(probe).join(", ")}.`,
         "error",
       );
     else effort = wanted;
@@ -601,7 +604,7 @@ export async function nativeCompact(
   stat.error = failure || "aborted";
   if (!event.signal.aborted)
     ctx.ui.notify(
-      `compact-cache: native compaction failed (${failure}). Compaction cancelled.`,
+      `context-manager: native compaction failed (${failure}). Compaction cancelled.`,
       "error",
     );
   return { cancel: true as const };

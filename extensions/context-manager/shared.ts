@@ -71,6 +71,17 @@ export interface FoldTurn {
   excerpt: string;
   chars: number;
   tokens: number;
+  group: number;
+  toolCalls: number;
+}
+
+export interface FoldSpan {
+  group: number;
+  startId: string;
+  endId: string;
+  turnCount: number;
+  entryCount: number;
+  tokens: number;
 }
 
 export interface FoldRecord {
@@ -113,14 +124,35 @@ export const modelKey = (
 ): string => (model ? `${model.provider}/${model.id}` : "");
 
 /**
- * pi-codex-native 独占原生 Codex 的远端压缩、请求头与 replay 校验：
- * 本扩展不参与其全量压缩，也禁止对其写入 `context_edit` 折叠（pi-codex-native 的
- * replay parity 校验不识别 `context_edit`，折叠后会在下一次请求直接抛错）。
+ * 原生 Codex（openai-codex / openai-codex-responses）默认由 pi-codex-native 执行远端压缩：
+ * 自动压缩、默认 `/compact` 与 `/compact -codex` 交给 pi-codex-native；
+ * 手动 `/compact -c` / `-nc` 与 `/fold`（含上下文折叠工具）由本扩展处理。
  */
 export const isNativeCodex = (
   model: { provider: string; api?: string } | undefined,
 ): boolean =>
   model?.provider === "openai-codex" && model.api === "openai-codex-responses";
+
+export const CODEX_COMPACTION_STRATEGY = "openai-responses-compaction-v2";
+export const CODEX_COMPACTION_SHIM_SUMMARY =
+  "[OpenAI native compaction checkpoint]";
+
+export function isNativeCodexCompaction(entry: unknown): boolean {
+  if (!isRecord(entry) || entry.type !== "compaction") return false;
+  return (
+    isRecord(entry.details) &&
+    entry.details.strategy === CODEX_COMPACTION_STRATEGY &&
+    Array.isArray(entry.details.compactedWindow) &&
+    entry.details.compactedWindow.length > 0
+  );
+}
+
+export function isOpaqueCodexCheckpoint(entry: unknown): boolean {
+  if (!isRecord(entry) || entry.type !== "compaction") return false;
+  const summary = typeof entry.summary === "string" ? entry.summary.trim() : "";
+  if (summary === CODEX_COMPACTION_SHIM_SUMMARY) return true;
+  return isNativeCodexCompaction(entry) && !summary;
+}
 
 export function messageText(message: unknown): string {
   if (!isRecord(message)) return "";

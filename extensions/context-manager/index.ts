@@ -3,7 +3,7 @@
  * folding (`context_status`, `fold_context`, `recall_context`) backed by Pi's `context_edit`
  * projection and append-only session history.
  *
- * `/compact [-c|--cached | -nc|--not-cached] [-m|--model <provider/id>] [-e|--effort <level>] [focus text]`
+ * `/compact [-codex | -c|--cached | -nc|--not-cached] [-m|--model <provider/id>] [-e|--effort <level>] [focus text]`
  */
 import type {
   ExtensionAPI,
@@ -40,6 +40,7 @@ import {
   type Stat,
   fileSection,
   isNativeCodex,
+  isOpaqueCodexCheckpoint,
   isRecord,
   mergeFiles,
   modelKey,
@@ -57,6 +58,7 @@ import {
 // Re-export public helpers & types for compatibility with direct imports.
 export {
   FOLD_ENTRY,
+  LEGACY_FOLD_ENTRY,
   NATIVE_SUMMARY_EFFORT,
   NATIVE_SUMMARY_MODEL,
 } from "./config.ts";
@@ -65,6 +67,7 @@ export {
   collectFoldFiles,
   estimateFoldAfterChars,
   foldDisclosure,
+  foldSpans,
   foldableTurns,
   listSynopses,
   normalizeFoldName,
@@ -72,7 +75,11 @@ export {
   selectFoldRange,
   shortenFoldCallArgs,
 } from "./fold.ts";
-export { formatRecalledEntry, paginateText } from "./recall.ts";
+export {
+  excerptAroundMatch,
+  formatRecalledEntry,
+  paginateText,
+} from "./recall.ts";
 export {
   capSummaryPayload,
   decide,
@@ -82,6 +89,7 @@ export {
 export {
   mergeFiles,
   type FoldRecord,
+  type FoldSpan,
   type FoldTurn,
   type Gate,
 } from "./shared.ts";
@@ -95,7 +103,7 @@ export {
 
 // ───────────────────────────── Extension ─────────────────────────────
 
-export default function compactCache(pi: ExtensionAPI): void {
+export default function contextManager(pi: ExtensionAPI): void {
   registerSubagentPatchCheck(pi);
   const snaps = new Map<string, Snapshot>();
   /** Payloads seen but not yet confirmed by a 200: rejected requests are not usable replay candidates. */
@@ -146,14 +154,14 @@ export default function compactCache(pi: ExtensionAPI): void {
     const fold = commands.findIndex(
       (command) =>
         /^fold(?::\d+)?$/.test(command.name) &&
-        /[/\\]compact-cache[/\\]index\.ts$/.test(
+        /[/\\]context-manager[/\\]index\.ts$/.test(
           command.sourceInfo?.path ?? "",
         ),
     );
     replayEnabled = optimizer < 0 || (fold >= 0 && optimizer < fold);
     if (!replayEnabled)
       throw new Error(
-        "compact-cache: snapshot replay is disabled. Load compact-cache after pi-cache-optimizer in settings.packages and remove any early -e entry.",
+        "context-manager: snapshot replay is disabled. Load context-manager after pi-cache-optimizer in settings.packages and remove any early -e entry.",
       );
   });
 
@@ -189,12 +197,12 @@ export default function compactCache(pi: ExtensionAPI): void {
     );
     // `compaction_end` clears the chat container right after this event, so a notify()
     // here is wiped. The widget lives outside the chat area and survives the rebuild.
-    ctx.ui.setWidget("compact-cache", [line, statDetail(pending)]);
+    ctx.ui.setWidget("context-manager", [line, statDetail(pending)]);
     pending = undefined;
   });
 
   pi.on("agent_start", (_e, ctx) =>
-    ctx.ui.setWidget("compact-cache", undefined),
+    ctx.ui.setWidget("context-manager", undefined),
   );
 
   pi.on("session_compact_failed", () => {
@@ -204,7 +212,7 @@ export default function compactCache(pi: ExtensionAPI): void {
   });
 
   pi.on("before_provider_request", (e, ctx) => {
-    if (!replayEnabled || isNativeCodex(ctx.model)) return;
+    if (!replayEnabled) return;
     const key = `${ctx.sessionManager.getSessionId()}|${modelKey(ctx.model)}`;
     // An ignored request can still have a response. Do not confirm a previous candidate.
     candidates.delete(key);
@@ -241,17 +249,54 @@ export default function compactCache(pi: ExtensionAPI): void {
     pending = undefined;
     const cur = ctx.model;
     if (!cur) return undefined;
-    // 不返回值：正好保留 pi-codex-native 已算好的压缩结果。
-    if (isNativeCodex(cur)) return undefined;
     const args =
       event.reason === "manual"
         ? parseArgs(event.customInstructions ?? "")
         : {
             c: false,
             nc: false,
+            codex: false,
             model: undefined,
             focus: event.customInstructions ?? "",
           };
+    if (args.codex && (args.c || args.nc)) {
+      ctx.ui.notify(
+        "/compact: -codex cannot be combined with -c/--cached or -nc/--not-cached.",
+        "error",
+      );
+      return { cancel: true };
+    }
+    const latestCompaction = [...event.branchEntries]
+      .reverse()
+      .find((e) => e.type === "compaction");
+    const opaqueCodexPrior = isOpaqueCodexCheckpoint(latestCompaction);
+    if (isNativeCodex(cur)) {
+      // 默认 `/compact`、`/compact -codex` 与自动压缩交由 pi-codex-native 执行服务端压缩；
+      // 仅在手动显式指定 `-c`/`-nc` 时由本扩展接管普通压缩。
+      if (event.reason !== "manual" || (!args.c && !args.nc)) return undefined;
+      if (opaqueCodexPrior && args.nc) {
+        ctx.ui.notify(
+          "context-manager: cannot run /compact -nc over an opaque Codex server checkpoint without a readable summary; use /compact -codex.",
+          "error",
+        );
+        return { cancel: true };
+      }
+    } else {
+      if (args.codex) {
+        ctx.ui.notify(
+          "/compact: -codex is only valid on openai-codex models.",
+          "error",
+        );
+        return { cancel: true };
+      }
+      if (opaqueCodexPrior) {
+        ctx.ui.notify(
+          "context-manager: cannot run local compaction over an opaque Codex server checkpoint without a readable summary; switch back to openai-codex and run /compact -codex.",
+          "error",
+        );
+        return { cancel: true };
+      }
+    }
     let target: M = cur;
     let finalModel: M = cur;
     let finalEffort: CompactThinking | undefined;
@@ -356,7 +401,7 @@ export default function compactCache(pi: ExtensionAPI): void {
         );
 
       if (!why && snap) {
-        ctx.ui.setStatus("compact-cache", "compacting (append)…");
+        ctx.ui.setStatus("context-manager", "compacting (append)…");
         try {
           // A changed thinking level does not break the prefix, so the new parameters
           // win instead of dropping to native on every later compaction.
@@ -406,7 +451,7 @@ export default function compactCache(pi: ExtensionAPI): void {
             };
           }
         } finally {
-          ctx.ui.setStatus("compact-cache", undefined);
+          ctx.ui.setStatus("context-manager", undefined);
         }
       }
     } catch (error) {
@@ -416,6 +461,13 @@ export default function compactCache(pi: ExtensionAPI): void {
     pending = stat;
     // An aborted run would throw its result away; do not spend a request on it.
     if (event.signal.aborted) return { cancel: true };
+    if (opaqueCodexPrior) {
+      ctx.ui.notify(
+        `context-manager: append compaction failed (${stat.tag}) and cannot fall back to local native compaction over an opaque Codex server checkpoint. Use /compact -codex.`,
+        "error",
+      );
+      return { cancel: true };
+    }
     return nativeCompact(
       ctx,
       event,
@@ -427,8 +479,8 @@ export default function compactCache(pi: ExtensionAPI): void {
   });
 }
 
-// ponytail: one runnable check, no framework. `COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts`.
-if (process.env.COMPACT_CACHE_SELFTEST) {
+// ponytail: one runnable check, no framework. `CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts`.
+if (process.env.CONTEXT_MANAGER_SELFTEST || process.env.COMPACT_CACHE_SELFTEST) {
   import("./selftest.ts")
     .then(({ runSelftest }) => runSelftest())
     .catch((err) => {

@@ -1120,3 +1120,35 @@ test("the provider surfaces a blocked replay before SSE or WebSocket can send", 
   }
   assert.equal(fetchCalls, 0);
 });
+
+test("manual /compact -c/-nc defers to local compaction while -codex stays remote", async (t) => {
+  const { handlers, ctx, notifications } = await nativeCompactionFixture(t);
+  const manual = (customInstructions) => ({
+    reason: "manual",
+    customInstructions,
+    signal: new AbortController().signal,
+  });
+  for (const flag of ["-c", "--cached", "-nc", "--not-cached", "-m fast -nc"]) {
+    notifications.length = 0;
+    assert.equal(
+      await handlers.get("session_before_compact")(manual(flag), ctx),
+      undefined,
+      `${flag} should defer to local compaction`,
+    );
+    assert.equal(notifications.length, 0, `${flag} should not emit remote failure notification`);
+  }
+  notifications.length = 0;
+  assert.deepEqual(
+    await handlers.get("session_before_compact")(manual("-codex -c"), ctx),
+    { cancel: true },
+    "conflicting -codex and -c cancels compaction",
+  );
+  assert.match(notifications.at(-1), /cannot be combined/);
+  notifications.length = 0;
+  await handlers.get("session_before_compact")(manual("-codex"), ctx);
+  assert.equal(
+    notifications.some((m) => /ignores custom \/compact guidance/.test(m)),
+    false,
+    "-codex alone does not warn about ignored custom guidance",
+  );
+});

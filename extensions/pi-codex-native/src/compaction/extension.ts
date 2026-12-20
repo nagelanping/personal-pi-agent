@@ -67,6 +67,38 @@ function clearReportedReplayFailures(sessionId: string): void {
 	reportedReplayFailures.delete(sessionId);
 }
 
+function parseManualCodexCompactFlags(customInstructions: string | undefined): {
+	codex: boolean;
+	localOverride: boolean;
+	strippedInstructions: string;
+} {
+	const raw = customInstructions ?? "";
+	let rest = raw.trim();
+	let codex = false;
+	let localOverride = false;
+	let consumedAny = false;
+	for (;;) {
+		let m: RegExpExecArray | null;
+		if ((m = /^(?:-codex|--codex)(?:\s+|$)/.exec(rest))) {
+			codex = true;
+			consumedAny = true;
+		} else if ((m = /^(?:-nc|--not-cached|-c|--cached)(?:\s+|$)/.exec(rest))) {
+			localOverride = true;
+			consumedAny = true;
+		} else if ((m = /^(?:-m|--model|-e|--effort)\s+(?:"[^"]*"|'[^']*'|[^\s"']+)(?:\s+|$)/.exec(rest))) {
+			consumedAny = true;
+		} else {
+			break;
+		}
+		rest = rest.slice(m[0].length);
+	}
+	return {
+		codex,
+		localOverride,
+		strippedInstructions: consumedAny ? rest : raw,
+	};
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -452,6 +484,19 @@ export default function registerNativeCompaction(
 		return JSON.stringify(result.compaction.details);
 	});
 	pi.on("session_before_compact", async (event, ctx) => {
+		if (ctx.model?.provider === "openai-codex" && ctx.model.api === "openai-codex-responses" && event.reason === "manual") {
+			const flags = parseManualCodexCompactFlags(event.customInstructions);
+			if (flags.codex && flags.localOverride) {
+				notify(ctx, "/compact: -codex cannot be combined with -c/--cached or -nc/--not-cached.");
+				return { cancel: true };
+			}
+			if (!flags.codex && flags.localOverride) {
+				return undefined;
+			}
+			if (flags.codex) {
+				event = { ...event, customInstructions: flags.strippedInstructions };
+			}
+		}
 		if (ctx.model?.provider === "openai-codex")
 			pi.events.emit("pi-codex-native/compaction/v1", {
 				version: 1,

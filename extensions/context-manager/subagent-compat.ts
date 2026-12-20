@@ -45,7 +45,7 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
       if (manifest.name !== "@gotgenes/pi-subagents") {
         if (declared)
           throw new Error(
-            `compact-cache: command ${name} declares ${PACKAGE_SOURCE} but its package is ${String(manifest.name)}.`,
+            `context-manager: command ${name} declares ${PACKAGE_SOURCE} but its package is ${String(manifest.name)}.`,
           );
         continue;
       }
@@ -54,10 +54,10 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
       const expectedHash = PATCHED_CONTEXTS[version];
       if (!expectedHash) {
         throw new Error(
-          `compact-cache: @gotgenes/pi-subagents ${version} is not supported. ` +
+          `context-manager: @gotgenes/pi-subagents ${version} is not supported. ` +
             "Do not use inherit_context until a patch for this version is added to " +
-            "extensions/compact-cache/compat/ and compact-cache is reloaded. " +
-            "See extensions/compact-cache/README.md.",
+            "extensions/context-manager/compat/ and context-manager is reloaded. " +
+            "See extensions/context-manager/README.md.",
         );
       }
 
@@ -69,9 +69,9 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
       const hash = createHash("sha256").update(context).digest("hex");
       if (hash !== expectedHash) {
         throw new Error(
-          `compact-cache: @gotgenes/pi-subagents ${version} context patch not detected. ` +
+          `context-manager: @gotgenes/pi-subagents ${version} context patch not detected. ` +
             "Do not use inherit_context until the patch is applied and Pi reloaded. " +
-            "See extensions/compact-cache/README.md.",
+            "See extensions/context-manager/README.md.",
         );
       }
     }

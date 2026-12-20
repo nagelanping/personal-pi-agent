@@ -1,52 +1,56 @@
-# compact-cache
+# context-manager
 
-`extensions/compact-cache/` 为 Pi 提供两层互补的上下文管理能力：
+`extensions/context-manager/` 为 Pi 提供两层互补的上下文管理能力：
 
 1. **增量上下文折叠（`context_status` / `fold_context` / `recall_context`）**：在完整会话尚未触发全量压缩前，由模型主动把已结束的旧回合收拢为精简提要（synopsis），通过 Pi 的 `context_edit` 投影折叠上下文，同时保留原始会话历史随时召回。
 2. **前缀缓存复用压缩（`/compact` 与自动压缩）**：在全量压缩时，于完整会话末尾追加检查点指令，尝试复用最近一次请求的前缀缓存；无法安全回放或生成失败时，由扩展调用 Pi 的 `compact()` 降级处理。切点、会话落盘、上下文重建及消息调度仍由 Pi 管理。
 
-当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时，本扩展不采集快照、不接管全量压缩，也禁用增量折叠（`fold_context`、`/fold`、`turn_end` 均拒绝写入 `context_edit`，`context_status` 返回 `foldingSupported: false` 且不返回候选），避免破坏 `pi-codex-native` 的远端压缩 replay 校验与前缀缓存；`recall_context` 保持只读可用，便于切模型后检索已有折叠笔记。
+当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时：
+
+- **默认 `/compact`、`/compact -codex`（或 `--codex`）及自动压缩**：交由 `pi-codex-native` 执行服务端压缩。
+- **手动 `/compact -c` / `-nc`**：`pi-codex-native` 放行，由 `context-manager` 接管执行普通压缩（`-c` 优先复用已采集的 wire payload 前缀缓存，自动适配 Codex prompt envelope；`-nc` 直接执行原生本地压缩）。
+- **增量折叠（`context_status` / `fold_context` / `recall_context` / `/fold`）**：同样可用（`pi-codex-native` 0.3.13+ 的 replay parity 已基于 `buildSessionProjection` 兼容 `context_edit`）。若最新一条压缩为原生 Codex 服务端压缩，折叠活跃区自动从该压缩条目之后开始，不触碰已进入服务端 `compactedWindow` 的区间。
 
 本文按本机 Pi 1.10.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
 
 ## 加载配置
 
-Pi 可以自动发现 `compact-cache`。同时使用 `pi-cache-optimizer` 时，在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/compact-cache/index.ts"`，使快照采集排在优化器之后。不要用 `-e` 重复加载该入口。若启动时定位到优化器排在采集器之后，扩展会报错并停用快照采集和回放，折叠、召回和原生压缩仍可用。修改配置后执行 `/reload`。
+Pi 可以自动发现 `context-manager`。同时使用 `pi-cache-optimizer` 时，在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/context-manager/index.ts"`，使快照采集排在优化器之后。不要用 `-e` 重复加载该入口。若启动时定位到优化器排在采集器之后，扩展会报错并停用快照采集和回放，折叠、召回和原生压缩仍可用。修改配置后执行 `/reload`。
 
 ### 子代理继承
 
-本机使用 `@gotgenes/pi-subagents` 27.0.0，`compact-cache` 同时支持 26.0.2 与 27.0.0。两者默认从原始分支继承历史；对应的本地补丁（[26.0.2](compat/pi-subagents-26.0.2.patch)、[27.0.0](compat/pi-subagents-27.0.0.patch)）改为从 Pi 的会话投影读取用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。后台子代理通知仍作为折叠边界，避免吞掉尚未领取的结果提示。
+本机使用 `@gotgenes/pi-subagents` 27.0.0，`context-manager` 同时支持 26.0.2 与 27.0.0。两者默认从原始分支继承历史；对应的本地补丁（[26.0.2](compat/pi-subagents-26.0.2.patch)、[27.0.0](compat/pi-subagents-27.0.0.patch)）改为从 Pi 的会话投影读取用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。后台子代理通知仍作为折叠边界，避免吞掉尚未领取的结果提示。
 
 从 `~/.pi/agent` 在未修改的对应版本安装上应用补丁：
 
 ```sh
 git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
-  extensions/compact-cache/compat/pi-subagents-27.0.0.patch
+  extensions/context-manager/compat/pi-subagents-27.0.0.patch
 ```
 
 Windows 原生 PowerShell（使用 Git for Windows）。当前目录不要求是 Git 仓库：
 
 ```powershell
 Set-Location "$HOME\.pi\agent\npm\node_modules\@gotgenes\pi-subagents"
-git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\compact-cache\compat\pi-subagents-27.0.0.patch"
+git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\pi-subagents-27.0.0.patch"
 ```
 
 如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。应用补丁后执行 `/reload`；重装或升级后需重新应用对应补丁。
 
-`compact-cache` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents`（通过 `packages` 或 `-e`），`compact-cache` 会在启动时将 `context.ts` 的 CRLF 换行转为 LF 后校验 SHA-256，即使工具白名单排除了 `subagent`。未检测到补丁时，Pi 报告扩展错误并继续启动，此时应避免使用 `inherit_context`。对于不在支持列表中的版本，`compact-cache` 同样报错并拒绝静默放行；新增支持版本时须同步添加补丁与校验哈希。
+`context-manager` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents`（通过 `packages` 或 `-e`），`context-manager` 会在启动时将 `context.ts` 的 CRLF 换行转为 LF 后校验 SHA-256，即使工具白名单排除了 `subagent`。未检测到补丁时，Pi 报告扩展错误并继续启动，此时应避免使用 `inherit_context`。对于不在支持列表中的版本，`context-manager` 同样报错并拒绝静默放行；新增支持版本时须同步添加补丁与校验哈希。
 
 ## 目录结构
 
 | 文件            | 职责                                                                                                                                                                                                                                                                              |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `index.ts`    | Pi 扩展主入口：会话生命周期、快照采集钩子、`session_before_compact` 编排、公共导出与 `COMPACT_CACHE_SELFTEST` 触发。                                                                                                                                                          |
+| `index.ts`    | Pi 扩展主入口：会话生命周期、快照采集钩子、`session_before_compact` 编排、公共导出与 `CONTEXT_MANAGER_SELFTEST` 触发。                                                                                                                                                          |
 | `config.ts`   | 用户可改配置（`NATIVE_SUMMARY_MODEL`、`NATIVE_SUMMARY_EFFORT`）与预算、TTL、目录、折叠/召回常量。                                                                                                                                                                             |
 | `shared.ts`   | 共享 TypeScript 类型定义与跨模块基础纯函数（`isRecord`、`modelKey`、`isNativeCodex`、`messageText`、`mergeFiles`、`fileSection`、`stripFileSections` 等）。                                                                                                         |
 | `replay.ts`   | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。                                                                     |
 | `summary.ts`  | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。                            |
-| `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
-| `recall.ts`   | 原始分支记录格式化（`formatRecalledEntry`）、码点安全分页（`paginateText`）与 `recall_context` 工具。                                                                                                                                                                       |
-| `selftest.ts` | 完整自检套件，由 `COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts` 触发，也可直接运行。                                                                                                                                                                          |
+| `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `foldSpans` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
+| `recall.ts`   | 原始分支记录格式化（`formatRecalledEntry`）、搜索命中摘录（`excerptAroundMatch`）、码点安全分页（`paginateText`）与 `recall_context` 工具。                                                                                                                                     |
+| `selftest.ts` | 完整自检套件，由 `CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts` 触发，也可直接运行。                                                                                                                                                                          |
 
 ## 增量上下文折叠
 
@@ -58,23 +62,23 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\compact-cache\compat\pi
 /fold [可选范围或侧重说明]
 ```
 
-`/fold` 仅在空闲时执行：先本地检查是否存在可折叠旧回合（无候选时直接提示，不发起模型请求），存在候选时通过 `sendUserMessage` 发送精简折叠指令，引导模型先调 `context_status` 再一次性批量调用 `fold_context`。日常工具提示保持低频成批原则，避免频繁零碎折叠破坏 KV 前缀缓存。
+`/fold` 仅在空闲时执行：先本地检查是否存在可折叠旧回合（无候选时直接提示，不发起模型请求），存在候选时将当前用量、连续可折叠区间（`spans`）与候选列表直接内联进精简折叠指令并通过 `sendUserMessage` 发送，引导模型一轮直接批量调用 `fold_context`（仅在候选被截断时才需调用 `context_status`）。日常工具提示保持低频成批原则，避免频繁零碎折叠破坏 KV 前缀缓存。
 
 | 工具 | 作用 |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表、受保护的最近 4 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`），以及按时间从早到晚排列的可折叠候选回合（含 `startId`、`endId`、摘录与 token 估算）。 |
-| `fold_context` | 串行执行（`executionMode: "sequential"`）。校验 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息、工具结果的总投影字符数，无净节省时不提交）。`core` 作为简短线索留在活跃窗口中，`body` 保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项）。 |
-| `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要；仅传 `name` 时读取提要正文；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
+| `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表（含 `active` 与 `hasNotes` 标记）、受保护的最近 3 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`）、按连续边界汇总的区间列表（`spans`），以及按时间从早到晚排列的可折叠候选回合（默认最多 20 条，含 `group`、`startId`、`endId`、摘录、工具调用数与 token 估算）。 |
+| `fold_context` | 串行执行（`executionMode: "sequential"`）。校验同一连续组内的 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息、工具结果的总投影字符数，无净节省时不提交并给出告警通知）。`core` 作为简短线索留在活跃窗口中；`body` 可选，用于保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项），纯噪声支线可省略。 |
+| `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要（标注 `[archived]` / `[core-only]`）；仅传 `name` 时读取提要正文及关联文件清单；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目；字面搜索命中超长条目时自动围绕命中位置摘录上下文并提示用 `entryId` 查全文）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的完整文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
 
 ### 边界规则与投影机制
 
-- **保护区与合法性**：`foldableTurns` 以完整 `user` 回合划界，保护最近 4 个用户回合（且末轮恒不可选）；仅扫描最新 `compaction` 的 `firstKeptEntryId` 之后的活跃区域。候选回合内只允许 `user` / `assistant` / `toolResult` 消息，要求工具调用与结果严格配对、末条为 `stop` 的 `assistant`，不跨越 `compaction`、`custom_message`、`branch_summary` 或外部 `context_edit`。
+- **保护区与合法性**：`foldableTurns` 以完整 `user` 回合划界，保护最近 3 个用户回合（含当前回合，且末轮恒不可选）；仅扫描最新 `compaction` 的 `firstKeptEntryId` 之后的活跃区域。候选回合内只允许 `user` / `assistant` / `toolResult` 消息，要求工具调用与结果严格配对、末条为 `stop` 的 `assistant`，不跨越 `compaction`、`custom_message`、`branch_summary` 或外部 `context_edit`，并按连续性分配 `group` 编号。
 - **回合边界提交（`turn_end`）**：仅当 `event.outcome === "completed"` 且对应工具调用未报错、并再次通过范围与净节省门控时提交。对每个已验证的计划写入：
-  1. `custom` 条目（`compact-cache.fold`）：记录提要元数据、`core`、`body`、`targetIds`、`bodyTargetId` 与结构化文件操作清单（`files`：`read` / `write` / `edit`）。
+  1. `custom` 条目（`context-manager.fold`，读取时同时兼容旧版 `compact-cache.fold`）：记录提要元数据、`core`、`body`、`targetIds`、`bodyTargetId` 与结构化文件操作清单（`files`：`read` / `write` / `edit`）。
   2. 首条 `targetIds[0]` 的 `context_edit`：替换为精简折叠标记（含提要名、条目数、token 估算、`core` 与召回提示）。
   3. 其余 `targetIds[1..]` 的 `context_edit`：设为 `null`，从 LLM 投影中省略。
-  4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，仅在存在目标 `fold_context` 调用时将其 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
-- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 正文缩短的 `assistant` 回合，在移出最近 4 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），避免仅出现在折叠回合中的文件操作漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
+  4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，仅在存在非空 `body` 的目标 `fold_context` 调用时将其 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
+- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 正文缩短的 `assistant` 回合，在移出最近 3 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），避免仅出现在折叠回合中的文件操作漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
 - **与缓存压缩的配合**：折叠提交会清除未确认的候选快照；由于投影前缀已变化，紧接其后的 `/compact -c` 会在前缀校验时安全降级为 native，待下一轮正常请求获得 HTTP 200 后自动建立新快照。全量压缩提示词也会保留折叠标记中的提要名与核心结论作为召回路标。
 
 ## 全量压缩：窗口与输出预算
@@ -129,7 +133,7 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 
 快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
 
-默认落盘目录为 `~/.pi/agent/compact-cache/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放 `version: 2` 的快照，避免复用可能在 payload 改写前采集的旧数据。超过 32M 字符不写，启动时清理 7 天未更新的文件。
+默认落盘目录为 `~/.pi/agent/context-manager/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放 `version: 2` 的快照，避免复用可能在 payload 改写前采集的旧数据。超过 32M 字符不写，启动时清理 7 天未更新的文件。
 
 快照不收集请求头，但 payload 仍含对话内容。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。Windows 由文件系统 ACL 控制访问，扩展不设置或检查 ACL。请将 agent 目录放在受限位置，并确认快照目录和已有快照未向其他普通用户开放。
 
@@ -165,35 +169,35 @@ native 保留两次尝试：
 ## 使用与验证
 
 ```text
-/compact [-c|--cached | -nc|--not-cached] [-m|--model <provider/id>] [-e|--effort <level>] [focus text]
+/compact [-codex|--codex | -c|--cached | -nc|--not-cached] [-m|--model <provider/id>] [-e|--effort <level>] [focus text]
 ```
 
-开关从行首连续解析，遇到非开关文本即停止，剩余部分作为 focus。`-nc` 优先于 `-c`。只有手动压缩解析这些开关。
+开关从行首连续解析，遇到非开关文本即停止，剩余部分作为 focus。`-nc` 优先于 `-c`；`-codex` 仅用于 `openai-codex` 模型且不能与 `-c`/`-nc` 同时指定。只有手动压缩解析这些开关。
 
-每次压缩的成功或失败信息写入 `~/.pi/agent/compact-cache.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
+每次压缩的成功或失败信息写入 `~/.pi/agent/context-manager.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
 
 集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
 在 agent 目录用 Bash 运行：
 
 ```bash
-COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
-PI_CACHE_RETENTION=long COMPACT_CACHE_SELFTEST=1 bun extensions/compact-cache/index.ts
-node --test extensions/compact-cache/tests/compact-cache-compat.test.mjs
-bun test extensions/compact-cache/tests/subagent-inheritance.test.ts
+CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
+PI_CACHE_RETENTION=long CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
+node --test extensions/context-manager/tests/context-manager-compat.test.mjs
+bun test extensions/context-manager/tests/subagent-inheritance.test.ts
 ```
 
 Windows 原生 PowerShell：
 
 ```powershell
 Set-Location "$HOME\.pi\agent"
-$env:COMPACT_CACHE_SELFTEST = '1'
+$env:CONTEXT_MANAGER_SELFTEST = '1'
 $env:PI_CACHE_RETENTION = $null
-bun extensions/compact-cache/index.ts
+bun extensions/context-manager/index.ts
 $env:PI_CACHE_RETENTION = 'long'
-bun extensions/compact-cache/index.ts
-$env:COMPACT_CACHE_SELFTEST = $null
+bun extensions/context-manager/index.ts
+$env:CONTEXT_MANAGER_SELFTEST = $null
 $env:PI_CACHE_RETENTION = $null
-node --test extensions/compact-cache/tests/compact-cache-compat.test.mjs
-bun test extensions/compact-cache/tests/subagent-inheritance.test.ts
+node --test extensions/context-manager/tests/context-manager-compat.test.mjs
+bun test extensions/context-manager/tests/subagent-inheritance.test.ts
 ```

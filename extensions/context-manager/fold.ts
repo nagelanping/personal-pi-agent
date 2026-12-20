@@ -7,6 +7,7 @@ import type {
 import { randomUUID } from "node:crypto";
 import {
   FOLD_ENTRY,
+  LEGACY_FOLD_ENTRY,
   MAX_FOLD_BODY,
   MAX_FOLD_CORE,
   MAX_FOLD_NAME,
@@ -15,10 +16,11 @@ import {
 import {
   type Files,
   type FoldRecord,
+  type FoldSpan,
   type FoldTurn,
   type M,
   type PendingFold,
-  isNativeCodex,
+  isNativeCodexCompaction,
   isRecord,
   mergeFiles,
   messageText,
@@ -54,11 +56,15 @@ export function foldDisclosure(
   core: string,
   entryCount: number,
   tokens: number,
+  hasBody = true,
 ): string {
+  const recallHint = hasBody
+    ? `Recall: recall_context(name="${name}") for notes, or add query="" for turn text.`
+    : `Recall: recall_context(name="${name}", query="") for turn text.`;
   return [
     `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
     core.trim(),
-    `Recall: recall_context(name="${name}") for notes, or add query="" for turn text.`,
+    recallHint,
   ].join("\n");
 }
 
@@ -80,12 +86,40 @@ function isFoldRecord(data: unknown): data is FoldRecord {
   );
 }
 
+export function activeBoundaryIndex(branch: readonly SessionEntry[]): number {
+  let latestCompaction:
+    | Extract<SessionEntry, { type: "compaction" }>
+    | undefined;
+  let latestCompIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i];
+    if (e.type === "compaction") {
+      latestCompaction = e;
+      latestCompIdx = i;
+      break;
+    }
+  }
+  if (!latestCompaction) return 0;
+  // Native Codex server compaction replaces pre-compaction kept turns with an opaque
+  // `compactedWindow`; only turns after the compaction entry remain live and foldable.
+  if (isNativeCodexCompaction(latestCompaction)) {
+    return latestCompIdx + 1;
+  }
+  return latestCompaction.firstKeptEntryId
+    ? Math.max(
+        0,
+        branch.findIndex((e) => e.id === latestCompaction!.firstKeptEntryId),
+      )
+    : branch.length;
+}
+
 export function listSynopses(branch: readonly SessionEntry[]): FoldRecord[] {
   const records: FoldRecord[] = [];
   for (const entry of branch) {
     if (
       entry.type === "custom" &&
-      entry.customType === FOLD_ENTRY &&
+      (entry.customType === FOLD_ENTRY ||
+        entry.customType === LEGACY_FOLD_ENTRY) &&
       isFoldRecord(entry.data)
     ) {
       records.push(entry.data);
@@ -123,24 +157,7 @@ export function foldableTurns(
     if (!isAllowedBodyEdit) blocked.add(entry.targetId);
   }
 
-  let latestCompaction:
-    | Extract<SessionEntry, { type: "compaction" }>
-    | undefined;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i];
-    if (e.type === "compaction") {
-      latestCompaction = e;
-      break;
-    }
-  }
-  const boundary = latestCompaction
-    ? latestCompaction.firstKeptEntryId
-      ? Math.max(
-          0,
-          branch.findIndex((e) => e.id === latestCompaction!.firstKeptEntryId),
-        )
-      : branch.length
-    : 0;
+  const boundary = activeBoundaryIndex(branch);
 
   const visible = new Map(
     projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
@@ -153,6 +170,8 @@ export function foldableTurns(
 
   const result: FoldTurn[] = [];
   const limit = starts.length - Math.max(1, k);
+  let group = 0;
+  let prevEndBranchIdx = -1;
   for (let n = 0; n < limit; n++) {
     const start = starts[n];
     const span = branch.slice(start, starts[n + 1]);
@@ -208,13 +227,22 @@ export function foldableTurns(
     )
       continue;
 
+    const endBranchIdx = start + span.lastIndexOf(last);
+    const contiguous =
+      prevEndBranchIdx >= 0 &&
+      branch
+        .slice(prevEndBranchIdx + 1, start)
+        .every((e) => !isContextEntry(e));
+    if (!contiguous) group++;
+    prevEndBranchIdx = endBranchIdx;
+
     const first = branch[start];
     const excerpt = Array.from(
       messageText(first.type === "message" ? first.message : undefined)
         .replace(/\s+/g, " ")
         .trim(),
     )
-      .slice(0, 60)
+      .slice(0, 80)
       .join("");
     const chars = context.reduce(
       (sum, e) => sum + projectedChars(visible.get(e.id)),
@@ -228,9 +256,34 @@ export function foldableTurns(
       excerpt,
       chars,
       tokens,
+      group,
+      toolCalls: seenCalls.size,
     });
   }
   return result;
+}
+
+export function foldSpans(turns: readonly FoldTurn[]): FoldSpan[] {
+  const spans: FoldSpan[] = [];
+  for (const t of turns) {
+    const cur = spans[spans.length - 1];
+    if (cur && cur.group === t.group) {
+      cur.endId = t.endId;
+      cur.turnCount += 1;
+      cur.entryCount += t.entryIds.length;
+      cur.tokens += t.tokens;
+    } else {
+      spans.push({
+        group: t.group,
+        startId: t.startId,
+        endId: t.endId,
+        turnCount: 1,
+        entryCount: t.entryIds.length,
+        tokens: t.tokens,
+      });
+    }
+  }
+  return spans;
 }
 
 export function selectFoldRange(
@@ -242,8 +295,17 @@ export function selectFoldRange(
 ): { entryIds: string[]; turnCount: number; chars: number; tokens: number } {
   const turns = foldableTurns(branch, projection, k);
   const start = turns.findIndex((t) => t.startId === startId);
+  if (start < 0)
+    throw new Error(
+      `startId "${startId}" is not a foldable turn start; call context_status to inspect eligible candidates`,
+    );
   const end = turns.findIndex((t) => t.endId === endId);
-  if (start < 0 || end < start) throw new Error("fold range is not eligible");
+  if (end < 0)
+    throw new Error(
+      `endId "${endId}" is not a foldable turn end; call context_status to inspect eligible candidates`,
+    );
+  if (end < start)
+    throw new Error(`endId "${endId}" precedes startId "${startId}"`);
   const selected = turns.slice(start, end + 1);
   const entryIds = selected.flatMap((t) => t.entryIds);
   const from = branch.findIndex((e) => e.id === startId);
@@ -253,7 +315,9 @@ export function selectFoldRange(
     rawContext.length !== entryIds.length ||
     rawContext.some((e, i) => e.id !== entryIds[i])
   ) {
-    throw new Error("fold range crosses a non-foldable boundary");
+    throw new Error(
+      "fold range crosses a non-foldable boundary; fold contiguous groups separately (see spans/group in context_status)",
+    );
   }
   const chars = selected.reduce((sum, t) => sum + t.chars, 0);
   return {
@@ -372,13 +436,27 @@ export function estimateFoldAfterChars(
   entryCount: number,
   beforeTokens: number,
   model?: Pick<M, "api" | "provider" | "id">,
+  hasBody = true,
 ): number {
-  const disclosure = foldDisclosure(name, core, entryCount, beforeTokens);
+  const disclosure = foldDisclosure(
+    name,
+    core,
+    entryCount,
+    beforeTokens,
+    hasBody,
+  );
   const replacedFirst = firstProjectedMessages?.length
     ? firstProjectedMessages.map((m) =>
         isRecord(m) ? { ...m, content: disclosure } : m,
       )
     : [{ role: "user", content: disclosure, timestamp: 0 }];
+  const callArgs: Record<string, unknown> = {
+    startId,
+    endId,
+    name,
+    core,
+    ...(hasBody ? { body: `[saved to synopsis/${name}]` } : {}),
+  };
   const shortenedAssistant = [
     {
       role: "assistant",
@@ -387,13 +465,7 @@ export function estimateFoldAfterChars(
           type: "toolCall",
           id: "call_fold_context_0000",
           name: "fold_context",
-          arguments: {
-            startId,
-            endId,
-            name,
-            core,
-            body: `[saved to synopsis/${name}]`,
-          },
+          arguments: callArgs,
         },
       ],
       usage: {
@@ -467,63 +539,58 @@ export function registerFold(
     name: "context_status",
     label: "Context Status",
     description: [
-      "Inspect current context window usage, existing folded synopses, and older complete turns eligible for folding via fold_context.",
-      "Use this before calling fold_context to pick contiguous startId..endId spans that are large enough to yield meaningful token savings.",
+      "Inspect current context window usage, existing folded synopses, contiguous foldable spans, and older complete turns eligible for folding via fold_context.",
+      "Use `spans` to pick a contiguous `startId..endId` range directly without crossing non-foldable boundaries.",
     ].join("\n"),
     promptSnippet:
       "Inspect context window usage and older turns eligible for incremental folding",
     parameters: {
       type: "object",
       properties: {
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "0-based candidate index offset for pagination (default 0).",
+        },
         limit: {
           type: "integer",
           minimum: 1,
           maximum: 50,
           description:
-            "Maximum number of oldest foldable turns to return (default 10, max 50).",
+            "Maximum number of foldable turns to return starting at offset (default 20, max 50).",
         },
       },
     } as never,
     async execute(_id, rawParams, _signal, _onUpdate, ctx) {
       try {
         const params = isRecord(rawParams) ? rawParams : {};
+        const offset =
+          typeof params.offset === "number" &&
+          Number.isSafeInteger(params.offset)
+            ? Math.max(0, params.offset)
+            : 0;
         const limit =
           typeof params.limit === "number" && Number.isSafeInteger(params.limit)
             ? Math.max(1, Math.min(50, params.limit))
-            : 10;
+            : 20;
         const branch = ctx.sessionManager.getBranch();
+        const boundary = activeBoundaryIndex(branch);
+        const activeIds = new Set(branch.slice(boundary).map((e) => e.id));
         const synopses = listSynopses(branch).map((s) => ({
           name: s.name,
-          core: s.core,
           entryCount: s.targetIds.length,
           turnCount: s.turnCount,
           tokens: s.tokens,
+          active: s.targetIds.some((id) => activeIds.has(id)),
+          hasNotes: Boolean(s.body),
         }));
-        if (isNativeCodex(ctx.model)) {
-          return {
-            content: toolText(
-              JSON.stringify(
-                {
-                  usage: ctx.getContextUsage() ?? null,
-                  foldingSupported: false,
-                  foldingDisabledReason:
-                    "Native Codex uses server-side compaction (pi-codex-native); client-side context folding is disabled to avoid replay mismatch and cache invalidation.",
-                  protectedTurns: PROTECTED_TURNS,
-                  completedFolds: synopses.length,
-                  synopses,
-                  totalCandidates: 0,
-                  totalFoldableTokens: 0,
-                  candidates: [],
-                },
-                null,
-                2,
-              ),
-            ),
-            details: undefined,
-          };
-        }
         const projection = ctx.sessionManager.buildSessionProjection();
         const turns = foldableTurns(branch, projection);
+        const spans = foldSpans(turns);
+        const page = turns.slice(offset, offset + limit);
+        const nextOffset =
+          offset + page.length < turns.length ? offset + page.length : null;
         return {
           content: toolText(
             JSON.stringify(
@@ -535,12 +602,23 @@ export function registerFold(
                 synopses,
                 totalCandidates: turns.length,
                 totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
-                candidates: turns.slice(0, limit).map((t) => ({
+                ...(turns.length === 0
+                  ? {
+                      emptyReason: `No eligible completed turns outside the latest ${PROTECTED_TURNS} protected user turns.`,
+                    }
+                  : {}),
+                offset,
+                nextOffset,
+                truncated: nextOffset !== null,
+                spans,
+                candidates: page.map((t) => ({
+                  group: t.group,
                   startId: t.startId,
                   endId: t.endId,
                   excerpt: t.excerpt,
                   tokens: t.tokens,
                   entryCount: t.entryIds.length,
+                  toolCalls: t.toolCalls,
                 })),
               },
               null,
@@ -561,30 +639,31 @@ export function registerFold(
     description: [
       "Collapse one or more contiguous older completed turns (from context_status) into a compact synopsis at turn end.",
       "How to use effectively:",
-      "- Combine an entire finished subtask or exploratory detour into ONE fold_context call (first turn's startId to last turn's endId) instead of folding tiny single turns; folds that do not produce net context savings are rejected.",
+      "- Combine an entire finished subtask or exploratory detour within the same contiguous `group` into ONE fold_context call (first turn's startId to last turn's endId); folds without net context savings are rejected.",
       "- Keep `core` concise (1-3 sentences, typically < 300 chars): it stays inline in the active context window as your recall index.",
-      "- Put exact details (file paths, symbols, commands, error messages, ruled-out paths, open items) in `body`: it is stripped from active context at turn end and saved losslessly for recall_context.",
-      "- The latest 4 user turns and the current turn are protected. Original turns stay intact in session history.",
+      "- Put exact details (file paths, symbols, commands, errors, ruled-out paths, open items) in optional `body`: stripped from active context at turn end and saved losslessly for recall_context. Omit `body` for pure-noise detours that need no extra notes.",
+      "- Do not repeat folded content in your assistant prose on the same turn; verbose commentary reduces net savings and can cause the fold to be skipped at turn end.",
+      `- The latest ${PROTECTED_TURNS} user turns (including the current turn) are protected. Original turns remain intact in session history.`,
     ].join("\n"),
     promptSnippet:
       "Fold older completed turns into a compact synopsis (lossless; recoverable via recall_context)",
     promptGuidelines: [
-      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a heavy subtask or noisy detour, then collapse the whole finished span in one `fold_context` call.",
-      "Use `recall_context` to retrieve notes, message text, or tool calls from folded turns.",
+      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a heavy subtask or noisy detour when context usage is meaningful, then collapse the whole finished span in one `fold_context` call.",
+      "Use `recall_context` to retrieve synopsis notes or search original message text and tool calls across folded or compacted turns.",
     ],
     executionMode: "sequential",
     parameters: {
       type: "object",
-      required: ["startId", "endId", "name", "core", "body"],
+      required: ["startId", "endId", "name", "core"],
       properties: {
         startId: {
           type: "string",
-          description: "Start entry ID from a context_status candidate.",
+          description: "Start entry ID from a context_status candidate or span.",
         },
         endId: {
           type: "string",
           description:
-            "End entry ID from the same or a later contiguous context_status candidate.",
+            "End entry ID from the same or a later candidate in the same contiguous group.",
         },
         name: {
           type: "string",
@@ -601,18 +680,13 @@ export function registerFold(
           type: "string",
           maxLength: MAX_FOLD_BODY,
           description:
-            "Detailed reference notes saved in session history (paths, symbols, commands, outcomes, ruled-out paths, open items); stripped from active context at turn end.",
+            "Optional detailed reference notes saved in session history (paths, symbols, commands, outcomes, ruled-out paths, open items); stripped from active context at turn end.",
         },
       },
     } as never,
     async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
       try {
         if (signal?.aborted) throw new Error("aborted");
-        if (isNativeCodex(ctx.model)) {
-          throw new Error(
-            "fold_context is disabled on native Codex models (managed by server-side compaction in pi-codex-native).",
-          );
-        }
         const p = isRecord(rawParams) ? rawParams : {};
         const startId = typeof p.startId === "string" ? p.startId : "";
         const endId = typeof p.endId === "string" ? p.endId : "";
@@ -620,14 +694,21 @@ export function registerFold(
           typeof p.name === "string" ? normalizeFoldName(p.name) : undefined;
         const core = typeof p.core === "string" ? p.core.trim() : "";
         const body = typeof p.body === "string" ? p.body.trim() : "";
-        if (
-          !name ||
-          !core ||
-          !body ||
-          core.length > MAX_FOLD_CORE ||
-          body.length > MAX_FOLD_BODY
-        ) {
-          throw new Error("invalid name, core, or body");
+        if (!name) {
+          throw new Error(
+            `invalid name: must be 1..${MAX_FOLD_NAME} printable chars`,
+          );
+        }
+        if (!core || core.length > MAX_FOLD_CORE) {
+          throw new Error(
+            `invalid core: must be non-empty and <= ${MAX_FOLD_CORE} chars`,
+          );
+        }
+        if (p.body !== undefined && typeof p.body !== "string") {
+          throw new Error("invalid body: must be a string when provided");
+        }
+        if (body.length > MAX_FOLD_BODY) {
+          throw new Error(`invalid body: must be <= ${MAX_FOLD_BODY} chars`);
         }
         const branch = ctx.sessionManager.getBranch();
         const existing = listSynopses(branch);
@@ -654,6 +735,7 @@ export function registerFold(
           range.entryIds.length,
           range.tokens,
           ctx.model,
+          Boolean(body),
         );
         if (range.chars <= afterChars) {
           throw new Error(
@@ -681,7 +763,7 @@ export function registerFold(
         pendingFolds.set(toolCallId, plan);
         return {
           content: toolText(
-            `Queued fold synopsis/${name} (${range.turnCount} turn(s), ${range.entryIds.length} entries, ~${range.tokens} tokens). Will commit at turn end.`,
+            `Queued fold synopsis/${name} (${range.turnCount} turn(s), ${range.entryIds.length} entries, ~${range.tokens} tokens). Commit at turn end is subject to final validation and net savings.`,
           ),
           details: {
             synopsis: {
@@ -704,36 +786,53 @@ export function registerFold(
     async handler(args, ctx) {
       if (!ctx.isIdle()) {
         ctx.ui.notify(
-          "compact-cache: agent is busy; run /fold when idle.",
+          "context-manager: agent is busy; run /fold when idle.",
           "warning",
         );
         return;
       }
-      if (isNativeCodex(ctx.model)) {
-        ctx.ui.notify(
-          "compact-cache: /fold is disabled on native Codex models (use server-side /compact via pi-codex-native).",
-          "info",
-        );
-        return;
-      }
+      const branch = ctx.sessionManager.getBranch();
       const turns = foldableTurns(
-        ctx.sessionManager.getBranch(),
+        branch,
         ctx.sessionManager.buildSessionProjection(),
       );
       if (!turns.length) {
         ctx.ui.notify(
-          `compact-cache: no foldable older turns yet (latest ${PROTECTED_TURNS} user turns are protected).`,
+          `context-manager: no foldable older turns yet (latest ${PROTECTED_TURNS} user turns are protected).`,
           "info",
         );
         return;
       }
+      const spans = foldSpans(turns);
+      const usage = ctx.getContextUsage();
+      const previewLimit = 20;
+      const snapshot = {
+        usage: usage ?? null,
+        totalCandidates: turns.length,
+        totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
+        offset: 0,
+        nextOffset: turns.length > previewLimit ? previewLimit : null,
+        truncated: turns.length > previewLimit,
+        spans,
+        candidates: turns.slice(0, previewLimit).map((t) => ({
+          group: t.group,
+          startId: t.startId,
+          endId: t.endId,
+          excerpt: t.excerpt,
+          tokens: t.tokens,
+          toolCalls: t.toolCalls,
+        })),
+      };
       const focus = args.trim();
       const prompt = [
         "[CONTEXT FOLD REQUEST]",
-        "1. Call `context_status` to inspect foldable older turns and token counts.",
-        "2. Merge completed older subtasks or detours into 1 (at most 2) contiguous `fold_context` call(s) with clear net savings; do not fold tiny turns individually. Keep `core` concise (1-3 sentences) and put exact paths, symbols, commands, errors, ruled-out paths, and open items in `body`.",
+        "1. Use the foldable candidates below directly. If `truncated` is true and you need later turns, call `context_status` with the provided `nextOffset`.",
+        "2. Merge completed older subtasks or detours within the same contiguous `group` into 1 (at most 2) `fold_context` call(s) with clear net savings; do not fold tiny turns individually. Keep `core` concise (1-3 sentences), put exact details in optional `body` (or omit `body` for pure noise), and keep your reply brief so assistant prose does not offset savings.",
         "3. If nothing is worth folding yet, explain briefly without calling `fold_context`.",
         ...(focus ? [`User focus: ${focus}`] : []),
+        "",
+        "Foldable status:",
+        JSON.stringify(snapshot, null, 2),
       ].join("\n");
       await pi.sendUserMessage(prompt, { expandPromptTemplates: false });
     },
@@ -742,7 +841,7 @@ export function registerFold(
   pi.on("turn_end", (event, ctx) => {
     if (!pendingFolds.size) return;
     try {
-      if (event.outcome !== "completed" || isNativeCodex(ctx.model)) return;
+      if (event.outcome !== "completed") return;
       const succeeded: PendingFold[] = [];
       for (const result of event.toolResults) {
         const plan = pendingFolds.get(result.toolCallId);
@@ -846,6 +945,7 @@ export function registerFold(
           plan.core,
           plan.targetIds.length,
           range.tokens,
+          Boolean(plan.body),
         );
         const firstMsgs = visible.get(plan.targetIds[0]);
         const replacedFirst = firstMsgs?.length
@@ -859,10 +959,12 @@ export function registerFold(
         if (range.chars <= replacedFirstChars + resultChars) continue;
 
         for (const id of plan.targetIds) usedTargets.add(id);
-        bodyReplacements.set(
-          plan.toolCallId,
-          `[saved to synopsis/${plan.name}]`,
-        );
+        if (plan.body) {
+          bodyReplacements.set(
+            plan.toolCallId,
+            `[saved to synopsis/${plan.name}]`,
+          );
+        }
         staged.push({
           plan,
           range,
@@ -876,9 +978,10 @@ export function registerFold(
 
       // Authoritative apples-to-apples net-savings gate on the exact projected delta:
       // compare removed target chars against disclosure + shortened assistant + tool results.
-      const shortenedResult = baseAssistantContent
-        ? shortenFoldCallArgs(baseAssistantContent, bodyReplacements)
-        : undefined;
+      const shortenedResult =
+        baseAssistantContent && bodyReplacements.size
+          ? shortenFoldCallArgs(baseAssistantContent, bodyReplacements)
+          : undefined;
       const effectiveAssistantAfter = assistantDeleted
         ? undefined
         : existingAssistantDraft?.type === "context_edit" &&
@@ -910,7 +1013,13 @@ export function registerFold(
           (sum, item) => sum + item.replacedFirstChars + item.resultChars,
           0,
         ) + assistantAfterChars;
-      if (totalBeforeChars <= totalAfterChars) return;
+      if (totalBeforeChars <= totalAfterChars) {
+        ctx.ui.notify(
+          "context-manager: skipped fold (no net context savings after assistant turn).",
+          "warning",
+        );
+        return;
+      }
 
       const committedNames: string[] = [];
       for (const { plan, range, disclosure } of staged) {
@@ -921,7 +1030,10 @@ export function registerFold(
           core: plan.core,
           body: plan.body,
           targetIds: plan.targetIds,
-          bodyTargetId: event.messageEntryId || undefined,
+          bodyTargetId:
+            plan.body && event.messageEntryId
+              ? event.messageEntryId
+              : undefined,
           turnCount: plan.turnCount,
           tokens: range.tokens,
           files: collectFoldFiles(branch, plan.targetIds),

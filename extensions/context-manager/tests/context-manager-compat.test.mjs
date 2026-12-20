@@ -36,9 +36,9 @@ test("recall preserves text whitespace and marks omitted images", async () => {
   assert.ok(assistant.endsWith("\n  indented\n\n"));
 });
 
-test("compact-cache compatibility with installed Pi", async () => {
+test("context-manager compatibility with installed Pi", async () => {
   const temp = mkdtempSync(
-    join(tmpdir(), "pi-ext-review-context-compact-cache-"),
+    join(tmpdir(), "pi-ext-review-context-manager-"),
   );
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousRetention = process.env.PI_CACHE_RETENTION;
@@ -690,18 +690,104 @@ test("compact-cache compatibility with installed Pi", async () => {
     };
     calls.length = 0;
     assert.equal(
-      await call("session_before_compact", event(), codexCtx),
+      await call("session_before_compact", event(""), codexCtx),
       undefined,
+      "default /compact on native Codex defers to pi-codex-native",
+    );
+    assert.equal(
+      await call("session_before_compact", event("-codex"), codexCtx),
+      undefined,
+      "/compact -codex on native Codex defers to pi-codex-native",
     );
     assert.equal(
       calls.length,
       0,
-      "native Codex remains owned by the other extension",
+      "default and -codex remain owned by pi-codex-native",
     );
+    const codexConflict = await call(
+      "session_before_compact",
+      event("-codex -c"),
+      codexCtx,
+    );
+    assert.deepEqual(
+      codexConflict,
+      { cancel: true },
+      "-codex combined with -c is cancelled",
+    );
+    const codexManualNc = await call(
+      "session_before_compact",
+      event("-nc"),
+      codexCtx,
+    );
+    assert.ok(
+      codexManualNc?.compaction,
+      "manual /compact -nc on native Codex runs local compaction",
+    );
+    assert.equal(calls.length, 1);
+    const codexManualC = await call(
+      "session_before_compact",
+      event("-c"),
+      codexCtx,
+    );
+    assert.ok(
+      codexManualC?.compaction,
+      "manual /compact -c on native Codex runs local compaction",
+    );
+    const nonCodexFlag = await call(
+      "session_before_compact",
+      event("-codex"),
+      ctx,
+    );
+    assert.deepEqual(
+      nonCodexFlag,
+      { cancel: true },
+      "-codex is rejected on non-Codex models",
+    );
+    // P1-1 regression: opaque Codex server checkpoint without readable summary must NOT
+    // be overwritten by /compact -nc or by /compact -c falling back to local native compaction.
+    const opaqueCodexEntries = [
+      ...entries,
+      {
+        type: "compaction",
+        id: "cmp_opaque",
+        parentId: entries.at(-1)?.id ?? null,
+        timestamp: new Date(0).toISOString(),
+        firstKeptEntryId: "v",
+        summary: "[OpenAI native compaction checkpoint]",
+        tokensBefore: 1000,
+        details: {
+          strategy: "openai-responses-compaction-v2",
+          provider: "openai-codex",
+          api: "openai-codex-responses",
+          model: model.id,
+          baseUrl: "https://chatgpt.com/backend-api",
+          createdAt: new Date(0).toISOString(),
+          compactedWindow: [{ type: "compaction", encrypted_content: "opaque" }],
+        },
+      },
+    ];
+    for (const targetCtx of [codexCtx, ctx]) {
+      for (const flag of ["-nc", "-c"]) {
+        const opaqueEvent = {
+          ...event(flag),
+          branchEntries: opaqueCodexEntries,
+        };
+        const blocked = await call(
+          "session_before_compact",
+          opaqueEvent,
+          targetCtx,
+        );
+        assert.deepEqual(
+          blocked,
+          { cancel: true },
+          `${flag} on ${targetCtx.model.provider} must cancel instead of overwriting opaque Codex server checkpoint`,
+        );
+      }
+    }
     await call("agent_start", {}, ctx);
     await call("agent_settled", {}, ctx);
     await call("session_shutdown", { reason: "quit" }, ctx);
-    const snapshotDir = join(temp, "compact-cache");
+    const snapshotDir = join(temp, "context-manager");
     const [snapshotName] = readdirSync(snapshotDir);
     const snapshotPath = join(snapshotDir, snapshotName);
     const savedSnapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
@@ -868,7 +954,7 @@ test("compact-cache compatibility with installed Pi", async () => {
       return { startId: u.id, endId: a.id };
     };
 
-    // Create 7 complete turns: oldest 3 are foldable (latest 4 protected).
+    // Create 6 complete turns: oldest 3 are foldable (latest 3 protected).
     // t1 has file ops and a long tool argument tail with emoji for recall/search/fileOps tests.
     const longArgTail = `${"x".repeat(260)}😀unique-tail`;
     const t1 = pushTurn(
@@ -908,7 +994,6 @@ test("compact-cache compatibility with installed Pi", async () => {
     pushTurn("turn 4", "reply 4");
     pushTurn("turn 5", "reply 5");
     pushTurn("turn 6", "reply 6");
-    pushTurn("turn 7", "reply 7");
 
     const foldCtx = {
       ...ctx,
@@ -929,10 +1014,34 @@ test("compact-cache compatibility with installed Pi", async () => {
       .get("context_status")
       .definition.execute("cs1", {}, undefined, undefined, foldCtx);
     const status = JSON.parse(statusRes.content[0].text);
-    assert.equal(status.protectedTurns, 4);
+    assert.equal(status.protectedTurns, 3);
     assert.equal(status.totalCandidates, 3);
+    assert.equal(status.offset, 0);
+    assert.equal(status.nextOffset, null);
+    assert.equal(status.spans.length, 1);
+    assert.equal(status.spans[0].startId, t1.startId);
+    assert.equal(status.spans[0].endId, tShort.endId);
+    assert.equal(status.candidates[0].group, 1);
+    assert.equal(status.candidates[0].toolCalls, 4);
     assert.equal(status.candidates[0].startId, t1.startId);
     assert.equal(status.candidates[1].endId, t2.endId);
+
+    // P2-4 pagination check
+    const pagedStatusRes = await tools
+      .get("context_status")
+      .definition.execute(
+        "cs_page",
+        { offset: 1, limit: 1 },
+        undefined,
+        undefined,
+        foldCtx,
+      );
+    const pagedStatus = JSON.parse(pagedStatusRes.content[0].text);
+    assert.equal(pagedStatus.offset, 1);
+    assert.equal(pagedStatus.nextOffset, 2);
+    assert.equal(pagedStatus.truncated, true);
+    assert.equal(pagedStatus.candidates.length, 1);
+    assert.equal(pagedStatus.candidates[0].startId, t2.startId);
 
     // Net-savings gate:
     // 1) Folding a tiny Q&A turn (whether body is short or long) is rejected.
@@ -1112,7 +1221,7 @@ test("compact-cache compatibility with installed Pi", async () => {
 
     // Persist the assistant message calling fold_context and test boundary draft merging:
     // 1) If an earlier turn_end handler deleted this assistant message (replacement: null),
-    //    compact-cache must NOT resurrect it!
+    //    context-manager must NOT resurrect it!
     const foldAssistantEntry = pushEntry({
       type: "message",
       message: {
@@ -1279,6 +1388,11 @@ test("compact-cache compatibility with installed Pi", async () => {
       foldCtx,
     );
     assert.match(bodyRes.content[0].text, /root cause was X in src\/alpha\.ts/);
+    assert.match(bodyRes.content[0].text, /Read files:\nsample\.txt/);
+    assert.match(
+      bodyRes.content[0].text,
+      /Modified files:\nboth\.ts\ncreated\.ts/,
+    );
     const searchTail = await recallTool.execute(
       "r3",
       { query: "unique-tail" },
@@ -1307,6 +1421,44 @@ test("compact-cache compatibility with installed Pi", async () => {
       foldCtx,
     );
     assert.match(searchRes.content[0].text, /found root cause alpha/);
+    // P2-D regression: exact entryId lookup must return only that entry even if another entry mentions the ID.
+    const refBranch = [
+      ...foldBranch,
+      {
+        type: "message",
+        id: "ref_mention",
+        parentId: foldBranch.at(-1)?.id ?? null,
+        timestamp: new Date(0).toISOString(),
+        message: {
+          role: "toolResult",
+          toolCallId: "rc_prev",
+          toolName: "recall_context",
+          content: [{ type: "text", text: `Previously saw [entry=${t1.startId}]` }],
+          isError: false,
+          timestamp: 0,
+        },
+      },
+    ];
+    const refCtx = {
+      ...foldCtx,
+      sessionManager: {
+        ...foldCtx.sessionManager,
+        getBranch: () => refBranch,
+      },
+    };
+    const exactIdRes = await recallTool.execute(
+      "r_exact_id",
+      { query: t1.startId },
+      undefined,
+      undefined,
+      refCtx,
+    );
+    assert.match(exactIdRes.content[0].text, new RegExp(`\\[entry=${t1.startId} `));
+    assert.doesNotMatch(
+      exactIdRes.content[0].text,
+      /ref_mention/,
+      "exact entryId lookup must not include other entries mentioning that ID",
+    );
 
     // File ops preservation across full compaction (both native and append) even though
     // read/edit/write only existed inside the folded span!
@@ -1353,10 +1505,14 @@ test("compact-cache compatibility with installed Pi", async () => {
       /<modified-files>\nboth\.ts\ncreated\.ts\n<\/modified-files>/,
     );
 
-    // Also verify append compaction preserves folded fileOps (and legacy FoldRecord without `files` falls back cleanly).
+    // Also verify append compaction preserves folded fileOps (and legacy compact-cache.fold without `files` falls back cleanly).
     const legacyBranch = foldBranch.map((e) =>
-      e.type === "custom" && e.customType === "compact-cache.fold"
-        ? { ...e, data: { ...e.data, files: undefined } }
+      e.type === "custom" && e.customType === "context-manager.fold"
+        ? {
+            ...e,
+            customType: "compact-cache.fold",
+            data: { ...e.data, files: undefined },
+          }
         : e,
     );
     const legacyCtx = {
@@ -1403,6 +1559,20 @@ test("compact-cache compatibility with installed Pi", async () => {
       "created.ts",
     ]);
 
+    // P2-6 regression: recalling a legacy synopsis without `files` still recovers touched files.
+    const legacyRecallRes = await recallTool.execute(
+      "r_legacy_files",
+      { name: "bug-alpha" },
+      undefined,
+      undefined,
+      legacyCtx,
+    );
+    assert.match(legacyRecallRes.content[0].text, /Read files:\nsample\.txt/);
+    assert.match(
+      legacyRecallRes.content[0].text,
+      /Modified files:\nboth\.ts\ncreated\.ts/,
+    );
+
     // Duplicate synopsis name is rejected.
     const dupRes = await tools
       .get("fold_context")
@@ -1421,8 +1591,7 @@ test("compact-cache compatibility with installed Pi", async () => {
       );
     assert.equal(dupRes.isError, true);
 
-    // Native Codex isolation: folding is disabled to protect pi-codex-native replay parity and prefix cache,
-    // while recall_context stays readable for synopses created before switching models.
+    // Native Codex now supports context folding & /fold alongside recall_context.
     {
       const codexFoldModel = {
         ...model,
@@ -1446,34 +1615,12 @@ test("compact-cache compatibility with installed Pi", async () => {
         .definition.execute("cs_codex", {}, undefined, undefined, codexFoldCtx);
       assert.ok(!codexStatusRes.isError);
       const codexStatus = JSON.parse(codexStatusRes.content[0].text);
-      assert.equal(codexStatus.foldingSupported, false);
-      assert.match(codexStatus.foldingDisabledReason, /pi-codex-native/);
-      assert.equal(codexStatus.totalCandidates, 0);
-      assert.equal(codexStatus.totalFoldableTokens, 0);
-      assert.deepEqual(codexStatus.candidates, []);
+      assert.equal(codexStatus.foldingSupported, true);
       assert.equal(
         codexStatus.completedFolds,
         1,
-        "existing synopses remain visible",
+        "existing synopses remain visible on native Codex",
       );
-
-      const codexFoldRes = await tools
-        .get("fold_context")
-        .definition.execute(
-          "fc_codex",
-          {
-            startId: t1.startId,
-            endId: t2.endId,
-            name: "codex-blocked",
-            core: "x",
-            body: "y",
-          },
-          undefined,
-          undefined,
-          codexFoldCtx,
-        );
-      assert.equal(codexFoldRes.isError, true);
-      assert.match(codexFoldRes.content[0].text, /disabled on native Codex/);
 
       const codexRecallRes = await tools
         .get("recall_context")
@@ -1486,12 +1633,6 @@ test("compact-cache compatibility with installed Pi", async () => {
         );
       assert.ok(!codexRecallRes.isError);
       assert.match(codexRecallRes.content[0].text, /root cause was X/);
-
-      const foldCommand = compactCache.commands.get("fold");
-      assert.ok(foldCommand);
-      await foldCommand.handler("", codexFoldCtx);
-      assert.equal(codexNotifications.length, 1);
-      assert.match(codexNotifications[0][0], /disabled on native Codex/);
     }
 
     await call("session_shutdown", { reason: "quit" }, foldCtx);

@@ -116,7 +116,7 @@ export function persist(key: string, snap: Snapshot): void {
     // A failed write only costs the cross-restart replay, so the in-memory snapshot
     // stays usable; warn instead of failing the request.
     console.warn(
-      `compact-cache: snapshot persist failed: ${error instanceof Error ? error.message : String(error)}`,
+      `context-manager: snapshot persist failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
@@ -159,7 +159,7 @@ export function pruneSnaps(): void {
     }
   } catch (error) {
     console.warn(
-      `compact-cache: snapshot prune skipped: ${error instanceof Error ? error.message : String(error)}`,
+      `context-manager: snapshot prune skipped: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
@@ -309,10 +309,51 @@ export function bodyKey(payload: Payload): "messages" | "input" | undefined {
 const isSystemItem = (e: unknown): boolean =>
   isRecord(e) && (e.role === "system" || e.role === "developer");
 
-function splitLead(items: unknown[]): [unknown[], unknown[]] {
+const isCodexDeveloperEnvelope = (e: unknown): boolean => {
+  if (!isRecord(e) || e.role !== "developer") return false;
+  if (typeof e.content === "string")
+    return e.content.startsWith('<pi_system_prompt_developer_message id="');
+  if (!Array.isArray(e.content)) return false;
+  return e.content.some(
+    (part) =>
+      isRecord(part) &&
+      part.type === "input_text" &&
+      typeof part.text === "string" &&
+      part.text.startsWith('<pi_system_prompt_developer_message id="'),
+  );
+};
+
+const isMarkedCodexAgentsText = (text: string): boolean => {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith("# AGENTS.md instructions for ") &&
+    trimmed.endsWith("</INSTRUCTIONS>")
+  );
+};
+
+const isCodexContextualUser = (e: unknown): boolean => {
+  if (!isRecord(e) || e.role !== "user") return false;
+  if (typeof e.content === "string") return isMarkedCodexAgentsText(e.content);
+  if (!Array.isArray(e.content) || !e.content.length) return false;
+  return e.content.every(
+    (part) =>
+      isRecord(part) &&
+      part.type === "input_text" &&
+      typeof part.text === "string" &&
+      isMarkedCodexAgentsText(part.text),
+  );
+};
+
+function splitLeadSystem(items: unknown[]): [unknown[], unknown[]] {
   let lead = 0;
   while (lead < items.length && isSystemItem(items[lead])) lead++;
   return [items.slice(0, lead), items.slice(lead)];
+}
+
+function countLeadingCodexContextualUsers(items: unknown[]): number {
+  let count = 0;
+  while (count < items.length && isCodexContextualUser(items[count])) count++;
+  return count;
 }
 
 /** Top-level keys that form the cache prefix; every other key is a request parameter. */
@@ -348,8 +389,44 @@ export function replay(
   const key = bodyKey(snapshot);
   if (!key || !isRecord(nextPayload) || bodyKey(nextPayload) !== key)
     return fail("payload shape");
-  const [lead, base] = splitLead(snapshot[key] as unknown[]);
-  const [, tail] = splitLead(nextPayload[key] as unknown[]);
+  const codexEnvelope = key === "input" && api === "openai-codex-responses";
+  const [snapLeadSys, snapRest] = splitLeadSystem(snapshot[key] as unknown[]);
+  const [, tail] = splitLeadSystem(nextPayload[key] as unknown[]);
+  // Only strip Codex envelope items injected into `snapshot` by pi-codex-native
+  // (never strip real user messages from `nextPayload`, and only strip leading
+  // contextual users from `snapshot` by the excess count over `nextPayload`).
+  let lead = snapLeadSys;
+  let base = snapRest;
+  let trail: unknown[] = [];
+  if (codexEnvelope) {
+    // Only strip Codex contextual user messages when the snapshot demonstrably carries
+    // pi-codex-native's developer prompt envelope AND the user message has full marked bounds.
+    if (snapLeadSys.some(isCodexDeveloperEnvelope)) {
+      const excessContextual = Math.max(
+        0,
+        countLeadingCodexContextualUsers(snapRest) -
+          countLeadingCodexContextualUsers(tail),
+      );
+      if (excessContextual > 0) {
+        lead = [...snapLeadSys, ...snapRest.slice(0, excessContextual)];
+        base = snapRest.slice(excessContextual);
+      }
+    }
+    if (!tail.length || !isSystemItem(tail[tail.length - 1])) {
+      const tailCanonSet = new Set(tail.map(canon));
+      let end = base.length;
+      while (
+        end > 0 &&
+        isSystemItem(base[end - 1]) &&
+        !tailCanonSet.has(canon(base[end - 1]))
+      )
+        end--;
+      if (end < base.length) {
+        trail = base.slice(end);
+        base = base.slice(0, end);
+      }
+    }
+  }
   if (base.length === 0) return fail("empty snapshot");
   if (tail.length <= base.length) return fail("not longer than snapshot");
   const canonicalize =
@@ -360,7 +437,7 @@ export function replay(
   }
   const merged: Payload = {
     ...snapshot,
-    [key]: [...lead, ...base, ...tail.slice(base.length)],
+    [key]: [...lead, ...base, ...tail.slice(base.length), ...trail],
   };
   // Output caps change between requests (the warmer asks for 1) and are not part of
   // the cache prefix, so the new request always decides them.

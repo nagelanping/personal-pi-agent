@@ -1,4 +1,6 @@
 import {
+  FOLD_ENTRY,
+  LEGACY_FOLD_ENTRY,
   MARK,
   MAX_FOLD_NAME,
   MIN_HEADROOM,
@@ -7,8 +9,14 @@ import {
   SUMMARY_OUTPUT_TOKENS,
   TRIM_CHARS,
 } from "./config.ts";
-import { normalizeFoldName, shortenFoldCallArgs } from "./fold.ts";
-import { paginateText } from "./recall.ts";
+import {
+  foldDisclosure,
+  foldSpans,
+  listSynopses,
+  normalizeFoldName,
+  shortenFoldCallArgs,
+} from "./fold.ts";
+import { excerptAroundMatch, paginateText } from "./recall.ts";
 import {
   capSummaryPayload,
   decide,
@@ -41,7 +49,12 @@ export function runSelftest(): void {
     JSON.stringify(a) === JSON.stringify(b);
 
   assert(
-    eq(parseArgs("-c focus here"), { c: true, nc: false, focus: "focus here" }),
+    eq(parseArgs("-c focus here"), {
+      c: true,
+      nc: false,
+      codex: false,
+      focus: "focus here",
+    }),
     "-c + focus",
   );
   assert(
@@ -859,6 +872,264 @@ export function runSelftest(): void {
     assert(
       paginateText("abcdef", 9, 4).includes("exceeds total length 6"),
       "paginateText out-of-range cursor",
+    );
+  }
+  {
+    const spans = foldSpans([
+      {
+        startId: "u1",
+        endId: "a1",
+        entryIds: ["u1", "a1"],
+        excerpt: "one",
+        chars: 400,
+        tokens: 100,
+        group: 1,
+        toolCalls: 1,
+      },
+      {
+        startId: "u2",
+        endId: "a2",
+        entryIds: ["u2", "a2"],
+        excerpt: "two",
+        chars: 800,
+        tokens: 200,
+        group: 1,
+        toolCalls: 2,
+      },
+      {
+        startId: "u4",
+        endId: "a4",
+        entryIds: ["u4", "a4"],
+        excerpt: "four",
+        chars: 1200,
+        tokens: 300,
+        group: 2,
+        toolCalls: 0,
+      },
+    ]);
+    assert(
+      spans.length === 2 &&
+        spans[0].startId === "u1" &&
+        spans[0].endId === "a2" &&
+        spans[0].turnCount === 2 &&
+        spans[0].tokens === 300 &&
+        spans[1].group === 2 &&
+        spans[1].turnCount === 1,
+      "foldSpans merges turns within contiguous groups",
+    );
+    assert(
+      foldDisclosure("noise", "Skipped noisy build.", 4, 500, false).includes(
+        'recall_context(name="noise", query="")',
+      ),
+      "foldDisclosure adjusts recall hint when body is omitted",
+    );
+    const legacyList = listSynopses([
+      {
+        type: "custom",
+        id: "c1",
+        parentId: null,
+        timestamp: "",
+        customType: LEGACY_FOLD_ENTRY,
+        data: {
+          version: 1,
+          opId: "op1",
+          name: "old-fold",
+          core: "c",
+          body: "b",
+          targetIds: ["u1"],
+          turnCount: 1,
+          tokens: 100,
+          createdAt: "",
+        },
+      },
+      {
+        type: "custom",
+        id: "c2",
+        parentId: "c1",
+        timestamp: "",
+        customType: FOLD_ENTRY,
+        data: {
+          version: 1,
+          opId: "op2",
+          name: "new-fold",
+          core: "c2",
+          body: "",
+          targetIds: ["u2"],
+          turnCount: 1,
+          tokens: 120,
+          createdAt: "",
+        },
+      },
+    ]);
+    assert(
+      legacyList.length === 2 &&
+        legacyList[0].name === "old-fold" &&
+        legacyList[1].name === "new-fold",
+      "listSynopses reads both legacy compact-cache.fold and context-manager.fold",
+    );
+    const longFormatted = `[entry=e1 role=toolResult tool=read at=t]\n${"a".repeat(900)}TARGET_TOKEN${"b".repeat(900)}`;
+    const excerpt = excerptAroundMatch(longFormatted, "target_token", "e1");
+    assert(
+      excerpt.startsWith("[entry=e1 role=toolResult tool=read at=t]\n") &&
+        excerpt.includes("TARGET_TOKEN") &&
+        excerpt.includes('pass query="e1" for full entry') &&
+        excerpt.length < longFormatted.length,
+      "excerptAroundMatch focuses long entries around search hits",
+    );
+  }
+  {
+    const codexArgs = parseArgs("-codex focus text");
+    assert(
+      codexArgs.codex && !codexArgs.c && !codexArgs.nc && codexArgs.focus === "focus text",
+      "parseArgs recognizes -codex flag",
+    );
+    const conflictArgs = parseArgs("--codex -nc");
+    assert(
+      conflictArgs.codex && conflictArgs.nc,
+      "parseArgs records conflicting -codex and -nc flags",
+    );
+    const codexSnap = {
+      instructions: "sys",
+      input: [
+        { role: "developer", content: '<pi_system_prompt_developer_message id="1">' },
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>",
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "input_text", text: "real turn 1" }] },
+        { role: "developer", content: "# Juice: 0 !important" },
+      ],
+      max_output_tokens: 1024,
+    };
+    const codexNext = {
+      input: [
+        { role: "user", content: [{ type: "input_text", text: "real turn 1" }] },
+        { role: "user", content: [{ type: "input_text", text: "compact prompt" }] },
+      ],
+      max_output_tokens: 16384,
+    };
+    const merged = replay(
+      codexSnap,
+      codexNext,
+      false,
+      "openai-codex-responses",
+    );
+    assert(
+      Array.isArray(merged.input) &&
+        merged.input.length === 5 &&
+        (merged.input[1] as { content: { text: string }[] }).content[0].text.startsWith(
+          "# AGENTS.md instructions for ",
+        ) &&
+        (merged.input[3] as { content: { text: string }[] }).content[0].text ===
+          "compact prompt" &&
+        (merged.input[4] as { content: string }).content === "# Juice: 0 !important",
+      "replay preserves Codex prompt envelope (contextual user + trailing developer)",
+    );
+    // P1-2 regression: real user message starting with AGENTS prefix on a diverged branch must NOT match.
+    const divergedSnap = {
+      instructions: "sys",
+      input: [
+        {
+          role: "user",
+          content: [{ type: "input_text", text: "# AGENTS.md instructions for /repo" }],
+        },
+        {
+          role: "user",
+          content: [{ type: "input_text", text: "# AGENTS.md instructions for branch-A" }],
+        },
+        { role: "user", content: [{ type: "input_text", text: "shared turn" }] },
+      ],
+    };
+    const divergedNext = {
+      input: [
+        {
+          role: "user",
+          content: [{ type: "input_text", text: "# AGENTS.md instructions for branch-B" }],
+        },
+        { role: "user", content: [{ type: "input_text", text: "shared turn" }] },
+        { role: "user", content: [{ type: "input_text", text: "compact prompt" }] },
+      ],
+    };
+    let rejectedDiverged = false;
+    try {
+      replay(divergedSnap, divergedNext, false, "openai-codex-responses");
+    } catch (e) {
+      rejectedDiverged = String(e).includes(MARK);
+    }
+    assert(
+      rejectedDiverged,
+      "replay rejects diverged real user message with AGENTS prefix",
+    );
+    // P1-B regression: unmarked real user message with AGENTS prefix disappearing on new branch must NOT match.
+    const disappearedSnap = {
+      instructions: "sys",
+      input: [
+        {
+          role: "user",
+          content: [{ type: "input_text", text: "# AGENTS.md instructions for branch-A" }],
+        },
+        { role: "user", content: [{ type: "input_text", text: "shared turn" }] },
+      ],
+    };
+    const disappearedNext = {
+      input: [
+        { role: "user", content: [{ type: "input_text", text: "shared turn" }] },
+        { role: "user", content: [{ type: "input_text", text: "compact prompt" }] },
+      ],
+    };
+    let rejectedDisappeared = false;
+    try {
+      replay(disappearedSnap, disappearedNext, false, "openai-codex-responses");
+    } catch (e) {
+      rejectedDisappeared = String(e).includes(MARK);
+    }
+    assert(
+      rejectedDisappeared,
+      "replay rejects unmarked AGENTS user message disappearing across branches",
+    );
+    // P2-A regression: trailing developer already present in nextPayload must NOT be duplicated.
+    const dupDevSnap = {
+      input: [
+        { role: "user", content: [{ type: "input_text", text: "shared" }] },
+        { role: "developer", content: "mid-dev" },
+      ],
+    };
+    const dupDevNext = {
+      input: [
+        { role: "user", content: [{ type: "input_text", text: "shared" }] },
+        { role: "developer", content: "mid-dev" },
+        { role: "user", content: [{ type: "input_text", text: "prompt" }] },
+      ],
+    };
+    const dupDevMerged = replay(
+      dupDevSnap,
+      dupDevNext,
+      false,
+      "openai-codex-responses",
+    );
+    assert(
+      Array.isArray(dupDevMerged.input) && dupDevMerged.input.length === 3,
+      "replay does not duplicate trailing developer already in nextPayload",
+    );
+    // P2-2 & P2-C regressions: dense matches and header-only matches in huge logs must stay bounded.
+    const denseLog = `[entry=e2 role=toolResult tool=bash at=t]\n${"error line\n".repeat(10_000)}`;
+    const denseExcerpt = excerptAroundMatch(denseLog, "error", "e2");
+    assert(
+      denseExcerpt.length < 3000 &&
+        denseExcerpt.includes('pass query="e2" for full entry'),
+      "excerptAroundMatch bounds dense matches in huge logs",
+    );
+    const headerOnlyExcerpt = excerptAroundMatch(denseLog, "role=toolResult", "e2");
+    assert(
+      headerOnlyExcerpt.length < 1000 &&
+        headerOnlyExcerpt.includes("matched entry header") &&
+        headerOnlyExcerpt.includes('pass query="e2" for full entry'),
+      "excerptAroundMatch bounds header-only matches in huge logs",
     );
   }
 }

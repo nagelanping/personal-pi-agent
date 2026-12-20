@@ -16,7 +16,7 @@ export const NATIVE_SUMMARY_MODEL =
 export const NATIVE_SUMMARY_EFFORT = "high";
 
 // ───────────────────────── Compaction & Cache Constants ─────────────────────────
-export const MARK = "compact-cache:prefix-mismatch";
+export const MARK = "context-manager:prefix-mismatch";
 /** Below 16k, prefer the shorter native input over a likely truncated full-context summary. */
 export const MIN_HEADROOM = 16_384;
 export const SAFETY_TOKENS = 4096;
@@ -47,7 +47,7 @@ export const AGENT_DIR = (() => {
   return raw;
 })();
 
-export const LOG = join(AGENT_DIR, "compact-cache.log");
+export const LOG = join(AGENT_DIR, "context-manager.log");
 export const MAX_LOG_BYTES = 64_000;
 export const HIT_SHARE = 0.75;
 export const MISS_SHARE = 0.25;
@@ -55,7 +55,7 @@ export const MISS_SHARE = 0.25;
 // Snapshots are persisted so a resumed session can still replay. Headers are deliberately NOT
 // written, so a snapshot holds the same conversation data as the session jsonl and no
 // credentials. Stale files are worthless because the server cache is long gone, so they get pruned.
-export const SNAP_DIR = join(AGENT_DIR, "compact-cache");
+export const SNAP_DIR = join(AGENT_DIR, "context-manager");
 export const MAX_SNAP_CHARS = 32 * 1024 * 1024;
 export const SNAP_KEEP_MS = 7 * 24 * 3600_000;
 
@@ -91,10 +91,15 @@ export const TRIM_CHARS = 500;
 export const LOCAL_WEIGHTS = /gguf|nvfp4|int4|fp8|bf16/i;
 
 // ───────────────────────── Context Folding & Recall Constants ─────────────────────────
-export const FOLD_ENTRY = "compact-cache.fold";
-export const PROTECTED_TURNS = 4;
+export const FOLD_ENTRY = "context-manager.fold";
+export const LEGACY_FOLD_ENTRY = "compact-cache.fold";
+export const PROTECTED_TURNS = 3;
 export const MAX_FOLD_NAME = 60;
 export const MAX_FOLD_CORE = 1500;
 export const MAX_FOLD_BODY = 100_000;
 export const RECALL_DEFAULT_LIMIT = 4000;
 export const RECALL_MAX_LIMIT = 8000;
+export const RECALL_SNIPPET_THRESHOLD = 1200;
+export const RECALL_SNIPPET_CONTEXT = 300;
+export const RECALL_SNIPPET_MAX_MATCHES = 3;
+export const RECALL_SNIPPET_MAX_CHARS = 2400;

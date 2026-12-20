@@ -2,8 +2,15 @@ import type {
   ExtensionAPI,
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT } from "./config.ts";
-import { listSynopses } from "./fold.ts";
+import {
+  RECALL_DEFAULT_LIMIT,
+  RECALL_MAX_LIMIT,
+  RECALL_SNIPPET_CONTEXT,
+  RECALL_SNIPPET_MAX_CHARS,
+  RECALL_SNIPPET_MAX_MATCHES,
+  RECALL_SNIPPET_THRESHOLD,
+} from "./config.ts";
+import { activeBoundaryIndex, collectFoldFiles, listSynopses } from "./fold.ts";
 import { isRecord, messageText, toolErr, toolText } from "./shared.ts";
 
 // ───────────────────────── Recall Formatting & Pagination ─────────────────────────
@@ -87,6 +94,80 @@ export function paginateText(
   return `${slice}\n\n[showing chars ${start}-${end} of ${total}; pass cursor=${end + 1} to continue]`;
 }
 
+const escapeRegex = (literal: string): string =>
+  literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function alignStart(text: string, idx: number): number {
+  if (idx <= 0) return 0;
+  const code = text.charCodeAt(idx);
+  return code >= 0xdc00 && code <= 0xdfff ? idx - 1 : idx;
+}
+
+function alignEnd(text: string, idx: number): number {
+  if (idx >= text.length) return text.length;
+  const code = text.charCodeAt(idx - 1);
+  return code >= 0xd800 && code <= 0xdbff ? idx + 1 : idx;
+}
+
+/**
+ * For long entries matched by a literal search query, return focused windows around the
+ * matches so one huge tool output does not drown later search hits in pagination.
+ */
+export function excerptAroundMatch(
+  formatted: string,
+  needle: string,
+  entryId: string,
+): string {
+  const totalChars = Array.from(formatted).length;
+  if (!needle || totalChars <= RECALL_SNIPPET_THRESHOLD) return formatted;
+  const nl = formatted.indexOf("\n");
+  const header = nl >= 0 ? formatted.slice(0, nl) : "";
+  const bodyText = nl >= 0 ? formatted.slice(nl + 1) : formatted;
+  const re = new RegExp(escapeRegex(needle), "giu");
+
+  const ranges: [number, number][] = [];
+  let hits = 0;
+  let m: RegExpExecArray | null;
+  while (hits < RECALL_SNIPPET_MAX_MATCHES && (m = re.exec(bodyText))) {
+    hits += 1;
+    const matchStart = m.index;
+    const matchEnd = m.index + m[0].length;
+    const from = alignStart(bodyText, Math.max(0, matchStart - RECALL_SNIPPET_CONTEXT));
+    const to = alignEnd(
+      bodyText,
+      Math.min(bodyText.length, matchEnd + RECALL_SNIPPET_CONTEXT),
+    );
+    const prev = ranges[ranges.length - 1];
+    if (prev && from <= prev[1]) prev[1] = Math.max(prev[1], to);
+    else ranges.push([from, to]);
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  if (!ranges.length) {
+    // Match occurred only in the entry header (e.g., role=toolResult / tool=read):
+    // return a bounded body preview instead of dumping the entire huge entry.
+    const previewChars = Array.from(bodyText);
+    const preview = previewChars.slice(0, RECALL_SNIPPET_CONTEXT).join("");
+    const suffix = previewChars.length > RECALL_SNIPPET_CONTEXT ? "…" : "";
+    return `${header ? `${header}\n` : ""}${preview}${suffix}\n[matched entry header; excerpted from ${totalChars} chars; pass query="${entryId}" for full entry]`;
+  }
+
+  const snippets: string[] = [];
+  let budget = RECALL_SNIPPET_MAX_CHARS;
+  for (const [from, to] of ranges) {
+    if (budget <= 0) break;
+    const raw = bodyText.slice(from, to);
+    const chars = Array.from(raw);
+    const clipped = chars.length > budget;
+    const text = clipped ? chars.slice(0, budget).join("") : raw;
+    budget -= clipped ? budget : chars.length;
+    const prefix = from > 0 ? "…" : "";
+    const suffix = clipped || to < bodyText.length ? "…" : "";
+    snippets.push(`${prefix}${text}${suffix}`);
+  }
+  const body = snippets.join("\n...\n");
+  return `${header ? `${header}\n` : ""}${body}\n[excerpted from ${totalChars} chars; pass query="${entryId}" for full entry]`;
+}
+
 // ───────────────────────── Recall Tool Registration ─────────────────────────
 
 export function registerRecall(pi: ExtensionAPI): void {
@@ -97,9 +178,9 @@ export function registerRecall(pi: ExtensionAPI): void {
       "Read folded synopses or search message text and tool calls on the current session branch, including folded or compacted turns. Images are shown as placeholders.",
       "Call patterns:",
       "- {} -> list all folded synopses on this branch.",
-      "- { name } -> read full notes (`core` + `body`) of that synopsis.",
-      "- { query } -> literal case-insensitive search (or exact entryId lookup) across branch history.",
-      '- { name, query: "" } -> read the text of the turns in that synopsis (or pass a non-empty query to search them).',
+      "- { name } -> read synopsis notes (`core`, `body`, and touched files).",
+      "- { query } -> literal case-insensitive search (long entries are excerpted around matches) or exact entryId lookup (returns full entry) across branch history.",
+      '- { name, query: "" } -> read the full text of the turns in that synopsis (or pass a non-empty query to search them).',
       "Use `cursor` from the pagination footer to read long outputs across pages.",
     ].join("\n"),
     promptSnippet:
@@ -165,37 +246,71 @@ export function registerRecall(pi: ExtensionAPI): void {
         let output: string;
         if (!hasQuery) {
           if (selected) {
-            output = `synopsis/${selected.name} (${selected.turnCount} turn(s), ${selected.targetIds.length} entries, ~${selected.tokens} tokens)\n\n${selected.core}\n\n${selected.body}`;
+            const parts = [
+              `synopsis/${selected.name} (${selected.turnCount} turn(s), ${selected.targetIds.length} entries, ~${selected.tokens} tokens)`,
+              selected.core,
+              selected.body ||
+                '(no additional notes; pass query="" to read original turns)',
+            ];
+            const files =
+              selected.files ?? collectFoldFiles(branch, selected.targetIds);
+            if (files.readFiles.length)
+              parts.push(`Read files:\n${files.readFiles.join("\n")}`);
+            if (files.modifiedFiles.length)
+              parts.push(`Modified files:\n${files.modifiedFiles.join("\n")}`);
+            output = parts.join("\n\n");
           } else if (!synopses.length) {
             output = "[No folded synopses on this branch.]";
           } else {
+            const boundary = activeBoundaryIndex(branch);
+            const activeIds = new Set(branch.slice(boundary).map((e) => e.id));
             output = synopses
-              .map(
-                (s) =>
-                  `- synopsis/${s.name} (${s.turnCount} turn(s), ~${s.tokens} tokens): ${s.core}`,
-              )
+              .map((s) => {
+                const flags: string[] = [];
+                if (!s.targetIds.some((id) => activeIds.has(id)))
+                  flags.push("archived");
+                if (!s.body) flags.push("core-only");
+                const tag = flags.length ? ` [${flags.join(", ")}]` : "";
+                return `- synopsis/${s.name} (${s.turnCount} turn(s), ~${s.tokens} tokens)${tag}: ${s.core}`;
+              })
               .join("\n");
           }
         } else {
           const targetSet = selected ? new Set(selected.targetIds) : undefined;
-          const needle = query!.toLocaleLowerCase();
-          const matched: string[] = [];
-          for (const entry of branch) {
-            if (targetSet && !targetSet.has(entry.id)) continue;
-            const formatted = formatRecalledEntry(entry);
-            if (!formatted) continue;
-            if (
-              needle &&
-              entry.id.toLocaleLowerCase() !== needle &&
-              !formatted.toLocaleLowerCase().includes(needle)
-            ) {
-              continue;
+          const rawQuery = query!;
+          const lowerId = rawQuery.toLowerCase();
+          // Exact entryId lookup takes precedence so referencing entries (e.g. prior
+          // recall_context outputs) are not mixed into a targeted ID read.
+          const exactEntry = rawQuery
+            ? branch.find(
+                (entry) =>
+                  (!targetSet || targetSet.has(entry.id)) &&
+                  entry.id.toLowerCase() === lowerId,
+              )
+            : undefined;
+          if (exactEntry) {
+            const formatted = formatRecalledEntry(exactEntry);
+            output = formatted ?? "[No matching entries found.]";
+          } else {
+            const searchRe = rawQuery
+              ? new RegExp(escapeRegex(rawQuery), "iu")
+              : undefined;
+            const matched: string[] = [];
+            for (const entry of branch) {
+              if (targetSet && !targetSet.has(entry.id)) continue;
+              const formatted = formatRecalledEntry(entry);
+              if (!formatted) continue;
+              if (rawQuery && !searchRe!.test(formatted)) continue;
+              matched.push(
+                rawQuery
+                  ? excerptAroundMatch(formatted, rawQuery, entry.id)
+                  : formatted,
+              );
             }
-            matched.push(formatted);
+            output = matched.length
+              ? matched.join("\n\n---\n\n")
+              : "[No matching entries found.]";
           }
-          output = matched.length
-            ? matched.join("\n\n---\n\n")
-            : "[No matching entries found.]";
         }
 
         return {
