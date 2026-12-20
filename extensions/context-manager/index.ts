@@ -154,7 +154,7 @@ export default function contextManager(pi: ExtensionAPI): void {
     const fold = commands.findIndex(
       (command) =>
         /^fold(?::\d+)?$/.test(command.name) &&
-        /[/\\]context-manager[/\\]index\.ts$/.test(
+        /[/\\]context-manager[/\\]index\.ts$/i.test(
           command.sourceInfo?.path ?? "",
         ),
     );

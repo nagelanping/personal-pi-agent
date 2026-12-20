@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { hostModuleURL } from "./pi-test-host.mjs";
@@ -96,11 +96,12 @@ test("context-manager compatibility with installed Pi", async () => {
       agentDir,
       settingsManager,
     }).resolve();
+    const normPath = (p) =>
+      process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p);
+    const samePath = (a, b) => normPath(a) === normPath(b);
     const expectedOrder = [rewriterPath, path];
     const extensionOrder = (extensionPath) =>
-      expectedOrder.findIndex(
-        (expected) => relative(expected, extensionPath) === "",
-      );
+      expectedOrder.findIndex((expected) => samePath(expected, extensionPath));
     const orderedPaths = resources.extensions.filter(
       (e) => e.enabled && extensionOrder(e.path) >= 0,
     );
@@ -123,7 +124,7 @@ test("context-manager compatibility with installed Pi", async () => {
     const discovered = await discoverAndLoadExtensions([extDir], temp, temp);
     assert.deepEqual(discovered.errors, []);
     assert.equal(discovered.extensions.length, 1);
-    assert.equal(relative(path, discovered.extensions[0].resolvedPath), "");
+    assert.ok(samePath(path, discovered.extensions[0].resolvedPath));
     const loaded = await loadExtensions(
       orderedPaths.map((e) => e.path),
       temp,
@@ -1024,6 +1025,11 @@ test("context-manager compatibility with installed Pi", async () => {
     assert.equal(status.candidates[0].group, 1);
     assert.equal(status.candidates[0].toolCalls, 4);
     assert.equal(status.candidates[0].startId, t1.startId);
+    assert.match(
+      status.candidates[0].replyExcerpt,
+      /found root cause alpha/,
+      "context_status includes replyExcerpt for turn alignment",
+    );
     assert.equal(status.candidates[1].endId, t2.endId);
 
     // P2-4 pagination check
@@ -1199,6 +1205,135 @@ test("context-manager compatibility with installed Pi", async () => {
         undefined,
         "turn_end must not commit when actual projected chars do not shrink",
       );
+
+      // Mixed work turn: an unrelated large toolCall on the same assistant turn must not
+      // count as fold overhead and block an otherwise net-saving fold.
+      const mixedRes = await tools
+        .get("fold_context")
+        .definition.execute(
+          "fc_mixed",
+          {
+            startId: edgeTurn.startId,
+            endId: edgeTurn.endId,
+            name: "mixed-turn",
+            core: "Resolved.",
+          },
+          undefined,
+          undefined,
+          edgeCtx,
+        );
+      assert.ok(!mixedRes.isError);
+      ePush({
+        type: "message",
+        message: { role: "user", content: "work and fold", timestamp: es },
+      });
+      const mixedAssistant = ePush({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "unrelated_write",
+              name: "write",
+              arguments: { path: "big.ts", content: "w".repeat(4000) },
+            },
+            {
+              type: "toolCall",
+              id: "fc_mixed",
+              name: "fold_context",
+              arguments: {
+                startId: edgeTurn.startId,
+                endId: edgeTurn.endId,
+                name: "mixed-turn",
+                core: "Resolved.",
+              },
+            },
+          ],
+          usage,
+          stopReason: "toolUse",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          timestamp: es,
+        },
+      });
+      const mixedCommit = await call(
+        "turn_end",
+        {
+          type: "turn_end",
+          turnIndex: 7,
+          message: mixedAssistant.message,
+          toolResults: [
+            {
+              role: "toolResult",
+              toolCallId: "fc_mixed",
+              toolName: "fold_context",
+              content: mixedRes.content,
+              isError: false,
+              timestamp: es,
+            },
+          ],
+          messageEntryId: mixedAssistant.id,
+          toolResultEntryIds: [],
+          entries: [],
+          continue: false,
+          outcome: "completed",
+        },
+        edgeCtx,
+      );
+      assert.ok(
+        mixedCommit?.entries?.length > 0,
+        "unrelated toolCall on the same assistant turn does not block net-saving fold",
+      );
+      // Verify core-only fold (no body) records bodyTargetId and remains eligible for re-folding once aged out.
+      for (const draft of mixedCommit.entries) ePush(draft);
+      ePush({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "unrelated_write",
+          toolName: "write",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: es,
+        },
+      });
+      ePush({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "fc_mixed",
+          toolName: "fold_context",
+          content: mixedRes.content,
+          isError: false,
+          timestamp: es,
+        },
+      });
+      ePush({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "done" }],
+          usage,
+          stopReason: "stop",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          timestamp: es,
+        },
+      });
+      eTurn("after 1", "r after 1");
+      eTurn("after 2", "r after 2");
+      eTurn("after 3", "r after 3");
+      const agedStatusRes = await tools
+        .get("context_status")
+        .definition.execute("cs_aged", {}, undefined, undefined, edgeCtx);
+      const agedStatus = JSON.parse(agedStatusRes.content[0].text);
+      assert.ok(
+        agedStatus.candidates.some((c) => c.excerpt === "work and fold"),
+        "core-only fold turn with shortened arguments.core remains eligible for re-folding after aging out",
+      );
     }
 
     // Queue fold for t1..t2.
@@ -1360,13 +1495,15 @@ test("context-manager compatibility with installed Pi", async () => {
     );
     for (const draft of turnEndRes.entries) pushEntry(draft);
 
-    // Projection now shows disclosure instead of raw t1..t2, keeps last draft's text, and shortens arguments.body!
+    // Projection now shows disclosure (with modified files) instead of raw t1..t2, keeps last draft's text, and shortens arguments.core & arguments.body!
     const projectedAfterFold = buildSessionProjection(foldBranch);
     const projJson = JSON.stringify(projectedAfterFold.messages);
     assert.match(projJson, /\[Folded context: synopsis\/bug-alpha/);
+    assert.match(projJson, /Modified: both\.ts, created\.ts/);
     assert.doesNotMatch(projJson, /edited both\.ts successfully/);
     assert.match(projJson, /kept from last draft/);
     assert.doesNotMatch(projJson, /stale first draft/);
+    assert.match(projJson, /\[inline in synopsis\/bug-alpha\]/);
     assert.match(projJson, /\[saved to synopsis\/bug-alpha\]/);
     assert.doesNotMatch(projJson, /root cause was X in src\/alpha\.ts/);
 
@@ -1459,6 +1596,31 @@ test("context-manager compatibility with installed Pi", async () => {
       /ref_mention/,
       "exact entryId lookup must not include other entries mentioning that ID",
     );
+    // Keyword search skips prior recall_context toolResult noise and emits a match-count header for multi-hit results.
+    const noiseSearch = await recallTool.execute(
+      "r_skip_noise",
+      { query: "Previously saw" },
+      undefined,
+      undefined,
+      refCtx,
+    );
+    assert.equal(
+      noiseSearch.content[0].text,
+      "[No matching entries found.]",
+      "keyword search skips prior recall_context toolResult outputs",
+    );
+    const multiHit = await recallTool.execute(
+      "r_multi_hit",
+      { query: "alpha" },
+      undefined,
+      undefined,
+      foldCtx,
+    );
+    assert.match(
+      multiHit.content[0].text,
+      /^\[Matched \d+ entries \(oldest to newest\)\]\n\n/,
+      "multi-hit keyword search includes match count header",
+    );
 
     // File ops preservation across full compaction (both native and append) even though
     // read/edit/write only existed inside the folded span!
@@ -1489,6 +1651,11 @@ test("context-manager compatibility with installed Pi", async () => {
       foldCtx,
     );
     assert.ok(nativeAfterFold?.compaction);
+    assert.match(
+      JSON.stringify(calls[0]?.context?.messages ?? []),
+      /Preserve these folded context synopses \(synopsis\/bug-alpha\)/,
+      "native compaction passes explicit folded synopsis names as recall pointers",
+    );
     assert.deepEqual(nativeAfterFold.compaction.details.readFiles, [
       "sample.txt",
     ]);

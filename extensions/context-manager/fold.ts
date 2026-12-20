@@ -51,21 +51,32 @@ export function normalizeFoldName(raw: string): string | undefined {
   return cleaned;
 }
 
+const MAX_DISCLOSURE_MODIFIED_FILES = 6;
+
 export function foldDisclosure(
   name: string,
   core: string,
   entryCount: number,
   tokens: number,
   hasBody = true,
+  modifiedFiles?: readonly string[],
 ): string {
   const recallHint = hasBody
     ? `Recall: recall_context(name="${name}") for notes, or add query="" for turn text.`
     : `Recall: recall_context(name="${name}", query="") for turn text.`;
-  return [
+  const lines = [
     `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
     core.trim(),
-    recallHint,
-  ].join("\n");
+  ];
+  if (modifiedFiles?.length) {
+    const shown = modifiedFiles.slice(0, MAX_DISCLOSURE_MODIFIED_FILES);
+    const rest = modifiedFiles.length - shown.length;
+    lines.push(
+      `Modified: ${shown.join(", ")}${rest > 0 ? ` (+${rest} more)` : ""}`,
+    );
+  }
+  lines.push(recallHint);
+  return lines.join("\n");
 }
 
 /** Shared projection size metric (JSON chars of projected message arrays), used across candidates and net-savings gates. */
@@ -244,6 +255,13 @@ export function foldableTurns(
     )
       .slice(0, 80)
       .join("");
+    const replyExcerpt = Array.from(
+      messageText(last.type === "message" ? last.message : undefined)
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+      .slice(0, 80)
+      .join("");
     const chars = context.reduce(
       (sum, e) => sum + projectedChars(visible.get(e.id)),
       0,
@@ -254,6 +272,7 @@ export function foldableTurns(
       endId: last.id,
       entryIds: context.map((e) => e.id),
       excerpt,
+      ...(replyExcerpt ? { replyExcerpt } : {}),
       chars,
       tokens,
       group,
@@ -380,11 +399,11 @@ export function collectFoldFiles(
   return mergeFiles(undefined, read, modified);
 }
 
-/** Collect file operations from folded spans that fall inside the active compaction region. */
-export function collectCompactedFoldFiles(
+/** Collect fold records whose target entries fall inside the active compaction region. */
+export function compactedFoldRecords(
   branch: readonly SessionEntry[],
   firstKeptEntryId: string | null | undefined,
-): Files {
+): FoldRecord[] {
   const cutIdx = firstKeptEntryId
     ? branch.findIndex((e) => e.id === firstKeptEntryId)
     : branch.length;
@@ -412,10 +431,19 @@ export function collectCompactedFoldFiles(
   const compactedIds = new Set(
     branch.slice(Math.max(0, startIdx), endIdx).map((e) => e.id),
   );
+  return listSynopses(branch).filter((rec) =>
+    rec.targetIds.some((id) => compactedIds.has(id)),
+  );
+}
+
+/** Collect file operations from folded spans that fall inside the active compaction region. */
+export function collectCompactedFoldFiles(
+  branch: readonly SessionEntry[],
+  firstKeptEntryId: string | null | undefined,
+): Files {
   const read = new Set<string>();
   const modified = new Set<string>();
-  for (const rec of listSynopses(branch)) {
-    if (!rec.targetIds.some((id) => compactedIds.has(id))) continue;
+  for (const rec of compactedFoldRecords(branch, firstKeptEntryId)) {
     const files = rec.files ?? collectFoldFiles(branch, rec.targetIds);
     for (const f of files.readFiles) read.add(f);
     for (const f of files.modifiedFiles) modified.add(f);
@@ -437,6 +465,7 @@ export function estimateFoldAfterChars(
   beforeTokens: number,
   model?: Pick<M, "api" | "provider" | "id">,
   hasBody = true,
+  modifiedFiles?: readonly string[],
 ): number {
   const disclosure = foldDisclosure(
     name,
@@ -444,6 +473,7 @@ export function estimateFoldAfterChars(
     entryCount,
     beforeTokens,
     hasBody,
+    modifiedFiles,
   );
   const replacedFirst = firstProjectedMessages?.length
     ? firstProjectedMessages.map((m) =>
@@ -454,7 +484,7 @@ export function estimateFoldAfterChars(
     startId,
     endId,
     name,
-    core,
+    core: `[inline in synopsis/${name}]`,
     ...(hasBody ? { body: `[saved to synopsis/${name}]` } : {}),
   };
   const shortenedAssistant = [
@@ -501,10 +531,12 @@ export function estimateFoldAfterChars(
   );
 }
 
-/** Shorten `arguments.body` on committed `fold_context` calls so the full notes do not linger in LLM context. */
+export type FoldCallReplacement = string | { core?: string; body?: string };
+
+/** Shorten `arguments.core` and `arguments.body` on committed `fold_context` calls so duplicate summaries and full notes do not linger in LLM context. */
 export function shortenFoldCallArgs(
   content: unknown[],
-  replacements: ReadonlyMap<string, string>,
+  replacements: ReadonlyMap<string, FoldCallReplacement>,
 ): { content: unknown[]; changed: boolean } {
   let changed = false;
   const next = content.map((block) => {
@@ -517,11 +549,29 @@ export function shortenFoldCallArgs(
     )
       return block;
     const replacement = replacements.get(block.id);
-    if (!replacement || block.arguments.body === replacement) return block;
+    if (!replacement) return block;
+    const spec =
+      typeof replacement === "string" ? { body: replacement } : replacement;
+    let nextArgs: Record<string, unknown> | undefined;
+    if (
+      spec.core !== undefined &&
+      typeof block.arguments.core === "string" &&
+      block.arguments.core !== spec.core
+    ) {
+      nextArgs = { ...(nextArgs ?? block.arguments), core: spec.core };
+    }
+    if (
+      spec.body !== undefined &&
+      typeof block.arguments.body === "string" &&
+      block.arguments.body !== spec.body
+    ) {
+      nextArgs = { ...(nextArgs ?? block.arguments), body: spec.body };
+    }
+    if (!nextArgs) return block;
     changed = true;
     return {
       ...block,
-      arguments: { ...block.arguments, body: replacement },
+      arguments: nextArgs,
     };
   });
   return { content: next, changed };
@@ -616,6 +666,7 @@ export function registerFold(
                   startId: t.startId,
                   endId: t.endId,
                   excerpt: t.excerpt,
+                  ...(t.replyExcerpt ? { replyExcerpt: t.replyExcerpt } : {}),
                   tokens: t.tokens,
                   entryCount: t.entryIds.length,
                   toolCalls: t.toolCalls,
@@ -640,15 +691,15 @@ export function registerFold(
       "Collapse one or more contiguous older completed turns (from context_status) into a compact synopsis at turn end.",
       "How to use effectively:",
       "- Combine an entire finished subtask or exploratory detour within the same contiguous `group` into ONE fold_context call (first turn's startId to last turn's endId); folds without net context savings are rejected.",
-      "- Keep `core` concise (1-3 sentences, typically < 300 chars): it stays inline in the active context window as your recall index.",
-      "- Put exact details (file paths, symbols, commands, errors, ruled-out paths, open items) in optional `body`: stripped from active context at turn end and saved losslessly for recall_context. Omit `body` for pure-noise detours that need no extra notes.",
-      "- Do not repeat folded content in your assistant prose on the same turn; verbose commentary reduces net savings and can cause the fold to be skipped at turn end.",
+      "- Keep `core` concise (1-3 sentences, typically < 300 chars): it stays inline in active context as your recall index—preserve decisions, active constraints, open items, and key entity/file clues so you do not forget constraints or miss when to recall.",
+      "- Put exact reference details (file paths, symbols, commands, errors, ruled-out paths, open items) in optional `body`: stripped from active context at turn end and saved losslessly for recall_context. Omit `body` for pure-noise detours that need no extra notes.",
+      "- Up to 6 modified file paths in the folded turns are automatically indexed inline (include additional key paths in `core` or `body`); do not repeat folded content in your assistant prose on the same turn (verbose commentary reduces net savings and can cause the fold to be skipped at turn end).",
       `- The latest ${PROTECTED_TURNS} user turns (including the current turn) are protected. Original turns remain intact in session history.`,
     ].join("\n"),
     promptSnippet:
       "Fold older completed turns into a compact synopsis (lossless; recoverable via recall_context)",
     promptGuidelines: [
-      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a heavy subtask or noisy detour when context usage is meaningful, then collapse the whole finished span in one `fold_context` call.",
+      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a tool-heavy subtask or noisy detour when context has grown noticeably, then collapse the whole finished span in one `fold_context` call.",
       "Use `recall_context` to retrieve synopsis notes or search original message text and tool calls across folded or compacted turns.",
     ],
     executionMode: "sequential",
@@ -674,7 +725,7 @@ export function registerFold(
           type: "string",
           maxLength: MAX_FOLD_CORE,
           description:
-            "Concise 1-3 sentence inline summary kept in active context so you know what was folded and whether to recall it.",
+            "Concise 1-3 sentence inline summary kept in active context (decisions, active constraints, open items, key entities) so you know what was folded and when to recall it.",
         },
         body: {
           type: "string",
@@ -723,6 +774,7 @@ export function registerFold(
         }
         const projection = ctx.sessionManager.buildSessionProjection();
         const range = selectFoldRange(branch, projection, startId, endId);
+        const files = collectFoldFiles(branch, range.entryIds);
         const firstProjected = projection.entries.find(
           (e) => e.sourceEntry.id === range.entryIds[0],
         )?.messages;
@@ -736,6 +788,7 @@ export function registerFold(
           range.tokens,
           ctx.model,
           Boolean(body),
+          files.modifiedFiles,
         );
         if (range.chars <= afterChars) {
           throw new Error(
@@ -805,9 +858,11 @@ export function registerFold(
       }
       const spans = foldSpans(turns);
       const usage = ctx.getContextUsage();
+      const existingSynopses = listSynopses(branch).map((s) => s.name);
       const previewLimit = 20;
       const snapshot = {
         usage: usage ?? null,
+        ...(existingSynopses.length ? { existingSynopses } : {}),
         totalCandidates: turns.length,
         totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
         offset: 0,
@@ -819,6 +874,7 @@ export function registerFold(
           startId: t.startId,
           endId: t.endId,
           excerpt: t.excerpt,
+          ...(t.replyExcerpt ? { replyExcerpt: t.replyExcerpt } : {}),
           tokens: t.tokens,
           toolCalls: t.toolCalls,
         })),
@@ -826,8 +882,8 @@ export function registerFold(
       const focus = args.trim();
       const prompt = [
         "[CONTEXT FOLD REQUEST]",
-        "1. Use the foldable candidates below directly. If `truncated` is true and you need later turns, call `context_status` with the provided `nextOffset`.",
-        "2. Merge completed older subtasks or detours within the same contiguous `group` into 1 (at most 2) `fold_context` call(s) with clear net savings; do not fold tiny turns individually. Keep `core` concise (1-3 sentences), put exact details in optional `body` (or omit `body` for pure noise), and keep your reply brief so assistant prose does not offset savings.",
+        "1. Use the foldable candidates below directly (use `excerpt` + `replyExcerpt` to align turn boundaries; avoid reusing any name in `existingSynopses`). If `truncated` is true and you need later turns, call `context_status` with the provided `nextOffset`.",
+        "2. Merge completed older subtasks or detours within the same contiguous `group` into 1 (at most 2) `fold_context` call(s) with clear net savings; do not fold tiny turns individually. Keep `core` concise (1-3 sentences covering outcomes, active constraints, and open items), put exact reference details in optional `body` (or omit `body` for pure noise), and keep your reply brief so assistant prose does not offset savings.",
         "3. If nothing is worth folding yet, explain briefly without calling `fold_context`.",
         ...(focus ? [`User focus: ${focus}`] : []),
         "",
@@ -900,7 +956,10 @@ export function registerFold(
             : undefined;
 
       const usedTargets = new Set<string>();
-      const bodyReplacements = new Map<string, string>();
+      const callReplacements = new Map<
+        string,
+        { core?: string; body?: string }
+      >();
       const staged: {
         plan: PendingFold;
         range: {
@@ -909,6 +968,7 @@ export function registerFold(
           chars: number;
           tokens: number;
         };
+        files: Files;
         disclosure: string;
         replacedFirstChars: number;
         resultChars: number;
@@ -940,12 +1000,14 @@ export function registerFold(
         ) {
           continue;
         }
+        const files = collectFoldFiles(branch, plan.targetIds);
         const disclosure = foldDisclosure(
           plan.name,
           plan.core,
           plan.targetIds.length,
           range.tokens,
           Boolean(plan.body),
+          files.modifiedFiles,
         );
         const firstMsgs = visible.get(plan.targetIds[0]);
         const replacedFirst = firstMsgs?.length
@@ -959,15 +1021,14 @@ export function registerFold(
         if (range.chars <= replacedFirstChars + resultChars) continue;
 
         for (const id of plan.targetIds) usedTargets.add(id);
-        if (plan.body) {
-          bodyReplacements.set(
-            plan.toolCallId,
-            `[saved to synopsis/${plan.name}]`,
-          );
-        }
+        callReplacements.set(plan.toolCallId, {
+          core: `[inline in synopsis/${plan.name}]`,
+          ...(plan.body ? { body: `[saved to synopsis/${plan.name}]` } : {}),
+        });
         staged.push({
           plan,
           range,
+          files,
           disclosure,
           replacedFirstChars,
           resultChars,
@@ -977,11 +1038,25 @@ export function registerFold(
       if (!staged.length) return;
 
       // Authoritative apples-to-apples net-savings gate on the exact projected delta:
-      // compare removed target chars against disclosure + shortened assistant + tool results.
+      // compare removed target chars against disclosure + fold-related assistant overhead + tool results.
+      // Exclude unrelated toolCalls (e.g. write/edit on a mixed work turn) while keeping assistant text
+      // so verbose prose that restates folded content still counts against net savings.
       const shortenedResult =
-        baseAssistantContent && bodyReplacements.size
-          ? shortenFoldCallArgs(baseAssistantContent, bodyReplacements)
+        baseAssistantContent && callReplacements.size
+          ? shortenFoldCallArgs(baseAssistantContent, callReplacements)
           : undefined;
+      const rawAssistantContent =
+        shortenedResult?.content ??
+        baseAssistantContent ??
+        (isRecord(event.message) ? event.message.content : undefined);
+      const foldOverheadContent = Array.isArray(rawAssistantContent)
+        ? rawAssistantContent.filter(
+            (block) =>
+              !isRecord(block) ||
+              block.type !== "toolCall" ||
+              block.name === "fold_context",
+          )
+        : rawAssistantContent;
       const effectiveAssistantAfter = assistantDeleted
         ? undefined
         : existingAssistantDraft?.type === "context_edit" &&
@@ -995,10 +1070,7 @@ export function registerFold(
           : isRecord(event.message)
             ? {
                 ...event.message,
-                content:
-                  shortenedResult?.content ??
-                  baseAssistantContent ??
-                  event.message.content,
+                content: foldOverheadContent,
               }
             : undefined;
       const assistantAfterChars = effectiveAssistantAfter
@@ -1022,7 +1094,7 @@ export function registerFold(
       }
 
       const committedNames: string[] = [];
-      for (const { plan, range, disclosure } of staged) {
+      for (const { plan, range, files, disclosure } of staged) {
         const record: FoldRecord = {
           version: 1,
           opId: plan.opId,
@@ -1031,12 +1103,12 @@ export function registerFold(
           body: plan.body,
           targetIds: plan.targetIds,
           bodyTargetId:
-            plan.body && event.messageEntryId
+            shortenedResult?.changed && event.messageEntryId
               ? event.messageEntryId
               : undefined,
           turnCount: plan.turnCount,
           tokens: range.tokens,
-          files: collectFoldFiles(branch, plan.targetIds),
+          files,
           createdAt: new Date().toISOString(),
         };
         drafts.push({

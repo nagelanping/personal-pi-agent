@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 import {
   FOLD_ENTRY,
   LEGACY_FOLD_ENTRY,
@@ -8,6 +10,7 @@ import {
   OUTPUT_LIMIT_KEYS,
   SUMMARY_OUTPUT_TOKENS,
   TRIM_CHARS,
+  resolveAgentDir,
 } from "./config.ts";
 import {
   foldDisclosure,
@@ -22,6 +25,7 @@ import {
   decide,
   isAuxiliaryRequest,
   replay,
+  snapFile,
   summaryBudget,
   ttlMs,
 } from "./replay.ts";
@@ -850,6 +854,34 @@ export function runSelftest(): void {
         (blocks[2].arguments as Record<string, unknown>).path === "a.ts",
       "shortenFoldCallArgs only replaces target fold_context body",
     );
+    const bothShortened = shortenFoldCallArgs(
+      [
+        {
+          type: "toolCall",
+          id: "c1",
+          name: "fold_context",
+          arguments: { name: "n1", core: "inline core", body: "very long body" },
+        },
+      ],
+      new Map([
+        [
+          "c1",
+          {
+            core: "[inline in synopsis/n1]",
+            body: "[saved to synopsis/n1]",
+          },
+        ],
+      ]),
+    );
+    const bothArgs = (
+      bothShortened.content[0] as { arguments: Record<string, unknown> }
+    ).arguments;
+    assert(
+      bothShortened.changed &&
+        bothArgs.core === "[inline in synopsis/n1]" &&
+        bothArgs.body === "[saved to synopsis/n1]",
+      "shortenFoldCallArgs replaces both core and body when specified",
+    );
     const noop = shortenFoldCallArgs(
       [{ type: "text", text: "no fold calls" }],
       new Map([["c1", "[saved to synopsis/n1]"]]),
@@ -922,6 +954,18 @@ export function runSelftest(): void {
         'recall_context(name="noise", query="")',
       ),
       "foldDisclosure adjusts recall hint when body is omitted",
+    );
+    const withFiles = foldDisclosure(
+      "fix",
+      "Fixed auth.",
+      4,
+      500,
+      true,
+      ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"],
+    );
+    assert(
+      withFiles.includes("Modified: a.ts, b.ts, c.ts, d.ts, e.ts, f.ts (+1 more)"),
+      "foldDisclosure includes bounded modified files index",
     );
     const legacyList = listSynopses([
       {
@@ -1130,6 +1174,26 @@ export function runSelftest(): void {
         headerOnlyExcerpt.includes("matched entry header") &&
         headerOnlyExcerpt.includes('pass query="e2" for full entry'),
       "excerptAroundMatch bounds header-only matches in huge logs",
+    );
+
+    // ── cross-platform path & snapshot filename safety ──
+    assert(
+      resolveAgentDir("  ") === join(homedir(), ".pi", "agent") &&
+        resolveAgentDir(" ~ ") === homedir() &&
+        resolveAgentDir("~/custom-agent") === join(homedir(), "custom-agent") &&
+        resolveAgentDir("~\\custom-agent") === join(homedir(), "custom-agent"),
+      "resolveAgentDir trims whitespace and expands POSIX/Windows tilde paths",
+    );
+    const snapA = snapFile("sess|provider/ModelA");
+    const snapB = snapFile("sess|provider/modela");
+    const snapLong = snapFile(`sess|${"very-long-model-id/".repeat(20)}`);
+    const snapReserved = snapFile("CON");
+    assert(
+      snapA !== snapB &&
+        basename(snapA).toLowerCase() !== basename(snapB).toLowerCase() &&
+        /^snap-[0-9a-f]{32}\.json$/.test(basename(snapLong)) &&
+        /^snap-[0-9a-f]{32}\.json$/.test(basename(snapReserved)),
+      "snapFile uses fixed-length hash names safe from MAX_PATH, reserved names, and case collisions",
     );
   }
 }

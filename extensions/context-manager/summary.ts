@@ -17,7 +17,7 @@ import {
   SUMMARY_OUTPUT_TOKENS,
   TRIM_CHARS,
 } from "./config.ts";
-import { collectCompactedFoldFiles } from "./fold.ts";
+import { collectCompactedFoldFiles, compactedFoldRecords } from "./fold.ts";
 import { capSummaryPayload, replay, summaryBudget } from "./replay.ts";
 import {
   type CompactStreamFnArg,
@@ -508,6 +508,16 @@ export async function nativeCompact(
   focus: string,
   stat: Stat,
 ) {
+  const compactedFolds = compactedFoldRecords(
+    event.branchEntries,
+    event.preparation.firstKeptEntryId,
+  );
+  const foldPointerNote = compactedFolds.length
+    ? `Preserve these folded context synopses (${compactedFolds.map((f) => `synopsis/${f.name}`).join(", ")}) and their key outcomes as recall pointers for recall_context.`
+    : "";
+  const nativeFocus = [focus.trim(), foldPointerNote]
+    .filter(Boolean)
+    .join("\n\n");
   const attempts = [
     { ...pick, trim: false },
     { model: cur, effort: undefined, trim: true },
@@ -546,7 +556,7 @@ export async function nativeCompact(
         attempt.model,
         undefined,
         undefined,
-        focus || undefined,
+        nativeFocus || undefined,
         event.signal,
         effectiveEffort,
         // Let registry resolve auth at request time; passing an OAuth token as apiKey changes its auth mode.

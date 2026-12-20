@@ -168,6 +168,18 @@ export function excerptAroundMatch(
   return `${header ? `${header}\n` : ""}${body}\n[excerpted from ${totalChars} chars; pass query="${entryId}" for full entry]`;
 }
 
+const RECALL_META_TOOLS = new Set(["recall_context", "context_status"]);
+
+function isRecallNoiseEntry(entry: SessionEntry): boolean {
+  if (entry.type !== "message") return false;
+  const m = entry.message as Record<string, unknown>;
+  return (
+    m.role === "toolResult" &&
+    typeof m.toolName === "string" &&
+    RECALL_META_TOOLS.has(m.toolName)
+  );
+}
+
 // ───────────────────────── Recall Tool Registration ─────────────────────────
 
 export function registerRecall(pi: ExtensionAPI): void {
@@ -179,7 +191,7 @@ export function registerRecall(pi: ExtensionAPI): void {
       "Call patterns:",
       "- {} -> list all folded synopses on this branch.",
       "- { name } -> read synopsis notes (`core`, `body`, and touched files).",
-      "- { query } -> literal case-insensitive search (long entries are excerpted around matches) or exact entryId lookup (returns full entry) across branch history.",
+      "- { query } -> literal case-insensitive search (skips prior recall_context/context_status outputs; long entries are excerpted around matches) or exact entryId lookup (returns full entry) across branch history.",
       '- { name, query: "" } -> read the full text of the turns in that synopsis (or pass a non-empty query to search them).',
       "Use `cursor` from the pagination footer to read long outputs across pages.",
     ].join("\n"),
@@ -298,6 +310,7 @@ export function registerRecall(pi: ExtensionAPI): void {
             const matched: string[] = [];
             for (const entry of branch) {
               if (targetSet && !targetSet.has(entry.id)) continue;
+              if (rawQuery && !targetSet && isRecallNoiseEntry(entry)) continue;
               const formatted = formatRecalledEntry(entry);
               if (!formatted) continue;
               if (rawQuery && !searchRe!.test(formatted)) continue;
@@ -307,8 +320,12 @@ export function registerRecall(pi: ExtensionAPI): void {
                   : formatted,
               );
             }
+            const header =
+              rawQuery && matched.length > 1
+                ? `[Matched ${matched.length} entries (oldest to newest)]\n\n`
+                : "";
             output = matched.length
-              ? matched.join("\n\n---\n\n")
+              ? `${header}${matched.join("\n\n---\n\n")}`
               : "[No matching entries found.]";
           }
         }

@@ -66,19 +66,19 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 
 | 工具 | 作用 |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表（含 `active` 与 `hasNotes` 标记）、受保护的最近 3 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`）、按连续边界汇总的区间列表（`spans`），以及按时间从早到晚排列的可折叠候选回合（默认最多 20 条，含 `group`、`startId`、`endId`、摘录、工具调用数与 token 估算）。 |
-| `fold_context` | 串行执行（`executionMode: "sequential"`）。校验同一连续组内的 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息、工具结果的总投影字符数，无净节省时不提交并给出告警通知）。`core` 作为简短线索留在活跃窗口中；`body` 可选，用于保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项），纯噪声支线可省略。 |
-| `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要（标注 `[archived]` / `[core-only]`）；仅传 `name` 时读取提要正文及关联文件清单；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目；字面搜索命中超长条目时自动围绕命中位置摘录上下文并提示用 `entryId` 查全文）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的完整文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
+| `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表（含 `active` 与 `hasNotes` 标记）、受保护的最近 3 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`）、按连续边界汇总的区间列表（`spans`），以及按时间从早到晚排列的可折叠候选回合（默认最多 20 条，含 `group`、`startId`、`endId`、`excerpt`、`replyExcerpt`、工具调用数与 token 估算）。 |
+| `fold_context` | 串行执行（`executionMode: "sequential"`）。校验同一连续组内的 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息中的正文及 `fold_context` 调用、工具结果的总投影字符数，不将同轮无关工具调用误算为折叠成本；无净节省时不提交并给出告警通知）。`core` 作为简短线索留在活跃窗口中（保留结论、现行约束、未决项与实体线索）；`body` 可选，用于保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项），纯噪声支线可省略。 |
+| `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要（标注 `[archived]` / `[core-only]`）；仅传 `name` 时读取提要正文及关联文件清单；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目；字面搜索自动跳过以往 `recall_context`/`context_status` 的输出噪声，命中多条时附总命中数头，命中超长条目时围绕命中位置摘录上下文并提示用 `entryId` 查全文）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的完整文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
 
 ### 边界规则与投影机制
 
 - **保护区与合法性**：`foldableTurns` 以完整 `user` 回合划界，保护最近 3 个用户回合（含当前回合，且末轮恒不可选）；仅扫描最新 `compaction` 的 `firstKeptEntryId` 之后的活跃区域。候选回合内只允许 `user` / `assistant` / `toolResult` 消息，要求工具调用与结果严格配对、末条为 `stop` 的 `assistant`，不跨越 `compaction`、`custom_message`、`branch_summary` 或外部 `context_edit`，并按连续性分配 `group` 编号。
 - **回合边界提交（`turn_end`）**：仅当 `event.outcome === "completed"` 且对应工具调用未报错、并再次通过范围与净节省门控时提交。对每个已验证的计划写入：
   1. `custom` 条目（`context-manager.fold`，读取时同时兼容旧版 `compact-cache.fold`）：记录提要元数据、`core`、`body`、`targetIds`、`bodyTargetId` 与结构化文件操作清单（`files`：`read` / `write` / `edit`）。
-  2. 首条 `targetIds[0]` 的 `context_edit`：替换为精简折叠标记（含提要名、条目数、token 估算、`core` 与召回提示）。
+  2. 首条 `targetIds[0]` 的 `context_edit`：替换为精简折叠标记（含提要名、条目数、token 估算、`core`、最多 6 个修改文件索引与召回提示）。
   3. 其余 `targetIds[1..]` 的 `context_edit`：设为 `null`，从 LLM 投影中省略。
-  4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，仅在存在非空 `body` 的目标 `fold_context` 调用时将其 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
-- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 正文缩短的 `assistant` 回合，在移出最近 3 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），避免仅出现在折叠回合中的文件操作漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
+  4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，将目标 `fold_context` 调用的 `arguments.core` 缩短为 `[inline in synopsis/<name>]`、非空 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免重复摘要与长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
+- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 参数缩短的 `assistant` 回合，在移出最近 3 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），并在压缩提示中保留折叠标记的提要名与关键结论作为召回路标，避免仅出现在折叠回合中的文件操作或召回索引漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
 - **与缓存压缩的配合**：折叠提交会清除未确认的候选快照；由于投影前缀已变化，紧接其后的 `/compact -c` 会在前缀校验时安全降级为 native，待下一轮正常请求获得 HTTP 200 后自动建立新快照。全量压缩提示词也会保留折叠标记中的提要名与核心结论作为召回路标。
 
 ## 全量压缩：窗口与输出预算
@@ -176,7 +176,7 @@ native 保留两次尝试：
 
 每次压缩的成功或失败信息写入 `~/.pi/agent/context-manager.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
 
-集成测试默认从用户主目录下的 `.bun/install/global/node_modules` 加载 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
+集成测试默认按 `BUN_INSTALL`（未设时回退到用户主目录下的 `.bun`）查找 `install/global/node_modules` 中的 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
 在 agent 目录用 Bash 运行：
 

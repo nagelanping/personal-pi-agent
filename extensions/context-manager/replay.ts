@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -11,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   HIT_SHARE,
   LOCAL_WEIGHTS,
@@ -44,14 +44,9 @@ import {
 /** One JSON line per compaction decision: the only way to see why append was skipped. */
 export function log(fields: Record<string, unknown>): void {
   try {
+    mkdirSync(dirname(LOG), { recursive: true });
     if (existsSync(LOG) && statSync(LOG).size > MAX_LOG_BYTES) {
-      // Windows refuses to rename onto an existing file; POSIX would have replaced it.
-      try {
-        unlinkSync(`${LOG}.old`);
-      } catch {
-        /* nothing to clear */
-      }
-      renameSync(LOG, `${LOG}.old`);
+      replaceSync(LOG, `${LOG}.old`);
     }
     const line = JSON.stringify({
       at: new Date().toISOString(),
@@ -66,7 +61,17 @@ export function log(fields: Record<string, unknown>): void {
 // Older snapshots may contain the payload from before other extensions rewrote it.
 const SNAPSHOT_VERSION = 2;
 
-const snapFile = (key: string): string =>
+/**
+ * Fixed-length hash filename avoids Windows MAX_PATH overflows, reserved device names
+ * (CON/NUL/PRN...), and case-insensitive filename collisions across distinct model IDs.
+ */
+export const snapFile = (key: string): string =>
+  join(
+    SNAP_DIR,
+    `snap-${createHash("sha256").update(key).digest("hex").slice(0, 32)}.json`,
+  );
+
+const legacySnapFile = (key: string): string =>
   join(SNAP_DIR, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
 
 const WINDOWS_REPLACE_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EEXIST"]);
@@ -121,11 +126,11 @@ export function persist(key: string, snap: Snapshot): void {
   }
 }
 
-export function loadSnap(key: string): Snapshot | undefined {
+function readSnapFile(file: string, key: string): Snapshot | undefined {
   try {
-    const raw = JSON.parse(
-      readFileSync(snapFile(key), "utf8"),
-    ) as Partial<Snapshot> & { version?: number };
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<Snapshot> & {
+      version?: number;
+    };
     if (
       raw.version !== SNAPSHOT_VERSION ||
       !isRecord(raw.payload) ||
@@ -133,7 +138,6 @@ export function loadSnap(key: string): Snapshot | undefined {
     )
       return undefined;
     const model = String(raw.model ?? "");
-    // The filename replaces `/` and `|` with `_`, so two keys can land on the same file.
     // Refuse a snapshot that belongs to a different model instead of replaying it.
     if (model !== key.slice(key.indexOf("|") + 1)) return undefined;
     return {
@@ -149,18 +153,30 @@ export function loadSnap(key: string): Snapshot | undefined {
   }
 }
 
+export function loadSnap(key: string): Snapshot | undefined {
+  return readSnapFile(snapFile(key), key) ?? readSnapFile(legacySnapFile(key), key);
+}
+
 export function pruneSnaps(): void {
   if (!existsSync(SNAP_DIR)) return;
+  let names: string[];
   try {
-    const now = Date.now();
-    for (const name of readdirSync(SNAP_DIR)) {
-      const file = join(SNAP_DIR, name);
-      if (now - statSync(file).mtimeMs > SNAP_KEEP_MS) unlinkSync(file);
-    }
+    names = readdirSync(SNAP_DIR);
   } catch (error) {
     console.warn(
       `context-manager: snapshot prune skipped: ${error instanceof Error ? error.message : String(error)}`,
     );
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    const file = join(SNAP_DIR, name);
+    try {
+      const st = statSync(file);
+      if (st.isFile() && now - st.mtimeMs > SNAP_KEEP_MS) unlinkSync(file);
+    } catch {
+      // On Windows a sibling process or antivirus may temporarily lock a file; keep pruning the rest.
+    }
   }
 }
 

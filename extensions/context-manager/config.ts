@@ -36,16 +36,18 @@ export const OUTPUT_LIMIT_KEYS = [
 export const MINUTE_MS = 60_000;
 export const TTL_MARGIN_MS = 5 * MINUTE_MS;
 
+export function resolveAgentDir(raw = process.env.PI_CODING_AGENT_DIR): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return join(homedir(), ".pi", "agent");
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\"))
+    return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
 /** pi's config dir. `getAgentDir()` resolves it the same way, including `~`; mirroring that
  *  keeps the snapshots next to pi's own files on Windows, where `HOME` is usually unset. */
-export const AGENT_DIR = (() => {
-  const raw = process.env.PI_CODING_AGENT_DIR;
-  if (!raw) return join(homedir(), ".pi", "agent");
-  if (raw === "~") return homedir();
-  if (raw.startsWith("~/") || raw.startsWith("~\\"))
-    return join(homedir(), raw.slice(2));
-  return raw;
-})();
+export const AGENT_DIR = resolveAgentDir();
 
 export const LOG = join(AGENT_DIR, "context-manager.log");
 export const MAX_LOG_BYTES = 64_000;

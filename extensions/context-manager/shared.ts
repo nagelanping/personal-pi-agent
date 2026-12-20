@@ -69,6 +69,7 @@ export interface FoldTurn {
   endId: string;
   entryIds: string[];
   excerpt: string;
+  replyExcerpt?: string;
   chars: number;
   tokens: number;
   group: number;
