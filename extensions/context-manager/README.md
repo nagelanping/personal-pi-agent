@@ -58,7 +58,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 
 多数模型的上下文窗口被手动限制在 256 Ki 或 512 Ki（而非原生 1M），以控制注意力涣散和计费。增量折叠让模型在完成阶段性子任务或排障支线后，及时收起高噪声的旧回合，把活跃窗口维持在紧凑状态，减少被动触发全量压缩的频率。
 
-### 手动触发（`/fold`）与三个工具
+### 手动触发（`/fold`）与四个工具
 
 ```text
 /fold [可选范围或侧重说明]
@@ -71,6 +71,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 | `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表（含 `active` 与 `hasNotes` 标记）、受保护的最近 3 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`）、按连续边界汇总的区间列表（`spans`），以及按时间从早到晚排列的可折叠候选回合（默认最多 20 条，含 `group`、`startId`、`endId`、`excerpt`、`replyExcerpt`、工具调用数与 token 估算）。 |
 | `fold_context` | 串行校验连续范围、提要名和预计净节省。`core` 留在活跃窗口中，`body` 保存详细笔记。提交时重新计算标记、缩短后的调用、助手正文和工具结果；同批共享开销只算一次，不计无关调用。无净节省不提交。 |
 | `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，`query` 按字面或精确条目 ID 检索当前分支。`name` 配合 `query: ""` 读取提要覆盖的历史文本。字面检索跳过管理调用参数和管理结果，长命中返回摘录。 |
+| `manage_context` | 通过 `ops` 批量固定或解除固定，指定一次性使用，或请求移出已消费的工具结果。提交后可在 `context_status.protections` 核对保护范围。 |
 
 `projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。自动预览默认关闭。
 
@@ -93,6 +94,20 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 - `role`、`tool` 过滤命中；`reverse: true` 默认选择最新一项，可用 `maxHits` 指定数量。`before`、`after` 展开相邻消息，`revisions: true` 或 `view: "timeline"` 附带后续用户消息，不判断哪些是更正。结果按分支顺序展示。
 - `sources` 与 `name`、`query` 互斥。例如 `{"sources":[{"entryId":"e4","block":0,"start":1,"end":80}],"view":"original"}` 读取首块前 80 个码点。`block` 从 0 开始，选段从 1 开始且包含两端。整条读取可直接传 `{"sources":["e4"]}`。文本分页使用 `cursor` 和 `limit`，游标从 1 开始。
 - `view: "image"` 返回保存的原图，其他视图只显示图片数量。缺图、已知截断、模型不支持或版本不符时报告缺口。扩展可从结果 `details.sources` 取得来源，使用 `fingerprint` 和 `projectionFingerprint` 分别核对原始块与投影。旧副本没有来源记录时无法追溯。历史引文不是新指令。
+
+### 固定、到期与挂起
+
+`manage_context` 直接接受可见条目 ID，使用组 ID 时需传入当前 `plan`。例如，固定任务 A 的两份证据：
+
+```json
+{"ops":[{"action":"pin","targets":["e4","e9"],"scope":"task","taskId":"A"}]}
+```
+
+省略 `scope` 时按分支固定。`unpin` 仅解除同一范围内的 Agent 固定，不移除正文。`drop` 仅申请移出未受保护的工具结果，调用与来源仍保留。保护仅约束本扩展的增量整理，不能保证全量压缩后原文仍在窗口内。
+
+完整原文或原图副本默认使用 `retention: "once"`，`"keep"` 不声明自动到期。`manage_context` 的 `once` 也只适用于工具结果。自动到期默认关闭。仅当确认本扩展是最后一个 `before_provider_request` 处理器时，才可在启动 Pi 前设置 `CONTEXT_MANAGER_FINAL_REQUEST_HANDLER=1`。目前只核验 `openai` 的 `openai-responses` 完整请求。Codex、未确认发送、中断及重试对应不明时保留副本。同轮固定或延长优先于到期。
+
+`fold_context.lesson` 可记录适用条件、正确做法及反例。挂起任务时，使用 `plan`、`targets` 和 `suspend: "A"`，在 `core` 和 `body` 写明交接内容。仅当前请求中由 A 独占固定的合格结果可挂起，分支共享项保持可见。按 `name` 召回交接会列出后续用户消息，不自动恢复任务。恢复前核对当前文件和未决操作，按需召回原文，再以原任务 ID 固定副本。
 
 ### 边界规则与投影机制
 
@@ -210,7 +225,8 @@ PI_CACHE_RETENTION=long CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manage
 node --test extensions/context-manager/tests/context-manager-compat.test.mjs
 bun test extensions/context-manager/tests/subagent-inheritance.test.ts
 bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts extensions/context-manager/tests/groups.test.ts extensions/context-manager/tests/operations.test.ts extensions/context-manager/tests/preview.test.ts
-node --test extensions/context-manager/tests/workset.test.mjs
+node --test extensions/context-manager/tests/workset.test.mjs extensions/context-manager/tests/delivery.test.mjs extensions/context-manager/tests/recall-retention.test.mjs
+bun test extensions/context-manager/tests/retention.test.ts extensions/context-manager/tests/lessons.test.ts
 ```
 
 Windows 原生 PowerShell：
@@ -227,5 +243,6 @@ $env:PI_CACHE_RETENTION = $null
 node --test extensions/context-manager/tests/context-manager-compat.test.mjs
 bun test extensions/context-manager/tests/subagent-inheritance.test.ts
 bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts extensions/context-manager/tests/groups.test.ts extensions/context-manager/tests/operations.test.ts extensions/context-manager/tests/preview.test.ts
-node --test extensions/context-manager/tests/workset.test.mjs
+node --test extensions/context-manager/tests/workset.test.mjs extensions/context-manager/tests/delivery.test.mjs extensions/context-manager/tests/recall-retention.test.mjs
+bun test extensions/context-manager/tests/retention.test.ts extensions/context-manager/tests/lessons.test.ts
 ```
