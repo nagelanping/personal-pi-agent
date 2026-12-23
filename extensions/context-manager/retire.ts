@@ -1,0 +1,45 @@
+import type { ExtensionContext, SessionBoundaryDraft, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { toolGroups } from "./groups.ts";
+import { operationState } from "./operations.ts";
+import { expireDraft, type Claim } from "./retention.ts";
+import { toolText } from "./shared.ts";
+
+/** Retire only the addressed copy. A fresh declaration always wins this boundary. */
+export function retireResults(
+  ctx: ExtensionContext,
+  event: TurnEndEvent,
+  drafts: SessionBoundaryDraft[],
+  changes: { active: Claim[]; extended: Set<string>; drop: string[] },
+  delivered: ReadonlySet<string>,
+) {
+  const branch = ctx.sessionManager.getBranch();
+  const projection = { ...ctx.sessionManager.buildSessionProjection(), entries:event.context.contextEntries };
+  const {blocked} = operationState(branch,projection);
+  for (const draft of drafts) if (draft.type==="context_edit") blocked.add(draft.targetId);
+  for (const id of [...changes.extended,...event.toolResultEntryIds]) blocked.add(id);
+  const due = new Map<string,Claim[]>();
+  for (const claim of changes.active) {
+    if (claim.action!=="once" || claim.owner!=="agent" || !delivered.has(claim.id)) {
+      blocked.add(claim.id);
+      continue;
+    }
+    const list = due.get(claim.id) ?? [];
+    list.push(claim);
+    due.set(claim.id,list);
+  }
+  const wanted = new Set([...changes.drop,...due.keys()]);
+  if (!wanted.size) return;
+  const groups = toolGroups(branch,projection,new Set(),blocked,true);
+  for (const {id,reason,result} of groups.flatMap(g=>g.items)) {
+    if (!wanted.has(id) || reason || result.isError!==false) continue;
+    const leases = due.get(id);
+    const label = leases ? "used once" : "dropped";
+    drafts.push({type:"context_edit",targetId:id,replacement:{content:toolText(
+      `[Result ${label}; recall_context({"sources":["${id}"]})]`,
+    )}});
+    if (leases) drafts.push(expireDraft(leases));
+    wanted.delete(id);
+  }
+  const kept = changes.drop.filter(id=>wanted.has(id));
+  if (kept.length) ctx.ui.notify(`context-manager: protected or unresolved results retained: ${kept.join(", ")}`,"warning");
+}

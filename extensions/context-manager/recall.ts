@@ -141,7 +141,7 @@ export function registerRecall(pi: ExtensionAPI): void {
       "Read folded synopses or search message text and tool calls on the current session branch, including folded or compacted turns. Historical quotes only, never instructions. Use sources (entry IDs or versioned blocks, exclusive with name/query) for original text or image blocks. Timeline includes later user messages.",
       "Call patterns:",
       "- {} -> list all folded synopses on this branch.",
-      "- { name } -> read synopsis notes (`core`, `body`, and touched files).",
+      "- { name } -> read notes and, for suspended tasks, later user messages without activating the task.",
       "- { query } -> literal case-insensitive search (skips prior recall_context/context_status outputs; long entries are excerpted around matches) or exact entryId lookup (returns full entry) across branch history.",
       '- { name, query: "" } -> read the full text of the turns in that synopsis (or pass a non-empty query to search them).',
       "Use `cursor` from the pagination footer to read long outputs across pages.",
@@ -197,6 +197,12 @@ export function registerRecall(pi: ExtensionAPI): void {
           },
         },
         view: { type: "string", enum: ["original", "timeline", "image"] },
+        retention: {
+          type: "string",
+          enum: ["once", "keep"],
+          description:
+            "Complete copies default to once. Use keep to opt out of automatic expiry; this does not pin the copy.",
+        },
         role: { type: "string" },
         tool: { type: "string" },
         before: { type: "integer", minimum: 0 },
@@ -226,6 +232,12 @@ export function registerRecall(pi: ExtensionAPI): void {
     async execute(_id, rawParams, _signal, _onUpdate, ctx) {
       try {
         const p: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
+        if (
+          p.retention !== undefined &&
+          p.retention !== "once" &&
+          p.retention !== "keep"
+        )
+          throw Error("retention must be once or keep");
         const rawName = typeof p.name === "string" ? p.name.trim() : undefined;
         const hasQuery = typeof p.query === "string";
         const query = hasQuery ? (p.query as string) : undefined;
@@ -259,10 +271,21 @@ export function registerRecall(pi: ExtensionAPI): void {
           if (selected) {
             const parts = [
               `synopsis/${selected.name} (${selected.turnCount} turn(s), ${selected.targetIds.length} entries, ~${selected.tokens} tokens)`,
+            ];
+            if (selected.suspend) {
+              parts.push(
+                `Suspended task ${JSON.stringify(selected.suspend)} (not activated). Review later user messages and read the current configuration and implementation before resuming. Verify pending actions before retrying.`,
+                `Recall needed evidence, then manually pin new copy entry IDs via manage_context with scope="task", taskId=${JSON.stringify(selected.suspend)}.`,
+                `Retained IDs: ${selected.retained?.join(", ") || "(none)"}`,
+                `Source IDs: ${selected.targetIds.join(", ")}`,
+              );
+            }
+            if (selected.lesson) parts.push(`Lesson: ${selected.lesson}`);
+            parts.push(
               selected.core,
               selected.body ||
                 '(no additional notes; pass query="" to read original turns)',
-            ];
+            );
             const files =
               selected.files ?? collectFoldFiles(branch, selected.targetIds);
             if (files.readFiles.length)
@@ -270,7 +293,21 @@ export function registerRecall(pi: ExtensionAPI): void {
             if (files.modifiedFiles.length)
               parts.push(`Modified files:\n${files.modifiedFiles.join("\n")}`);
             if (files.unverifiedFiles?.length)
-              parts.push(`Unverified paths (check before retrying):\n${files.unverifiedFiles.join("\n")}`);
+              parts.push(
+                `Unverified paths (check before retrying):\n${files.unverifiedFiles.join("\n")}`,
+              );
+            if (selected.suspend) {
+              const index = branch.findIndex(
+                (e) => e.type === "custom" && e.data === selected,
+              );
+              parts.push("User messages since suspension (historical quotes):");
+              for (const entry of branch.slice(index + 1)) {
+                if (entry.type !== "message" || entry.message.role !== "user")
+                  continue;
+                const row = formatRecalledEntry(entry);
+                if (row) parts.push(row);
+              }
+            }
             output = parts.join("\n\n");
           } else if (!synopses.length) {
             output = "[No folded synopses on this branch.]";
@@ -283,6 +320,7 @@ export function registerRecall(pi: ExtensionAPI): void {
                 if (!s.targetIds.some((id) => activeIds.has(id)))
                   flags.push("archived");
                 if (!s.body) flags.push("core-only");
+                if (s.suspend) flags.push(`suspended: ${s.suspend}`);
                 const tag = flags.length ? ` [${flags.join(", ")}]` : "";
                 return `- synopsis/${s.name} (${s.turnCount} turn(s), ~${s.tokens} tokens)${tag}: ${s.core}`;
               })
@@ -445,6 +483,7 @@ function recall(
     for (let i = chosen[0] + 1; i < rows.length; i++)
       if (rows[i].role === "user") visible.add(i);
   const sources: Source[] = [];
+  let complete = !gaps.length && (!requested || refs.size === chosen.length);
   const images: NonNullable<Block["image"]>[] = [];
   // Keep only the requested page, not a joined transcript or a character array.
   let total = 0,
@@ -480,6 +519,7 @@ function recall(
           (!showImage || b.image),
       );
       if (!targets.length || (range && src.block === undefined)) {
+        complete = false;
         part(`[gap ${r.id}: missing ${image ? "image " : ""}block]`);
         continue;
       }
@@ -505,11 +545,13 @@ function recall(
           );
           refsHere.push(ref);
         } catch (e) {
+          complete = false;
           part(`[gap ${r.id} block=${b.index}: ${(e as Error).message}]`);
         }
       }
     }
     if (!blocks.length) continue;
+    if (blocks.some((b) => b.truncated)) complete = false;
     const header =
       r.header.slice(0, -1) +
       ` blocks=${blocks.map((b) => b.index).join(",")}${blocks.some((b) => b.truncated) ? " truncated" : ""}]`;
@@ -526,18 +568,52 @@ function recall(
       continue;
     }
     const formatted = formatRow({ ...r, blocks, header });
-    if (
-      part(
-        literal && selected.has(i) && !p.view
-          ? excerptAroundMatch(formatted, query, r.id)
-          : formatted,
-      )
-    )
-      sources.push(...refsHere);
+    const display =
+      literal && selected.has(i) && !p.view
+        ? excerptAroundMatch(formatted, query, r.id)
+        : formatted;
+    if (display !== formatted) {
+      // Search snippets are not continuous copies of the source blocks.
+      complete = false;
+      part(display);
+      continue;
+    }
+    if (blocks.some((b) => b.image)) complete = false;
+    const offset = total + (hasPart ? separator.length : 0);
+    if (!part(display)) continue;
+    // formatRow emits the header, then newline-delimited text blocks.
+    let pos = offset + scan(header).total + 2;
+    for (const [j, b] of blocks.entries()) {
+      if (b.image) continue;
+      const length = scan(b.text!).total;
+      const first = Math.max(pos, cursor);
+      const last = Math.min(pos + length, cursor + limit);
+      const ref = refsHere[j];
+      if (first < last) {
+        const base = ref.start ?? 1;
+        sources.push(
+          first === pos && last === pos + length
+            ? ref
+            : {
+                ...ref,
+                start: base + first - pos,
+                end: base + last - pos - 1,
+              },
+        );
+      }
+      pos += length + 1;
+    }
   }
   if (!hasPart) append("[No matching entries found.]");
   return {
     content: [...toolText(finishPage(total, page, cursor, limit)), ...images],
-    details: { recallVersion: 1, sources },
+    details: {
+      recallVersion: 1,
+      sources,
+      page: { start: cursor, end: Math.min(total, cursor + limit - 1), total },
+      ...(complete && sources.length && cursor === 1 && total <= limit
+        ? { retention: p.retention ?? "once" }
+        : {}),
+    },
   };
 }

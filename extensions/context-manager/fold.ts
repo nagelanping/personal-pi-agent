@@ -1,5 +1,7 @@
 import type {
   ExtensionAPI,
+  ExtensionContext,
+  TurnEndEvent,
   SessionBoundaryDraft,
   SessionEntry,
   SessionProjection,
@@ -8,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { inspectGroups, selectResults, inbound, resultEdits, editDrafts, type GroupPlan } from "./workset.ts";
 import { makeOperation, operationState } from "./operations.ts";
 import { claims, registerRetention } from "./retention.ts";
+import { retireResults } from "./retire.ts";
 import {
   AUTO_PREVIEW,
   FOLD_ENTRY,
@@ -568,7 +571,7 @@ function replacementMessages(projection: SessionProjection, ids: string[], discl
 }
 export function registerFold(
   pi: ExtensionAPI,
-  options: { onCommitted: () => void; autoPreview?: boolean },
+  options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
 ): { clearPendingFolds: () => void } {
   type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string };
   const pendingFolds = new Map<string, Plan>();
@@ -648,7 +651,10 @@ export function registerFold(
               {
                 usage: ctx.getContextUsage() ?? null,
                 plan: latest.id,
-                protections: claims(branch).map(({id,action,owner,scope,taskId})=>({id,action,owner,scope,taskId})),
+                protections: claims(branch).map(({id,action,owner,scope,taskId})=>({
+                  id,action,owner,scope,taskId,
+                  ...(action==="once" ? {reason:"Retained pending verified complete delivery and successful response; unavailable on unverified adapters."} : {}),
+                })),
                 groups: latest.candidates.slice(offset, offset + limit),
                 totalGroups: latest.candidates.length,
                 operations: latest.operations.slice(0,10),
@@ -920,12 +926,15 @@ export function registerFold(
   pi.on("turn_end", (event, ctx) => {
     const auto = options.autoPreview ?? AUTO_PREVIEW;
     try {
+      const delivered = options.delivered?.(event,ctx) ?? new Set<string>();
       if (event.outcome !== "completed") return;
       if (event.entries.some(d=>d.type==="compaction")) return;
       const changes = retention.prepare(event,ctx);
       const protectedIds = new Set(changes.active.map(c=>c.id));
       const drafts: SessionBoundaryDraft[] = [...event.entries,...changes.drafts];
       const finish = () => {
+        if (event.context?.contextEntries && (delivered.size || changes.drop.length))
+          retireResults(ctx,event,drafts,changes,delivered);
         if (drafts.length === event.entries.length) return;
         if (drafts.slice(event.entries.length).some(d=>d.type==="context_edit")) options.onCommitted();
         return {entries:drafts};

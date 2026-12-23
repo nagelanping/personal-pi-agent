@@ -16,6 +16,7 @@ import {
   TTL_MARGIN_MS,
 } from "./config.ts";
 import { collectCompactedFoldFiles, registerFold } from "./fold.ts";
+import { registerDelivery } from "./delivery.ts";
 import { registerRecall } from "./recall.ts";
 import {
   bodyKey,
@@ -114,6 +115,10 @@ export default function contextManager(pi: ExtensionAPI): void {
   let pending: Stat | undefined;
 
   const { clearPendingFolds } = registerFold(pi, {
+    delivered: registerDelivery(
+      pi,
+      process.env.CONTEXT_MANAGER_FINAL_REQUEST_HANDLER === "1",
+    ),
     onCommitted: () => candidates.clear(),
   });
   registerRecall(pi);

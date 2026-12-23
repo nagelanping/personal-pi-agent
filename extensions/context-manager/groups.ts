@@ -10,7 +10,8 @@ export interface ToolGroup {
 
 const management = new Set(["context_status", "fold_context", "recall_context", "manage_context"]);
 
-function protection(call: Payload, result: Payload): string | undefined {
+function protection(call: Payload, result: Payload, retiring: boolean): string | undefined {
+  if (retiring && call.name==="recall_context" && result.isError===false) return;
   if (management.has(String(call.name))) return "management";
   if (result.isError) return "error";
   if (!Array.isArray(result.content) || !result.content.length) return "missing content";
@@ -36,17 +37,18 @@ export function toolGroups(
   projection: SessionProjection,
   owned: ReadonlySet<string>,
   blocked: ReadonlySet<string>,
+  retiring = false,
 ): ToolGroup[] {
   const user = branch.findLastIndex(e => e.type === "message" && e.message.role === "user");
   if (user < 0) return [];
-  let start = Math.max(user + 1, activeBoundaryIndex(branch));
+  let start = Math.max(retiring ? 0 : user + 1, activeBoundaryIndex(branch));
   const edited = new Set<string>();
   for (let i = start; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edited.add(e.targetId);
     if (e.type === "branch_summary" || e.type === "custom_message" ||
         (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role)))
-      start = i + 1;
+      if (!retiring) start = i + 1;
   }
   const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
   const messages = branch.slice(start).filter(e => e.type === "message" || e.type === "compaction");
@@ -89,7 +91,7 @@ export function toolGroups(
       }
       const external = !owned.has(id) && (edited.has(id) || !isDeepStrictEqual(view.content, result.content));
       if (!isRecord(call) || !isRecord(result)) break;
-      const reason = blocked.has(id) ? "blocked" : external ? "external edit" : protection(call, result);
+      const reason = blocked.has(id) ? "blocked" : external ? "external edit" : protection(call, result,retiring);
       items.set(call.id, { id, call, result, reason });
     }
     if (valid && items.size === batch.length)

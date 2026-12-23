@@ -59,6 +59,26 @@ test('M2.1: branch and task claims survive restart and gate old ranges and group
   assert.equal((await resumed.status()).totalCandidates,1);
 });
 
+test('T6: aborted delivery does not consume a copy; a concurrent pin wins over expiry',async()=>{
+  for(const pin of [false,true]){
+    const sent=new Set(), h=host(false,()=>sent);
+    const c=call('r','recall_context',{sources:['e0'],view:'image'});
+    const image={type:'image',data:'YQ==',mimeType:'image/png'};
+    const produced=h.event([c],[{...result(c,[image]),details:{retention:'once'}}]);
+    const id=produced.toolResultEntryIds[0];
+    sent.add(id);
+    assert.deepEqual(h.end(produced),[]);
+    const retry=h.event([],[]);
+    assert.deepEqual(h.end({...retry,outcome:'aborted'}),[]);
+    if(pin) await h.manage([{action:'pin',targets:[id]}]);
+    else h.end(h.event([],[])).forEach(h.add);
+    const saved=h.project().entries.find(e=>e.sourceEntry.id===id).messages[0];
+    assert.equal(saved.content[0].type,pin?'image':'text');
+    assert.equal(h.branch.find(e=>e.id===id).message.content[0].data,image.data);
+    assert.equal((await h.status()).protections.some(c=>c.id===id),pin);
+  }
+});
+
 test('T3: inbound preview is opt-in, expandable, idempotent and composable',async()=>{
   const c=call('find1','find',{pattern:'*.ts'});
   for(const enabled of [false,true]) {

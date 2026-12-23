@@ -90,6 +90,9 @@ export interface FoldSpan {
 }
 
 export interface FoldRecord {
+  suspend?: string;
+  retained?: string[];
+  lesson?: string;
   version: 1;
   opId: string;
   name: string;
