@@ -5,7 +5,10 @@ import type {
   SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { inspectGroups, selectResults, inbound, resultEdits, editDrafts, type GroupPlan } from "./workset.ts";
+import { makeOperation, operationState } from "./operations.ts";
 import {
+  AUTO_PREVIEW,
   FOLD_ENTRY,
   LEGACY_FOLD_ENTRY,
   MAX_FOLD_BODY,
@@ -556,11 +559,24 @@ export function shortenFoldCallArgs(
 
 // ───────────────────────── Fold Tools, Command & Turn-End Hook ─────────────────────────
 
+function replacementMessages(projection: SessionProjection, ids: string[], disclosure: string, name: string, grouped: boolean) {
+  if (!grouped) return [{ role: 'user', content: disclosure }];
+  const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
+  return resultEdits(ids, disclosure, name).flatMap(({id,content}) =>
+    (visible.get(id) ?? []).map(m=>({...m,content})));
+}
 export function registerFold(
   pi: ExtensionAPI,
-  options: { onCommitted: () => void },
+  options: { onCommitted: () => void; autoPreview?: boolean },
 ): { clearPendingFolds: () => void } {
-  const pendingFolds = new Map<string, PendingFold>();
+  type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string };
+  const pendingFolds = new Map<string, Plan>();
+  let latest: GroupPlan | undefined;
+  const clearPendingFolds = () => {
+    latest = undefined;
+    pendingFolds.clear();
+  };
+  pi.on("session_tree", clearPendingFolds);
 
   pi.registerTool({
     name: "context_status",
@@ -591,7 +607,7 @@ export function registerFold(
     } as never,
     async execute(_id, rawParams, _signal, _onUpdate, ctx) {
       try {
-        const params = isRecord(rawParams) ? rawParams : {};
+        const params: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
         const offset =
           typeof params.offset === "number" &&
           Number.isSafeInteger(params.offset)
@@ -613,6 +629,7 @@ export function registerFold(
           hasNotes: Boolean(s.body),
         }));
         const projection = ctx.sessionManager.buildSessionProjection();
+        latest = inspectGroups(branch, projection);
         const turns = foldableTurns(branch, projection);
         const spans = foldSpans(turns);
         const page = turns.slice(offset, offset + limit);
@@ -623,6 +640,10 @@ export function registerFold(
             JSON.stringify(
               {
                 usage: ctx.getContextUsage() ?? null,
+                plan: latest.id,
+                groups: latest.candidates.slice(offset, offset + limit),
+                totalGroups: latest.candidates.length,
+                operations: latest.operations.slice(0,10),
                 foldingSupported: true,
                 protectedTurns: PROTECTED_TURNS,
                 completedFolds: synopses.length,
@@ -666,6 +687,7 @@ export function registerFold(
     label: "Fold Context",
     description: [
       "Collapse one or more contiguous older completed turns (from context_status) into a compact synopsis at turn end.",
+      "Alternatively use the latest plan + targets (group IDs or result entry IDs) for finished exploration in this request. except keeps selected result IDs. Calls, protected results and user text stay visible.",
       "How to use effectively:",
       "- Combine an entire finished subtask or exploratory detour within the same contiguous `group` into ONE fold_context call (first turn's startId to last turn's endId); folds without net context savings are rejected.",
       "- Keep `core` concise (1-3 sentences, typically < 300 chars): it stays inline in active context as your recall index—preserve decisions, active constraints, open items, and key entity/file clues so you do not forget constraints or miss when to recall.",
@@ -682,8 +704,11 @@ export function registerFold(
     executionMode: "sequential",
     parameters: {
       type: "object",
-      required: ["startId", "endId", "name", "core"],
+      required: ["name", "core"],
       properties: {
+        plan: { type:"string" },
+        targets: { type:"array", items:{type:"string"}, minItems:1 },
+        except: { type:"array", items:{type:"string"} },
         startId: {
           type: "string",
           description: "Start entry ID from a context_status candidate or span.",
@@ -715,7 +740,7 @@ export function registerFold(
     async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
       try {
         if (signal?.aborted) throw new Error("aborted");
-        const p = isRecord(rawParams) ? rawParams : {};
+        const p: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
         const startId = typeof p.startId === "string" ? p.startId : "";
         const endId = typeof p.endId === "string" ? p.endId : "";
         const name =
@@ -750,7 +775,12 @@ export function registerFold(
             throw new Error(`synopsis "${name}" is already queued this turn`);
         }
         const projection = ctx.sessionManager.buildSessionProjection();
-        const range = selectFoldRange(branch, projection, startId, endId);
+        const grouped = p.plan !== undefined || p.targets !== undefined || p.except !== undefined;
+        if (grouped && (p.startId !== undefined || p.endId !== undefined || !latest || latest.id !== p.plan))
+          throw Error("use either startId/endId or the latest plan with targets");
+        const groups = grouped ? latest : undefined;
+        const range = groups ? selectResults(groups,branch,projection,p.targets,p.except)
+          : selectFoldRange(branch, projection, startId, endId);
         const files = collectFoldFiles(branch, range.entryIds);
         const disclosure = foldDisclosure(
           name,
@@ -760,8 +790,9 @@ export function registerFold(
           Boolean(body),
           files.modifiedFiles,
         );
+        const opId = randomUUID();
         const content = toolText(
-          `Queued fold synopsis/${name} (${range.turnCount} turn(s), ${range.entryIds.length} entries, ~${range.tokens} tokens). Commit at turn end is subject to final validation and net savings.`,
+          `Queued fold synopsis/${name} (${range.entryIds.length} entries, ~${range.tokens} tokens). opId=${opId}. Subject to final validation and net savings.`,
         );
         const call = {
           type: "toolCall", id: toolCallId, name: "fold_context",
@@ -771,7 +802,7 @@ export function registerFold(
           },
         };
         const afterTokens = projectedTokens([
-          { role: "user", content: disclosure },
+          ...replacementMessages(projection, range.entryIds, disclosure, name, !!groups),
           { role: "toolResult", toolCallId, toolName: call.name, content, isError: false },
           { role: "assistant", content: [call] },
         ]) - (pendingFolds.size ? projectedTokens([{ role: "assistant", content: [] }]) : 0);
@@ -786,8 +817,8 @@ export function registerFold(
             throw new Error("fold range overlaps another pending fold");
           }
         }
-        const plan: PendingFold = {
-          opId: randomUUID(),
+        const plan: Plan = {
+          opId, groups, ancestor: branch.at(-1)?.id,
           toolCallId,
           name,
           core,
@@ -802,6 +833,7 @@ export function registerFold(
         return {
           content,
           details: {
+            opId,
             synopsis: {
               name,
               turnCount: range.turnCount,
@@ -878,22 +910,31 @@ export function registerFold(
   });
 
   pi.on("turn_end", (event, ctx) => {
-    if (!pendingFolds.size) return;
+    const auto = options.autoPreview ?? AUTO_PREVIEW;
+    if (!pendingFolds.size && !auto) return;
     try {
       if (event.outcome !== "completed") return;
-      const succeeded: PendingFold[] = [];
+      if (event.entries.some(d=>d.type==="compaction")) return;
+      const succeeded: Plan[] = [];
       for (const result of event.toolResults) {
         const plan = pendingFolds.get(result.toolCallId);
         pendingFolds.delete(result.toolCallId);
-        if (!plan || result.isError) continue;
+        if (!plan || result.isError || result.toolName!=="fold_context") continue;
+        if (plan.groups && (!isRecord(result.details) || result.details.opId!==plan.opId)) continue;
         succeeded.push(plan);
       }
-      if (!succeeded.length) return;
+      if (!succeeded.length && !auto) return;
 
       const branch = ctx.sessionManager.getBranch();
       const current = ctx.sessionManager.buildSessionProjection();
       const preview = event.context?.contextEntries;
       const projection = preview ? { ...current, entries: preview } : current;
+      if (!succeeded.length) {
+        const additions = inbound(event,branch,projection);
+        if (!additions.length) return;
+        options.onCommitted();
+        return {entries:[...event.entries,...additions]};
+      }
       const visible = new Map(
         projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
       );
@@ -956,7 +997,7 @@ export function registerFold(
         { core?: string; body?: string }
       >();
       const staged: {
-        plan: PendingFold;
+        plan: Plan;
         range: {
           entryIds: string[];
           turnCount: number;
@@ -969,6 +1010,11 @@ export function registerFold(
       }[] = [];
 
       for (const plan of succeeded) {
+        if (!branch.some(e=>e.id===plan.ancestor)) continue;
+        if (plan.groups && (!preview || !baseAssistantContent?.some(b=>isRecord(b) && b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context")
+          || !visible.get(event.messageEntryId)?.some(m=>m.role==="assistant" && m.content.some(b=>b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context"))
+          || listSynopses(branch).some(s=>s.name===plan.name)
+          || operationState(branch, projection).seen.has(plan.opId))) continue;
         // Re-verify against current branch before emitting boundary drafts.
         let range: {
           entryIds: string[];
@@ -977,7 +1023,8 @@ export function registerFold(
           tokens: number;
         };
         try {
-          range = selectFoldRange(branch, projection, plan.startId, plan.endId);
+          range = plan.groups ? selectResults(plan.groups,branch,projection,plan.targetIds)
+            : selectFoldRange(branch, projection, plan.startId, plan.endId);
         } catch {
           continue;
         }
@@ -1003,12 +1050,7 @@ export function registerFold(
           Boolean(plan.body),
           files.modifiedFiles,
         );
-        const firstMsgs = visible.get(plan.targetIds[0]);
-        const replacedFirst = firstMsgs?.length
-          ? firstMsgs.map((m) =>
-              isRecord(m) ? { ...m, content: disclosure } : m,
-            )
-          : [{ role: "user", content: disclosure }];
+        const replacedFirst = replacementMessages(projection,plan.targetIds,disclosure,plan.name,!!plan.groups);
         const results = resultByCallId.get(plan.toolCallId);
         if (!results) continue;
         const afterTokens = projectedTokens(replacedFirst) + projectedTokens(results);
@@ -1095,17 +1137,20 @@ export function registerFold(
           files,
           createdAt: new Date().toISOString(),
         };
+        const edits = plan.groups ? resultEdits(plan.targetIds,disclosure,plan.name) : undefined;
+        if (edits) drafts.push(makeOperation(branch,projection,plan.opId,"fold",edits,plan.name));
         drafts.push({
           type: "custom",
           customType: FOLD_ENTRY,
           data: record,
         });
-        drafts.push({
+        if (edits) drafts.push(...editDrafts(edits));
+        else drafts.push({
           type: "context_edit",
           targetId: plan.targetIds[0],
           replacement: { content: disclosure },
         });
-        for (let i = 1; i < plan.targetIds.length; i++) {
+        for (let i = 1; !edits && i < plan.targetIds.length; i++) {
           drafts.push({
             type: "context_edit",
             targetId: plan.targetIds[i],
@@ -1127,8 +1172,7 @@ export function registerFold(
           targetId: event.messageEntryId,
           replacement: { content: shortenedResult.content as never },
         };
-        if (lastEditIdx >= 0) drafts[lastEditIdx] = editDraft;
-        else drafts.push(editDraft);
+        drafts.push(editDraft);
       }
 
       options.onCommitted();
@@ -1140,6 +1184,6 @@ export function registerFold(
   });
 
   return {
-    clearPendingFolds: () => pendingFolds.clear(),
+    clearPendingFolds,
   };
 }

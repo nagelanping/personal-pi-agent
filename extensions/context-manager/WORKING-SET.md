@@ -2,18 +2,18 @@
 
 本文规定 `context-manager` 在 Pi 1.11 上的首版开发范围和验收条件。**工作集是下一次模型决策需要同时看到的材料。** 优先保证任务正确、约束有效、操作经验可复用；其次移除干扰，为必要的长原文腾出空间。质量相当时，再比较整个任务的请求量、缓存费用和耗时。
 
-当前功能与使用方法见 [README](README.md)。M0 已通过本机 T1、T2 验证。下一批从 M1 的工具组选择与提交测试开始，自动整理仍未启用。
+当前功能与使用方法见 [README](README.md)。M0、M1 已通过本机 T1～T5 测试。下一批从 M2 的请求核验与保护冲突测试开始。自动预览默认关闭。
 
 ## 1. 现有基线与开发顺序
 
-现有 `context_status`、`fold_context` 和 `/fold` 只选择已完成的旧用户回合，`PROTECTED_TURNS = 3`。`turn_end` 提交提要与 `context_edit`，不覆盖原始消息。`recall_context` 可检索当前分支，可按来源块恢复原图。全量压缩、前缀回放和 Codex 路由见 [README 的边界规则](README.md#边界规则与投影机制)。
+`/fold` 和 `fold_context` 的旧范围接口只选择已完成的旧用户回合，`PROTECTED_TURNS = 3`。`turn_end` 提交提要与 `context_edit`，不覆盖原始消息。`recall_context` 可检索当前分支，可按来源块恢复原图。全量压缩、前缀回放和 Codex 路由见 [README 的边界规则](README.md#边界规则与投影机制)。
 
 **不要通过把保护回合数改成零来支持轮内整理。** 新增独立的工具组选择器，旧范围接口仍按原规则校验。各批次先写能复现问题的测试，再实现最小改动。后续批次复用同一套来源解析、保护判断和提交逻辑。
 
 | 批次 | 实现入口与交付物 | 进入下一批次的条件 |
 | --- | --- | --- |
 | M0 计量与召回 | [fold.ts](fold.ts) 的 `projectedTokens`、[file-tracking.ts](file-tracking.ts) 的 `collectFoldFiles`、[sources.ts](sources.ts) 的来源解析和 [recall.ts](recall.ts) 的检索与分页。 | T1、T2 已通过；只观察模式不自动改写投影。 |
-| M1 安全投影 | [shared.ts](shared.ts) 定义来源与操作记录；在 `registerFold` 的提交路径接入可组合预览和工具组整理。 | T3～T5 通过；即使 Agent 不调用管理工具，也能减少合格的大输出。 |
+| M1 安全投影 | [groups.ts](groups.ts) 选择已闭合组，[preview.ts](preview.ts) 识别列表，[workset.ts](workset.ts) 与 `registerFold` 合并提交，[operations.ts](operations.ts) 核对分支记录。 | [T3～T5](tests/workset.test.mjs) 通过 Pi 本地投影及 `convertToLlm` 验证。适配器最终请求与上线评测留到 M3。 |
 | M2 保留与提炼 | [index.ts](index.ts) 关联请求和完成结果；扩展工具接口，支持 `once`、`pin`、操作经验和任务挂起。 | T6～T8 通过；无法确认发送的适配器不自动到期。 |
 | M3 压缩与上线 | 核对 [summary.ts](summary.ts)、[replay.ts](replay.ts) 及 [子代理继承](README.md#子代理继承)。分路径验证恢复和回退。 | T9～T11 及现有回归通过，再按适配器启用自动整理。 |
 
@@ -35,7 +35,9 @@
 
 ## 3. M1：选择和提交一次整理
 
-### 先区分两种操作
+### 实现边界
+
+[当前请求内的工具组](README.md#当前请求内的工具组)采用保留调用对、仅替换结果正文的方案。下表中的整组移除不启用。`context-manager.workset` v1 记录来源、目标和指纹；任务归属及保护期限留给 M2。自动预览只在受控测试中启用。
 
 **入站预览**只改变首次展示量。Pi 保存工具结果后，在 `turn_end` 识别可确定解析、可回读且收益足够的超长列表、结构化查询或重复成功日志。预览包含来源 ID、覆盖范围、已知总量、代表性命中、退出状态、上游截断标记和直接展开方法。阈值集中在 [config.ts](config.ts)，根据只观察数据校准。先用有明确结构的结果验证，不对任意文本猜测用途。
 

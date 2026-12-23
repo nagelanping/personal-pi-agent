@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { hostModuleURL } from './pi-test-host.mjs';
+import { registerFold, listSynopses } from '../fold.ts';
+import { registerRecall } from '../recall.ts';
+const { buildSessionProjection } = await import(hostModuleURL('core/session-manager.js'));
+const text = text => ({type:'text', text});
+const call = (id, name, args) => ({type:'toolCall', id, name, arguments:args});
+const result = (c, content, isError=false) => ({role:'toolResult',toolName:c.name,toolCallId:c.id,isError,content});
+const data = Array.from({length:500},(_,i)=>`src/components/module-${i}.ts`).join('\n');
+function host(autoPreview = true) {
+  const branch = [], tools = new Map(), hooks = new Map();
+  let commits = 0;
+  const pi = { registerTool:t=>tools.set(t.name,t), registerCommand(){}, on:(name,f)=>hooks.set(name,f) };
+  registerFold(pi, { autoPreview, onCommitted(){ commits++; } });
+  registerRecall(pi);
+  const project = () => buildSessionProjection(branch);
+  const ctx = {sessionManager:{getBranch:()=>branch,buildSessionProjection:project,getSessionId:()=> 's'},ui:{notify(){}},getContextUsage:()=>null};
+  function add(entry) {
+    const id = 'e'+branch.length;
+    branch.push({...entry,id,parentId:branch.at(-1)?.id??null,timestamp:new Date(0).toISOString()});
+    return id;
+  }
+  const msg = message=>add({type:'message',message});
+  const invoke = (name,args,id='tool') => tools.get(name).execute(id,args,undefined,undefined,ctx);
+  const status = async ()=>JSON.parse((await invoke('context_status',{})).content[0].text);
+  function event(calls, toolResults) {
+    const message = {role:'assistant',stopReason:'toolUse',content:[text('keep prose'),...calls]};
+    const messageEntryId = msg(message), toolResultEntryIds=toolResults.map(msg);
+    return {message,messageEntryId,toolResults,toolResultEntryIds,entries:[],outcome:'completed',context:{contextEntries:project().entries}};
+  }
+  const end = e=>hooks.get('turn_end')(e,ctx)?.entries??[];
+  msg({role:'user',content:'keep request'});
+  return {branch,add,msg,project,invoke,status,event,end,commits:()=>commits};
+}
+
+test('T3: inbound preview is opt-in, expandable, idempotent and composable',async()=>{
+  const c=call('find1','find',{pattern:'*.ts'});
+  for(const enabled of [false,true]) {
+    const h=host(enabled), e=h.event([c],[result(c,[text(data)])]);
+    assert.deepEqual(h.end({...e,outcome:'aborted'}),[]);
+    const drafts=h.end(e);
+    if(!enabled){assert.deepEqual(drafts,[]);continue;}
+    assert.equal(drafts[0]?.customType,'context-manager.workset');
+    drafts.forEach(h.add);
+    const id=e.toolResultEntryIds[0];
+    const preview=h.project().messages.at(-1).content[0].text;
+    assert.ok(preview.includes(id) && preview.length<data.length/2);
+    assert.deepEqual(h.end(e),[]);
+    assert.ok((await h.invoke('recall_context',{sources:[id],limit:8000})).content[0].text.includes(data.slice(0,5000)));
+    assert.equal((await h.status()).operations[0].status,'applied');
+    assert.ok((await h.status()).groups.some(g=>g.targets.includes(id)));
+    assert.equal(h.commits(),1);
+  }
+});
+
+async function queue(h) {
+  const a=call('a','read',{path:'a'}), b=call('b','read',{path:'b'}), c=call('c','read',{path:'c'});
+  const e=h.event([a,b,c],[result(c,[text('diagnostic')],true),result(b,[text('except')]),result(a,[text(data)])]);
+  const {plan,groups}=await h.status();
+  const args={plan,targets:[groups[0].id],except:[e.toolResultEntryIds[1]],name:'search',core:'found sources',body:'notes'};
+  const f=call('f','fold_context',args);
+  const queued=await h.invoke('fold_context',args,f.id);
+  assert.ok(queued.details?.opId,queued.content[0].text);
+  const turn=h.event([f],[{...result(f,queued.content),details:queued.details}]);
+  return {turn,id:e.toolResultEntryIds[2],args};
+}
+test('T4: result-level fold keeps paired calls, exceptions and user text',async()=>{
+  const h=host(), {turn,id}=await queue(h);
+  const drafts=h.end(turn);
+  drafts.forEach(h.add);
+  assert.deepEqual(listSynopses(h.branch)[0]?.targetIds,[id]);
+  assert.deepEqual(listSynopses(h.branch)[0].files.readFiles,['a']);
+  const messages=h.project().messages;
+  assert.equal(messages[0].content,'keep request');
+  assert.equal(messages[1].content[0].text,'keep prose');
+  assert.equal(messages[1].content.length,4);
+  assert.deepEqual(messages.slice(2,5).map(m=>m.toolCallId),['c','b','a']);
+  assert.equal(messages[2].content[0].text,'diagnostic');
+  assert.equal(messages[3].content[0].text,'except');
+  assert.match(messages[4].content[0].text,/found sources/);
+  assert.ok(!JSON.stringify(messages).includes('module-400'));
+  assert.match((await h.invoke('recall_context',{name:'search'})).content[0].text,/notes/);
+  assert.equal((await h.status()).operations[0].status,'applied');
+});
+
+test('T3: one hundred searches and a successful log stay paired after preview and fold',async()=>{
+  const h=host();
+  const calls=Array.from({length:100},(_,i)=>call(`c${i}`,'find',{pattern:`module-${i}*`}));
+  const results=calls.map(c=>result(c,[text(data)]));
+  const log=call('log','grep',{pattern:'PASS',limit:500});
+  const logText='=== build.log ===\n'+Array.from({length:500},(_,i)=>`${i+1}:│ abcde│PASS`).join('\n');
+  results.push({...result(log,[text(logText)]),details:{metrics:{matches:500,files:1,truncated:false}}});
+  const e=h.event([...calls,log],results);
+  const drafts=h.end(e);
+  assert.equal(drafts.length,102);
+  drafts.forEach(h.add);
+  const {convertToLlm}=await import(hostModuleURL('core/messages.js'));
+  const request=convertToLlm(h.project().messages);
+  assert.equal(request.length,103);
+  assert.ok(!JSON.stringify(request).includes('module-300.ts'));
+  assert.deepEqual(request.slice(2).map(m=>m.toolCallId),[...calls,log].map(c=>c.id));
+  const {plan,groups}=await h.status();
+  const args={plan,targets:[groups[0].id],name:'paths',core:'checked paths'};
+  const f=call('f','fold_context',args);
+  const queued=await h.invoke('fold_context',args,f.id);
+  assert.ok(queued.details?.opId,queued.content[0].text);
+  h.end(h.event([f],[{...result(f,queued.content),details:queued.details}])).forEach(h.add);
+  assert.equal(listSynopses(h.branch)[0]?.targetIds.length,101);
+  assert.match(h.project().messages[2].content[0].text,/checked paths/);
+  assert.equal((await h.status()).operations[0].status,'applied');
+  const recalled=await h.invoke('recall_context',{sources:[e.toolResultEntryIds.at(-1)],view:'original',limit:8000});
+  assert.ok(recalled.content[0].text.includes(logText.slice(0,7000)));
+});
+
+test('T5: restart after a partially persisted preview never retries its targets',async()=>{
+  const h=host();
+  const calls=['a','b'].map(id=>call(id,'find',{pattern:'*.ts'}));
+  const e=h.event(calls,calls.map(c=>result(c,[text(data)])));
+  const drafts=h.end(e);
+  drafts.slice(0,2).forEach(h.add);
+  const resumed=host();
+  resumed.branch.splice(0,1,...JSON.parse(JSON.stringify(h.branch)));
+  const status=await resumed.status();
+  assert.equal(status.operations[0].status,'partial');
+  assert.equal(status.groups.length,0);
+  assert.deepEqual(resumed.end({...e,context:{contextEntries:resumed.project().entries}}),[]);
+});
+
+test('T5: external edits, mismatched results and stale plans fail closed',async()=>{
+  for(const conflict of ['external','mismatch','fork','new user']) {
+    const h=host(),{turn,id,args}=await queue(h);
+    if(conflict==='external')turn.entries.push({type:'context_edit',targetId:id,replacement:null});
+    if(conflict==='mismatch')turn.toolResults[0].details={opId:'different'};
+    if(conflict==='fork')h.branch.splice(-3,1);
+    if(conflict==='new user')h.msg({role:'user',content:'new request'});
+    assert.deepEqual(h.end(turn),[],conflict);
+    await h.status();
+    assert.match((await h.invoke('fold_context',args)).content[0].text,/Error/);
+  }
+});

@@ -1,0 +1,81 @@
+import type { SessionEntry, SessionProjection, SessionBoundaryDraft, TurnEndEvent } from '@earendil-works/pi-coding-agent';
+import { randomUUID, createHash } from 'node:crypto';
+import { toolGroups } from './groups.ts';
+import { operationState, makeOperation } from './operations.ts';
+import { previewText } from './preview.ts';
+import { projectedTokens } from './fold.ts';
+import { toolText } from './shared.ts';
+
+// A status handle is ephemeral. Queued plans retain their own immutable snapshot.
+export function inspectGroups(branch: SessionEntry[], projection: SessionProjection) {
+  const state = operationState(branch, projection);
+  const groups = toolGroups(branch, projection, state.owned, state.blocked);
+  const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
+  const versions = new Map<string, string>();
+  const candidates = groups.map((group, index) => {
+    const targets = group.items.map(item => item.id);
+    const protectedItems = group.items.filter(i => i.reason).map(i => ({id:i.id,reason:i.reason}));
+    let tokens = 0;
+    for (const item of group.items) {
+      if (item.reason) continue;
+      const messages = visible.get(item.id);
+      versions.set(item.id, createHash('sha256').update(JSON.stringify([
+        group.assistantId, targets, item.call, item.result, messages, state.owned.has(item.id),
+      ])).digest('hex'));
+      tokens += projectedTokens(messages);
+    }
+    return { id:`g${index+1}`, assistantId:group.assistantId, targets, protected:protectedItems, tokens };
+  }).filter(g=>g.tokens>0);
+  return { id:randomUUID() as string, ancestor:branch.at(-1)?.id, boundary:branch.findLast(e=>e.type==='compaction')?.id, versions, candidates, operations:state.recent };
+}
+export type GroupPlan = ReturnType<typeof inspectGroups>;
+
+export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:SessionProjection,
+  targets:unknown, except:unknown = []) {
+  if (!Array.isArray(targets) || !targets.length || !Array.isArray(except)) throw Error('invalid targets or except');
+  if (!branch.some(e => e.id===plan.ancestor) || branch.findLast(e=>e.type==='compaction')?.id!==plan.boundary) throw Error('stale branch or compaction');
+  const ids = new Set<string>();
+  for (const target of targets) {
+    const g = plan.candidates.find(c=>c.id===target);
+    if (g) for (const id of g.targets) ids.add(id);
+    else if (plan.versions.has(target)) ids.add(target);
+    else throw Error('unknown or protected target');
+  }
+  for (const id of except) if (!ids.delete(id)) throw Error('except must be within targets');
+  const now = inspectGroups(branch,projection);
+  const selected = [...ids].filter(id=>plan.versions.has(id));
+  if (!selected.length || selected.some(id=>now.versions.get(id)!==plan.versions.get(id)))
+    throw Error('empty or stale group selection');
+  const entries = projection.entries.filter(e=>selected.includes(e.sourceEntry.id));
+  if (entries.length!==selected.length) throw Error('missing projected result');
+  return { entryIds:entries.map(e=>e.sourceEntry.id),turnCount:0,chars:0,
+    tokens:entries.reduce((sum,e)=>sum+projectedTokens(e.messages),0) };
+}
+
+export function resultEdits(ids:string[], disclosure:string, name:string) {
+  return ids.map((id,i)=>({id,content:toolText(i ? `[Folded result ${id}; synopsis/${name}]` : disclosure)}));
+}
+export function editDrafts(edits: ReturnType<typeof resultEdits>):SessionBoundaryDraft[] {
+  return edits.map(({id,content})=>({type:'context_edit', targetId:id, replacement:{content}}));
+}
+
+export function inbound(event:TurnEndEvent, branch:SessionEntry[], projection:SessionProjection):SessionBoundaryDraft[] {
+  if (!event.context?.contextEntries || !event.toolResultEntryIds?.length) return [];
+  const state = operationState(branch,projection);
+  const opId = `preview:${event.messageEntryId}`;
+  if (state.seen.has(opId)) return [];
+  const excluded = new Set(event.entries.flatMap(d=>d.type==='context_edit'?[d.targetId]:[]));
+  const group = toolGroups(branch,projection,state.owned,state.blocked).find(g=>g.assistantId===event.messageEntryId);
+  if (!group || excluded.has(group.assistantId) || group.items.length!==event.toolResultEntryIds.length) return [];
+  const edits: ReturnType<typeof resultEdits> = [];
+  for (const {id,call,result,reason} of group.items) {
+    if (!event.toolResultEntryIds.includes(id) || !event.toolResults.some(r=>r.toolCallId===call.id && r.toolName===call.name)) return [];
+    if (reason || excluded.has(id) || state.owned.has(id)) continue;
+    const text = previewText(id, call, result);
+    if (!text) continue;
+    const content = toolText(text);
+    if (projectedTokens([result])>projectedTokens([{...result,content}])) edits.push({id,content});
+  }
+  if (!edits.length) return [];
+  return [makeOperation(branch,projection,opId,'preview',edits),...editDrafts(edits)];
+}

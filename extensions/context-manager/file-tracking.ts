@@ -150,22 +150,29 @@ export function collectFoldFiles(
   }
   // Parallel calls are separate toolCall blocks. Nested calls instead carry their own status, never a result body.
   const calls = new Map<string, Payload>();
+  // Result-only folds leave the assistant in place. Pair just their calls,
+  // without attributing any unselected siblings to this synopsis.
+  const resultCalls = new Set(branch.flatMap(e =>
+    selected.has(e.id) && e.type === "message" && e.message.role === "toolResult"
+      ? [e.message.toolCallId] : []));
   for (const entry of branch) {
-    if (entry.type !== "message" || !selected.has(entry.id)) continue;
+    if (entry.type !== "message") continue;
     const m: unknown = entry.message;
     if (!isRecord(m)) continue;
     if (m.role === "assistant" && Array.isArray(m.content)) {
       for (const block of m.content)
         if (isRecord(block) && block.type === "toolCall") {
+          if (!selected.has(entry.id) && !resultCalls.has(String(block.id))) continue;
           if (typeof block.id === "string") calls.set(block.id, block);
           else record(block);
         }
-    } else if (m.role === "toolResult") {
+    } else if (m.role === "toolResult" && selected.has(entry.id)) {
       if (typeof m.toolCallId === "string") {
         const call = calls.get(m.toolCallId);
         if (call && call.name === m.toolName) {
           record(call, m);
           calls.delete(m.toolCallId);
+          resultCalls.delete(m.toolCallId);
         }
       }
       if (isRecord(m.nestedCalls) && Array.isArray(m.nestedCalls.calls))

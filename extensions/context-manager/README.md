@@ -72,7 +72,21 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 | `fold_context` | 串行校验连续范围、提要名和预计净节省。`core` 留在活跃窗口中，`body` 保存详细笔记。提交时重新计算标记、缩短后的调用、助手正文和工具结果；同批共享开销只算一次，不计无关调用。无净节省不提交。 |
 | `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，`query` 按字面或精确条目 ID 检索当前分支。`name` 配合 `query: ""` 读取提要覆盖的历史文本。字面检索跳过管理调用参数和管理结果，长命中返回摘录。 |
 
-`projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。工作集策略只观察，不自动改写投影。
+`projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。自动预览默认关闭。
+
+### 当前请求内的工具组
+
+`context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups` 和最近的工作集操作 `operations`。组内列出结果 ID、受保护项及原因、可选正文的估计 token 数。分页沿用 `offset`、`limit`。每次查询生成新计划，短 ID 只适用于对应计划。
+
+`fold_context` 可用 `plan`、`targets` 替代旧回合的 `startId`、`endId`。`targets` 接受组 ID 或可选结果 ID，`except` 只排除本次选中的结果。例如：
+
+```json
+{"plan":"查询返回的计划 ID","targets":["g1"],"except":["e4"],"name":"paths","core":"已核对入口，保留配置原文供比较。"}
+```
+
+只缩短已闭合工具组的合格结果，保留全部调用、用户和助手原文、错误、图片及未决项。首个结果显示提要，其他结果保留来源索引。`Queued` 和 `opId` 表示已入队，不代表已落盘。`context-manager.workset` 记录来源和指纹，不保存正文。重新读取分支时核对 `applied`、`partial`、`rejected`；遇到部分写入，先按来源召回核查，不自动重试。
+
+`config.ts` 的 `AUTO_PREVIEW` 仅用于受控验证。启用后，符合阈值和格式的 `find` 路径列表、本机锚点 `grep` 命中可在首次展示前缩短。日志仅接受结构明确的重复成功命中，不推断整个构建成功。`bash`、主动读取和召回不自动预览。关闭后不撤销既有记录。
 
 ### 定向召回
 
@@ -195,7 +209,8 @@ CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
 PI_CACHE_RETENTION=long CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
 node --test extensions/context-manager/tests/context-manager-compat.test.mjs
 bun test extensions/context-manager/tests/subagent-inheritance.test.ts
-bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts
+bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts extensions/context-manager/tests/groups.test.ts extensions/context-manager/tests/operations.test.ts extensions/context-manager/tests/preview.test.ts
+node --test extensions/context-manager/tests/workset.test.mjs
 ```
 
 Windows 原生 PowerShell：
@@ -211,5 +226,6 @@ $env:CONTEXT_MANAGER_SELFTEST = $null
 $env:PI_CACHE_RETENTION = $null
 node --test extensions/context-manager/tests/context-manager-compat.test.mjs
 bun test extensions/context-manager/tests/subagent-inheritance.test.ts
-bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts
+bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts extensions/context-manager/tests/groups.test.ts extensions/context-manager/tests/operations.test.ts extensions/context-manager/tests/preview.test.ts
+node --test extensions/context-manager/tests/workset.test.mjs
 ```

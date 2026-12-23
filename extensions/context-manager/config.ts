@@ -105,3 +105,9 @@ export const RECALL_SNIPPET_THRESHOLD = 1200;
 export const RECALL_SNIPPET_CONTEXT = 300;
 export const RECALL_SNIPPET_MAX_MATCHES = 3;
 export const RECALL_SNIPPET_MAX_CHARS = 2400;
+
+/** 入站预览默认只观察；另由提交路径核对投影收益。 */
+export const AUTO_PREVIEW = false;
+export const PREVIEW_MIN_CHARS = 8_000;
+export const PREVIEW_MIN_ROWS = 80;
+export const PREVIEW_SAMPLES = 5;
