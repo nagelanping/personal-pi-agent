@@ -7,6 +7,7 @@ import type {
 import { randomUUID } from "node:crypto";
 import { inspectGroups, selectResults, inbound, resultEdits, editDrafts, type GroupPlan } from "./workset.ts";
 import { makeOperation, operationState } from "./operations.ts";
+import { claims, registerRetention } from "./retention.ts";
 import {
   AUTO_PREVIEW,
   FOLD_ENTRY,
@@ -183,7 +184,7 @@ export function foldableTurns(
     throw new Error("invalid protection count");
   const records = listSynopses(branch);
   const allowedBodyTargets = new Set<string>();
-  const blocked = new Set<string>();
+  const blocked = new Set(claims(branch).map(c=>c.id));
   for (const rec of records) {
     for (const id of rec.targetIds) blocked.add(id);
     if (rec.bodyTargetId) allowedBodyTargets.add(rec.bodyTargetId);
@@ -572,7 +573,13 @@ export function registerFold(
   type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string };
   const pendingFolds = new Map<string, Plan>();
   let latest: GroupPlan | undefined;
+  const retention = registerRetention(pi, (plan, targets) => {
+    if (!latest || latest.id !== plan) throw Error("stale context_status plan");
+    const snapshot = latest;
+    return targets.flatMap(id => snapshot.candidates.find(g=>g.id===id)?.targets ?? [id]);
+  });
   const clearPendingFolds = () => {
+    retention.clear();
     latest = undefined;
     pendingFolds.clear();
   };
@@ -641,6 +648,7 @@ export function registerFold(
               {
                 usage: ctx.getContextUsage() ?? null,
                 plan: latest.id,
+                protections: claims(branch).map(({id,action,owner,scope,taskId})=>({id,action,owner,scope,taskId})),
                 groups: latest.candidates.slice(offset, offset + limit),
                 totalGroups: latest.candidates.length,
                 operations: latest.operations.slice(0,10),
@@ -911,10 +919,17 @@ export function registerFold(
 
   pi.on("turn_end", (event, ctx) => {
     const auto = options.autoPreview ?? AUTO_PREVIEW;
-    if (!pendingFolds.size && !auto) return;
     try {
       if (event.outcome !== "completed") return;
       if (event.entries.some(d=>d.type==="compaction")) return;
+      const changes = retention.prepare(event,ctx);
+      const protectedIds = new Set(changes.active.map(c=>c.id));
+      const drafts: SessionBoundaryDraft[] = [...event.entries,...changes.drafts];
+      const finish = () => {
+        if (drafts.length === event.entries.length) return;
+        if (drafts.slice(event.entries.length).some(d=>d.type==="context_edit")) options.onCommitted();
+        return {entries:drafts};
+      };
       const succeeded: Plan[] = [];
       for (const result of event.toolResults) {
         const plan = pendingFolds.get(result.toolCallId);
@@ -923,17 +938,15 @@ export function registerFold(
         if (plan.groups && (!isRecord(result.details) || result.details.opId!==plan.opId)) continue;
         succeeded.push(plan);
       }
-      if (!succeeded.length && !auto) return;
+      if (!succeeded.length && !auto) return finish();
 
       const branch = ctx.sessionManager.getBranch();
       const current = ctx.sessionManager.buildSessionProjection();
       const preview = event.context?.contextEntries;
       const projection = preview ? { ...current, entries: preview } : current;
       if (!succeeded.length) {
-        const additions = inbound(event,branch,projection);
-        if (!additions.length) return;
-        options.onCommitted();
-        return {entries:[...event.entries,...additions]};
+        drafts.push(...inbound(event,branch,projection,protectedIds));
+        return finish();
       }
       const visible = new Map(
         projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
@@ -951,7 +964,6 @@ export function registerFold(
           }
         }
       }
-      const drafts: SessionBoundaryDraft[] = [...event.entries];
       const existingEditTargets = new Set(
         drafts
           .filter(
@@ -1010,6 +1022,7 @@ export function registerFold(
       }[] = [];
 
       for (const plan of succeeded) {
+        if (plan.targetIds.some(id=>protectedIds.has(id))) continue;
         if (!branch.some(e=>e.id===plan.ancestor)) continue;
         if (plan.groups && (!preview || !baseAssistantContent?.some(b=>isRecord(b) && b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context")
           || !visible.get(event.messageEntryId)?.some(m=>m.role==="assistant" && m.content.some(b=>b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context"))
@@ -1070,7 +1083,7 @@ export function registerFold(
         });
       }
 
-      if (!staged.length) return;
+      if (!staged.length) return finish();
 
       // Charge the shortened assistant message once across the whole batch.
       // Exclude unrelated toolCalls (e.g. write/edit on a mixed work turn) while keeping assistant text
@@ -1116,7 +1129,7 @@ export function registerFold(
           "context-manager: skipped fold (no net context savings after assistant turn).",
           "warning",
         );
-        return;
+        return finish();
       }
 
       const committedNames: string[] = [];
@@ -1175,10 +1188,10 @@ export function registerFold(
         drafts.push(editDraft);
       }
 
-      options.onCommitted();
       ctx.ui.notify(`folded ${committedNames.join(", ")}`, "info");
-      return { entries: drafts };
+      return finish();
     } finally {
+      retention.clear();
       pendingFolds.clear();
     }
   });

@@ -5,10 +5,12 @@ import { operationState, makeOperation } from './operations.ts';
 import { previewText } from './preview.ts';
 import { projectedTokens } from './fold.ts';
 import { toolText } from './shared.ts';
+import { claims } from './retention.ts';
 
 // A status handle is ephemeral. Queued plans retain their own immutable snapshot.
 export function inspectGroups(branch: SessionEntry[], projection: SessionProjection) {
   const state = operationState(branch, projection);
+  for (const c of claims(branch)) state.blocked.add(c.id);
   const groups = toolGroups(branch, projection, state.owned, state.blocked);
   const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
   const versions = new Map<string, string>();
@@ -59,9 +61,10 @@ export function editDrafts(edits: ReturnType<typeof resultEdits>):SessionBoundar
   return edits.map(({id,content})=>({type:'context_edit', targetId:id, replacement:{content}}));
 }
 
-export function inbound(event:TurnEndEvent, branch:SessionEntry[], projection:SessionProjection):SessionBoundaryDraft[] {
+export function inbound(event:TurnEndEvent, branch:SessionEntry[], projection:SessionProjection, protectedIds: ReadonlySet<string>):SessionBoundaryDraft[] {
   if (!event.context?.contextEntries || !event.toolResultEntryIds?.length) return [];
   const state = operationState(branch,projection);
+  for (const id of protectedIds) state.blocked.add(id);
   const opId = `preview:${event.messageEntryId}`;
   if (state.seen.has(opId)) return [];
   const excluded = new Set(event.entries.flatMap(d=>d.type==='context_edit'?[d.targetId]:[]));

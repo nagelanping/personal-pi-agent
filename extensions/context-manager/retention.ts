@@ -1,0 +1,298 @@
+import { randomUUID } from "node:crypto";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionBoundaryDraft,
+  SessionEntry,
+  SessionProjection,
+  TurnEndEvent,
+} from "@earendil-works/pi-coding-agent";
+import { isRecord, toolErr, toolText } from "./shared.ts";
+import { projectionVersions, publicRow } from "./sources.ts";
+
+const customType = "context-manager.retention";
+const name = "manage_context";
+type Target = { id: string; owner: "agent" | "user"; scope: "branch" | "task"; taskId?: string };
+export type Claim = Target & { action: "pin" | "once"; opId: string };
+type Item = Target & { action: Claim["action"] | "unpin" | "drop"; version: string; release?: string };
+const key = (c: Target) => JSON.stringify([c.id, c.owner, c.scope, c.taskId]);
+const valid = (s: unknown): s is string => typeof s === "string" && !!s.trim();
+
+function draft(opId: string, items: object[]): SessionBoundaryDraft {
+  return { type: "custom", customType, data: { version: 1, opId, items } };
+}
+export function expireDraft(items: Claim[]): SessionBoundaryDraft {
+  return draft(
+    randomUUID(),
+    items
+      .filter((c) => c.action === "once" && c.owner === "agent")
+      .map(({ id, opId }) => ({ action: "expire", id, opId })),
+  );
+}
+
+// Pins and once leases are independent: refreshing one never shortens the other.
+function replay(entries: readonly (SessionEntry | SessionBoundaryDraft)[]) {
+  const seen = new Set<string>(),
+    active = new Map<string, Claim>();
+  for (const e of entries) {
+    if (e.type === "message" && e.message.role === "toolResult") {
+      const m = e.message;
+      if (
+        m.toolName === "recall_context" &&
+        m.isError === false &&
+        isRecord(m.details) &&
+        m.details.retention === "once"
+      ) {
+        const c: Claim = {
+          id: e.id,
+          owner: "agent",
+          scope: "branch",
+          action: "once",
+          opId: "recall:" + e.id,
+        };
+        active.set("once" + key(c), c);
+      }
+    }
+    if (e.type !== "custom" || e.customType !== customType || !isRecord(e.data)) continue;
+    const { version, opId, items } = e.data;
+    if (version !== 1 || !valid(opId) || seen.has(opId) || !Array.isArray(items)) continue;
+    seen.add(opId);
+    for (const item of items) {
+      if (!isRecord(item) || !valid(item.id)) continue;
+      const { id, owner, scope, taskId, action } = item;
+      if (action === "expire") {
+        for (const [k, c] of active)
+          if (c.owner === "agent" && c.action === "once" && c.id === id && c.opId === item.opId)
+            active.delete(k);
+        continue;
+      }
+      if ((owner !== "agent" && owner !== "user") || (scope !== "branch" && scope !== "task")) continue;
+      if (scope === "task" ? !valid(taskId) : taskId !== undefined) continue;
+      const target: Target = { id, owner, scope, ...(valid(taskId) ? { taskId } : {}) };
+      if (action === "unpin" && item.release === active.get("pin" + key(target))?.opId)
+        active.delete("pin" + key(target));
+      if (action === "pin" || action === "once")
+        active.set(action + key(target), { ...target, action, opId });
+    }
+  }
+  return { seen, active: [...active.values()] };
+}
+export function claims(branch: readonly SessionEntry[]): Claim[] {
+  return replay(branch).active;
+}
+
+function versions(branch: readonly SessionEntry[], projection: SessionProjection) {
+  const projected = projectionVersions(projection);
+  const raw = new Map(branch.map((e) => [e.id, e]));
+  return (id: string, action: Item["action"]) => {
+    const e = raw.get(id);
+    if (!e || e.type !== "message" || !publicRow(e)) throw Error(`Unknown source ${id}`);
+    if ((action === "once" || action === "drop") && (e.type !== "message" || e.message.role !== "toolResult"))
+      throw Error(`${action} requires tool results`);
+    const version = projected(id);
+    if (action !== "unpin") {
+      const original = projectionVersions({
+        ...projection,
+        entries: [{ sourceEntry: e, messages: [e.message] }],
+      })(id);
+      if (version === "absent" || original !== version)
+        throw Error(`${id}: original not visible; use recall_context first and target the copy`);
+    }
+    return version;
+  };
+}
+
+type Pending = {
+  callId: string;
+  opId: string;
+  ancestor: string;
+  boundary?: string;
+  session: string;
+  items: Item[];
+};
+function succeeded(p: Pending, event: TurnEndEvent, branch: readonly SessionEntry[]) {
+  const index = branch.findIndex((e) => e.id === event.messageEntryId);
+  const assistant = branch[index];
+  if (
+    assistant?.type !== "message" ||
+    assistant.message.role !== "assistant" ||
+    event.message.role !== "assistant"
+  )
+    return false;
+  for (const m of [assistant.message, event.message]) {
+    const calls = m.content.filter((b) => b.type === "toolCall" && b.id === p.callId);
+    if (calls.length !== 1 || calls[0].type !== "toolCall" || calls[0].name !== name) return false;
+  }
+  const results = event.toolResults.filter((r) => r.toolCallId === p.callId);
+  const stored = branch
+    .slice(index + 1)
+    .filter(
+      (e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === p.callId,
+    );
+  const e = stored[0];
+  if (
+    results.length !== 1 ||
+    stored.length !== 1 ||
+    e.type !== "message" ||
+    e.message.role !== "toolResult" ||
+    event.toolResultEntryIds.filter((id) => id === e.id).length !== 1
+  )
+    return false;
+  return [results[0], e.message].every(
+    (r) => r.toolName === name && r.isError === false && isRecord(r.details) && r.details.opId === p.opId,
+  );
+}
+
+export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targets: string[]) => string[]) {
+  const pending: Pending[] = [];
+  pi.registerTool({
+    name,
+    label: "Manage Context",
+    description:
+      "Queue visible entry IDs or context_status group IDs with plan. Pin across this branch (default) or a named task (scope task + taskId); unpin only your matching pin. For tool results, once requests one verified use; drop requests removal of unprotected noise. Recall hidden originals first and pin the copy. Use direct calls only.",
+    parameters: {
+      type: "object",
+      required: ["ops"],
+      additionalProperties: false,
+      properties: {
+        plan: { type: "string" },
+        ops: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["action", "targets"],
+            additionalProperties: false,
+            properties: {
+              action: { type: "string", enum: ["pin", "unpin", "once", "drop"] },
+              targets: { type: "array", minItems: 1, items: { type: "string" } },
+              plan: { type: "string" },
+              scope: { type: "string", enum: ["branch", "task"] },
+              taskId: { type: "string" },
+            },
+          },
+        },
+      },
+    } as never,
+    async execute(callId, params, _signal, _update, ctx) {
+      try {
+        const raw: Record<string, unknown> = params;
+        if (!isRecord(raw) || "owner" in raw || !Array.isArray(raw.ops) || !raw.ops.length)
+          throw Error("Expected ops; owner cannot be specified");
+        const sm = ctx.sessionManager,
+          branch = sm.getBranch(),
+          active = claims(branch);
+        const version = versions(branch, sm.buildSessionProjection());
+        const items: Item[] = [];
+        for (const op of raw.ops) {
+          if (!isRecord(op) || "owner" in op) throw Error("Invalid op; owner cannot be specified");
+          const { action, scope = "branch", taskId, targets, plan = raw.plan } = op;
+          if (action !== "pin" && action !== "unpin" && action !== "once" && action !== "drop")
+            throw Error("Invalid action");
+          if (
+            (scope !== "branch" && scope !== "task") ||
+            (scope === "task" ? !valid(taskId) : taskId !== undefined)
+          )
+            throw Error("Only task scope requires taskId");
+          if (
+            !Array.isArray(targets) ||
+            !targets.length ||
+            !targets.every(valid) ||
+            (plan !== undefined && !valid(plan))
+          )
+            throw Error("Invalid targets or plan");
+          const ids = valid(plan) ? resolve(plan, targets) : targets;
+          if (!ids.length) throw Error("Empty or stale selection");
+          for (const id of new Set(ids)) {
+            const item: Item = {
+              id,
+              owner: "agent",
+              action,
+              scope,
+              ...(valid(taskId) ? { taskId } : {}),
+              version: version(id, action),
+            };
+            if (action === "unpin") {
+              item.release = active.find((c) => c.action === "pin" && key(c) === key(item))?.opId;
+              if (!item.release) throw Error(`No matching agent pin for ${id}`);
+            }
+            if (action === "drop" && active.some((c) => c.id === id)) throw Error(`${id} is protected`);
+            items.push(item);
+          }
+        }
+        const opId = randomUUID();
+        pending.push({
+          opId,
+          callId,
+          items,
+          ancestor: branch.at(-1)!.id,
+          session: sm.getSessionId?.(),
+          boundary: branch.findLast((e) => e.type === "compaction")?.id,
+        });
+        const details = { queued: true, opId };
+        return { content: toolText(JSON.stringify(details)), details };
+      } catch (err) {
+        return toolErr(err);
+      }
+    },
+  });
+  function clear() {
+    pending.length = 0;
+  }
+  function prepare(event: TurnEndEvent, ctx: ExtensionContext) {
+    const plans = pending.splice(0),
+      sm = ctx.sessionManager,
+      branch = sm.getBranch();
+    const prior = [...branch, ...event.entries];
+    const { seen, active } = replay(prior);
+    const drafts: SessionBoundaryDraft[] = [],
+      extended = new Set<string>(),
+      drop = new Set<string>();
+    if (
+      event.outcome !== "completed" ||
+      event.entries.some((d) => d.type === "compaction") ||
+      !event.context?.contextEntries
+    )
+      return { drafts, active, extended, drop: [] as string[] };
+    for (const c of active) if (event.toolResultEntryIds.includes(c.id)) extended.add(c.id);
+    if (!plans.length) return { drafts, active, extended, drop: [] as string[] };
+    const version = versions(branch, {
+      ...sm.buildSessionProjection(),
+      entries: event.context.contextEntries,
+    });
+    const accepted = plans.filter((p) => {
+      if (
+        seen.has(p.opId) ||
+        p.session !== sm.getSessionId?.() ||
+        !branch.some((e) => e.id === p.ancestor) ||
+        branch.findLast((e) => e.type === "compaction")?.id !== p.boundary ||
+        !succeeded(p, event, branch)
+      )
+        return false;
+      try {
+        return p.items.every(
+          (i) =>
+            (!i.release ||
+              active.some((c) => c.opId === i.release && c.action === "pin" && key(c) === key(i))) &&
+            !event.entries.some((d) => d.type === "context_edit" && d.targetId === i.id) &&
+            version(i.id, i.action) === i.version,
+        );
+      } catch {
+        return false;
+      }
+    });
+    const pins = new Set(accepted.flatMap((p) => p.items.filter((i) => i.action === "pin").map(key)));
+    for (const p of accepted) {
+      const items = p.items.filter((i) => i.action !== "unpin" || !pins.has(key(i)));
+      for (const i of items) {
+        if (i.action === "drop") drop.add(i.id);
+        if (i.action === "pin" || i.action === "once") extended.add(i.id);
+      }
+      if (items.length) drafts.push(draft(p.opId, items));
+    }
+    const updated = drafts.length ? replay([...prior, ...drafts]).active : active;
+    for (const c of updated) drop.delete(c.id);
+    return { drafts, active: updated, drop: [...drop], extended };
+  }
+  return { clear, prepare };
+}

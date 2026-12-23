@@ -8,11 +8,11 @@ const text = text => ({type:'text', text});
 const call = (id, name, args) => ({type:'toolCall', id, name, arguments:args});
 const result = (c, content, isError=false) => ({role:'toolResult',toolName:c.name,toolCallId:c.id,isError,content});
 const data = Array.from({length:500},(_,i)=>`src/components/module-${i}.ts`).join('\n');
-function host(autoPreview = true) {
+function host(autoPreview = true, delivered) {
   const branch = [], tools = new Map(), hooks = new Map();
   let commits = 0;
   const pi = { registerTool:t=>tools.set(t.name,t), registerCommand(){}, on:(name,f)=>hooks.set(name,f) };
-  registerFold(pi, { autoPreview, onCommitted(){ commits++; } });
+  registerFold(pi, { autoPreview, delivered, onCommitted(){ commits++; } });
   registerRecall(pi);
   const project = () => buildSessionProjection(branch);
   const ctx = {sessionManager:{getBranch:()=>branch,buildSessionProjection:project,getSessionId:()=> 's'},ui:{notify(){}},getContextUsage:()=>null};
@@ -31,8 +31,33 @@ function host(autoPreview = true) {
   }
   const end = e=>hooks.get('turn_end')(e,ctx)?.entries??[];
   msg({role:'user',content:'keep request'});
-  return {branch,add,msg,project,invoke,status,event,end,commits:()=>commits};
+  async function manage(ops) {
+    const c=call(`manage-${branch.length}`,'manage_context',{ops});
+    const response=await invoke(c.name,c.arguments,c.id);
+    assert.doesNotMatch(response.content[0].text,/^Error/);
+    end(event([c],[{...result(c,response.content),details:response.details}])).forEach(add);
+  }
+  return {branch,add,msg,project,invoke,status,event,end,manage,commits:()=>commits};
 }
+
+test('M2.1: branch and task claims survive restart and gate old ranges and groups',async()=>{
+  const h=host(false);
+  const c=call('read','read',{path:'src'});
+  const id=h.event([c],[result(c,[text(data)])]).toolResultEntryIds[0];
+  const task={targets:[id],scope:'task',taskId:'A'};
+  await h.manage([{action:'pin',...task},{action:'pin',targets:[id],scope:'branch'}]);
+  await h.manage([{action:'unpin',...task}]);
+  const status=await h.status();
+  assert.equal(status.protections.filter(p=>p.id===id).length,1);
+  assert.ok(!status.groups.some(g=>g.targets.includes(id) && !g.protected.some(p=>p.id===id)));
+  h.msg({role:'assistant',stopReason:'stop',content:[text('done')]});
+  for(let i=0;i<3;i++)h.msg({role:'user',content:'next'});
+  const resumed=host(false);
+  resumed.branch.splice(0,1,...JSON.parse(JSON.stringify(h.branch)));
+  assert.equal((await resumed.status()).totalCandidates,0);
+  await resumed.manage([{action:'unpin',targets:[id],scope:'branch'}]);
+  assert.equal((await resumed.status()).totalCandidates,1);
+});
 
 test('T3: inbound preview is opt-in, expandable, idempotent and composable',async()=>{
   const c=call('find1','find',{pattern:'*.ts'});
