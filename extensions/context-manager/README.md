@@ -13,6 +13,8 @@
 
 本文按本机 Pi 1.10.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
 
+开发任务工作集时，参见[任务工作集开发指南](WORKING-SET.md)。该指南面向 Pi 1.11，区分现有行为与拟议接口；安装和使用已发布功能仍以本页为准。
+
 ## 加载配置
 
 Pi 可以自动发现 `context-manager`。同时使用 `pi-cache-optimizer` 时，在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/context-manager/index.ts"`，使快照采集排在优化器之后。不要用 `-e` 重复加载该入口。若启动时定位到优化器排在采集器之后，扩展会报错并停用快照采集和回放，折叠、召回和原生压缩仍可用。修改配置后执行 `/reload`。
