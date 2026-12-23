@@ -11,6 +11,7 @@ import { inspectGroups, selectResults, inbound, resultEdits, editDrafts, type Gr
 import { makeOperation, operationState } from "./operations.ts";
 import { claims, registerRetention } from "./retention.ts";
 import { retireResults } from "./retire.ts";
+import { lessonFor } from "./lessons.ts";
 import {
   AUTO_PREVIEW,
   FOLD_ENTRY,
@@ -552,6 +553,7 @@ export function shortenFoldCallArgs(
       nextArgs = { ...(nextArgs ?? block.arguments), body: spec.body };
     }
     if (!nextArgs) return block;
+    if (typeof nextArgs.lesson === "string") nextArgs.lesson = "[inline in synopsis]";
     changed = true;
     return {
       ...block,
@@ -573,7 +575,7 @@ export function registerFold(
   pi: ExtensionAPI,
   options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
 ): { clearPendingFolds: () => void } {
-  type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string };
+  type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string; lesson?:string };
   const pendingFolds = new Map<string, Plan>();
   let latest: GroupPlan | undefined;
   const retention = registerRetention(pi, (plan, targets) => {
@@ -723,6 +725,7 @@ export function registerFold(
         plan: { type:"string" },
         targets: { type:"array", items:{type:"string"}, minItems:1 },
         except: { type:"array", items:{type:"string"} },
+        lesson: {type:"string",maxLength:600,description:"Reusable condition, correct action and counterexample. Do not infer cause from a retry."},
         startId: {
           type: "string",
           description: "Start entry ID from a context_status candidate or span.",
@@ -796,9 +799,10 @@ export function registerFold(
         const range = groups ? selectResults(groups,branch,projection,p.targets,p.except)
           : selectFoldRange(branch, projection, startId, endId);
         const files = collectFoldFiles(branch, range.entryIds);
+        const lesson = lessonFor(branch,range.entryIds,typeof p.lesson==="string"?p.lesson:undefined);
         const disclosure = foldDisclosure(
           name,
-          core,
+          lesson ? `${core}\nLesson: ${lesson}` : core,
           range.entryIds.length,
           range.tokens,
           Boolean(body),
@@ -812,6 +816,7 @@ export function registerFold(
           type: "toolCall", id: toolCallId, name: "fold_context",
           arguments: {
             ...p, core: `[inline in synopsis/${name}]`,
+            ...(p.lesson ? {lesson:"[inline in synopsis]"} : {}),
             ...(body ? { body: `[saved to synopsis/${name}]` } : {}),
           },
         };
@@ -832,7 +837,7 @@ export function registerFold(
           }
         }
         const plan: Plan = {
-          opId, groups, ancestor: branch.at(-1)?.id,
+          opId, groups, lesson, ancestor: branch.at(-1)?.id,
           toolCallId,
           name,
           core,
@@ -1066,7 +1071,7 @@ export function registerFold(
         const files = collectFoldFiles(branch, plan.targetIds);
         const disclosure = foldDisclosure(
           plan.name,
-          plan.core,
+          plan.lesson ? `${plan.core}\nLesson: ${plan.lesson}` : plan.core,
           plan.targetIds.length,
           range.tokens,
           Boolean(plan.body),
@@ -1148,6 +1153,7 @@ export function registerFold(
           opId: plan.opId,
           name: plan.name,
           core: plan.core,
+          lesson: plan.lesson,
           body: plan.body,
           targetIds: plan.targetIds,
           bodyTargetId:

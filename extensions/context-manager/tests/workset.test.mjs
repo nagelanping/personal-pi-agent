@@ -99,17 +99,33 @@ test('T3: inbound preview is opt-in, expandable, idempotent and composable',asyn
   }
 });
 
-async function queue(h) {
+async function queue(h,extra={}) {
   const a=call('a','read',{path:'a'}), b=call('b','read',{path:'b'}), c=call('c','read',{path:'c'});
   const e=h.event([a,b,c],[result(c,[text('diagnostic')],true),result(b,[text('except')]),result(a,[text(data)])]);
   const {plan,groups}=await h.status();
-  const args={plan,targets:[groups[0].id],except:[e.toolResultEntryIds[1]],name:'search',core:'found sources',body:'notes'};
+  const args={plan,targets:[groups[0].id],except:[e.toolResultEntryIds[1]],name:'search',core:'found sources',body:'notes',...extra};
   const f=call('f','fold_context',args);
   const queued=await h.invoke('fold_context',args,f.id);
   assert.ok(queued.details?.opId,queued.content[0].text);
   const turn=h.event([f],[{...result(f,queued.content),details:queued.details}]);
   return {turn,id:e.toolResultEntryIds[2],args};
 }
+test('T7: one visible lesson remains after folding and drop cannot erase errors',async()=>{
+  const h=host(false);
+  const lesson='Use special mode only for fragments; keep defaults otherwise.';
+  const {turn,id}=await queue(h,{lesson});
+  h.end(turn).forEach(h.add);
+  const record=listSynopses(h.branch)[0];
+  assert.ok(record.lesson.includes(id));
+  assert.equal(JSON.stringify(h.project().messages).split(lesson).length,2);
+  const diagnostic=h.branch.find(e=>e.message?.isError);
+  await h.manage([{action:'drop',targets:[diagnostic.id]}]);
+  assert.ok(JSON.stringify(h.project().messages).includes('diagnostic'));
+  const c=call('noise','read',{path:'x'});
+  const noise=h.event([c],[result(c,[text(data)])]).toolResultEntryIds[0];
+  await h.manage([{action:'drop',targets:[noise]}]);
+  assert.match(h.project().entries.find(e=>e.sourceEntry.id===noise).messages[0].content[0].text,/dropped/);
+});
 test('T4: result-level fold keeps paired calls, exceptions and user text',async()=>{
   const h=host(), {turn,id}=await queue(h);
   const drafts=h.end(turn);
