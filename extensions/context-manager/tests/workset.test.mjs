@@ -126,6 +126,37 @@ test('T7: one visible lesson remains after folding and drop cannot erase errors'
   await h.manage([{action:'drop',targets:[noise]}]);
   assert.match(h.project().entries.find(e=>e.sourceEntry.id===noise).messages[0].content[0].text,/dropped/);
 });
+test('T8: suspend A only, keep shared evidence and review revisions before re-pinning',async()=>{
+  const h=host(false);
+  const calls=['A','shared','B'].map(id=>call(id,'read',{path:id}));
+  const [a,shared,b]=h.event(calls,[data,'shared constraints','other task'].map((s,i)=>result(calls[i],[text(s)]))).toolResultEntryIds;
+  const pin={action:'pin',scope:'task',taskId:'A',targets:[a,shared]};
+  await h.manage([pin,{action:'pin',targets:[shared]},{...pin,taskId:'B',targets:[b]}]);
+  const {plan,groups}=await h.status();
+  const args={plan,targets:[groups[0].id],suspend:'A',name:'handoff',core:'Check settings before continuing.',body:'Pending migration. Do not repeat.'};
+  const f=call('suspend','fold_context',args);
+  const queued=await h.invoke(f.name,args,f.id);
+  assert.ok(queued.details?.opId,queued.content[0].text);
+  h.end(h.event([f],[{...result(f,queued.content),details:queued.details}])).forEach(h.add);
+  const record=listSynopses(h.branch)[0];
+  assert.deepEqual(record.targetIds,[a]);
+  assert.ok(record.retained.includes(a));
+  assert.equal(record.suspend,'A');
+  h.msg({role:'user',content:'B changed settings. Correction: use port 8081.'});
+  const visible=JSON.stringify(h.project().messages);
+  assert.ok(!visible.includes('module-300.ts') && visible.includes('shared constraints') && visible.includes('other task'));
+  const notes=(await h.invoke('recall_context',{name:'handoff'})).content[0].text;
+  assert.match(notes,/8081/);
+  assert.match(notes,/read the current configuration/);
+  assert.ok(!(await h.status()).protections.some(p=>p.id===a));
+  const current=call('current','read',{path:'settings'});
+  h.event([current],[result(current,[text('port: 8081')])]);
+  const recall=call('recover','recall_context',{sources:[{entryId:a,block:0,start:1,end:80}],retention:'keep'});
+  const copy=await h.invoke(recall.name,recall.arguments,recall.id);
+  const [copyId]=h.event([recall],[{...result(recall,copy.content),details:copy.details}]).toolResultEntryIds;
+  await h.manage([{...pin,targets:[copyId]}]);
+  assert.ok((await h.status()).protections.some(p=>p.id===copyId && p.taskId==='A'));
+});
 test('T4: result-level fold keeps paired calls, exceptions and user text',async()=>{
   const h=host(), {turn,id}=await queue(h);
   const drafts=h.end(turn);

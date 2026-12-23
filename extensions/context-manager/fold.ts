@@ -575,7 +575,7 @@ export function registerFold(
   pi: ExtensionAPI,
   options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
 ): { clearPendingFolds: () => void } {
-  type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string; lesson?:string };
+  type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string; lesson?:string; suspend?:string };
   const pendingFolds = new Map<string, Plan>();
   let latest: GroupPlan | undefined;
   const retention = registerRetention(pi, (plan, targets) => {
@@ -636,6 +636,7 @@ export function registerFold(
           name: s.name,
           entryCount: s.targetIds.length,
           turnCount: s.turnCount,
+          ...(s.suspend ? {suspend:s.suspend,retained:s.retained} : {}),
           tokens: s.tokens,
           active: s.targetIds.some((id) => activeIds.has(id)),
           hasNotes: Boolean(s.body),
@@ -726,6 +727,7 @@ export function registerFold(
         targets: { type:"array", items:{type:"string"}, minItems:1 },
         except: { type:"array", items:{type:"string"} },
         lesson: {type:"string",maxLength:600,description:"Reusable condition, correct action and counterexample. Do not infer cause from a retry."},
+        suspend: {type:"string",minLength:1,description:"Task ID. Hand off only selected results pinned exclusively to this task. Put goals, constraints, unresolved actions and next checks in core/body."},
         startId: {
           type: "string",
           description: "Start entry ID from a context_status candidate or span.",
@@ -796,13 +798,17 @@ export function registerFold(
         if (grouped && (p.startId !== undefined || p.endId !== undefined || !latest || latest.id !== p.plan))
           throw Error("use either startId/endId or the latest plan with targets");
         const groups = grouped ? latest : undefined;
-        const range = groups ? selectResults(groups,branch,projection,p.targets,p.except)
+        const suspend = typeof p.suspend==="string" ? p.suspend.trim() : undefined;
+        if (p.suspend!==undefined && (!suspend || !groups || !body))
+          throw Error("suspend requires task ID, plan, targets and handoff body");
+        const range = groups ? selectResults(groups,branch,projection,p.targets,p.except,suspend)
           : selectFoldRange(branch, projection, startId, endId);
         const files = collectFoldFiles(branch, range.entryIds);
         const lesson = lessonFor(branch,range.entryIds,typeof p.lesson==="string"?p.lesson:undefined);
+        const handoff = suspend ? `[Suspended ${suspend}; review later corrections and current files before resuming]\n` : "";
         const disclosure = foldDisclosure(
           name,
-          lesson ? `${core}\nLesson: ${lesson}` : core,
+          handoff + (lesson ? `${core}\nLesson: ${lesson}` : core),
           range.entryIds.length,
           range.tokens,
           Boolean(body),
@@ -837,10 +843,10 @@ export function registerFold(
           }
         }
         const plan: Plan = {
-          opId, groups, lesson, ancestor: branch.at(-1)?.id,
+          opId, groups, lesson, suspend, ancestor: branch.at(-1)?.id,
           toolCallId,
           name,
-          core,
+          core:handoff+core,
           body,
           startId,
           endId,
@@ -1036,7 +1042,9 @@ export function registerFold(
       }[] = [];
 
       for (const plan of succeeded) {
-        if (plan.targetIds.some(id=>protectedIds.has(id))) continue;
+        if (plan.targetIds.some(id=>changes.extended.has(id) ||
+            changes.active.some(c=>c.id===id && !(plan.suspend && c.taskId===plan.suspend &&
+              c.action==="pin" && c.owner==="agent" && c.scope==="task")))) continue;
         if (!branch.some(e=>e.id===plan.ancestor)) continue;
         if (plan.groups && (!preview || !baseAssistantContent?.some(b=>isRecord(b) && b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context")
           || !visible.get(event.messageEntryId)?.some(m=>m.role==="assistant" && m.content.some(b=>b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context"))
@@ -1050,7 +1058,7 @@ export function registerFold(
           tokens: number;
         };
         try {
-          range = plan.groups ? selectResults(plan.groups,branch,projection,plan.targetIds)
+          range = plan.groups ? selectResults(plan.groups,branch,projection,plan.targetIds,[],plan.suspend)
             : selectFoldRange(branch, projection, plan.startId, plan.endId);
         } catch {
           continue;
@@ -1154,6 +1162,10 @@ export function registerFold(
           name: plan.name,
           core: plan.core,
           lesson: plan.lesson,
+          ...(plan.suspend ? {
+            suspend:plan.suspend,
+            retained:changes.active.filter(c=>c.taskId===plan.suspend).map(c=>c.id),
+          } : {}),
           body: plan.body,
           targetIds: plan.targetIds,
           bodyTargetId:
@@ -1185,6 +1197,14 @@ export function registerFold(
             replacement: null,
           });
         }
+        // Keep the task manifest in the handoff. Release only after its edits.
+        if (plan.suspend) drafts.push({
+          type:"custom",customType:"context-manager.retention",
+          data:{version:1,opId:`suspend:${plan.opId}`,items:plan.targetIds.map(id=>({
+            id,scope:"task",taskId:plan.suspend,owner:"agent",action:"unpin",
+            release:changes.active.find(c=>c.id===id && c.taskId===plan.suspend && c.action==='pin')?.opId,
+          }))},
+        });
         committedNames.push(
           `synopsis/${plan.name} (~${Math.max(1, Math.round(range.tokens / 1000))}k)`,
         );

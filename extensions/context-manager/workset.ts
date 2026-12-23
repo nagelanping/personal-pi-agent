@@ -10,7 +10,13 @@ import { claims } from './retention.ts';
 // A status handle is ephemeral. Queued plans retain their own immutable snapshot.
 export function inspectGroups(branch: SessionEntry[], projection: SessionProjection) {
   const state = operationState(branch, projection);
-  for (const c of claims(branch)) state.blocked.add(c.id);
+  const tasks = new Map<string,string>();
+  const active = claims(branch);
+  for (const c of active) {
+    if (c.owner==="agent" && c.action==="pin" && c.scope==="task" && c.taskId &&
+        !active.some(other=>other.id===c.id && other!==c)) tasks.set(c.id,c.taskId);
+    else state.blocked.add(c.id);
+  }
   const groups = toolGroups(branch, projection, state.owned, state.blocked);
   const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
   const versions = new Map<string, string>();
@@ -20,20 +26,22 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
     let tokens = 0;
     for (const item of group.items) {
       if (item.reason) continue;
+      const task = tasks.get(item.id);
+      if (task) protectedItems.push({id:item.id,reason:`task:${task}`});
       const messages = visible.get(item.id);
       versions.set(item.id, createHash('sha256').update(JSON.stringify([
-        group.assistantId, targets, item.call, item.result, messages, state.owned.has(item.id),
+        group.assistantId, targets, item.call, item.result, messages, state.owned.has(item.id),task,
       ])).digest('hex'));
       tokens += projectedTokens(messages);
     }
     return { id:`g${index+1}`, assistantId:group.assistantId, targets, protected:protectedItems, tokens };
   }).filter(g=>g.tokens>0);
-  return { id:randomUUID() as string, ancestor:branch.at(-1)?.id, boundary:branch.findLast(e=>e.type==='compaction')?.id, versions, candidates, operations:state.recent };
+  return { id:randomUUID() as string, ancestor:branch.at(-1)?.id, boundary:branch.findLast(e=>e.type==='compaction')?.id, versions, tasks, candidates, operations:state.recent };
 }
 export type GroupPlan = ReturnType<typeof inspectGroups>;
 
 export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:SessionProjection,
-  targets:unknown, except:unknown = []) {
+  targets:unknown, except:unknown = [], suspend?:string) {
   if (!Array.isArray(targets) || !targets.length || !Array.isArray(except)) throw Error('invalid targets or except');
   if (!branch.some(e => e.id===plan.ancestor) || branch.findLast(e=>e.type==='compaction')?.id!==plan.boundary) throw Error('stale branch or compaction');
   const ids = new Set<string>();
@@ -45,7 +53,7 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
   }
   for (const id of except) if (!ids.delete(id)) throw Error('except must be within targets');
   const now = inspectGroups(branch,projection);
-  const selected = [...ids].filter(id=>plan.versions.has(id));
+  const selected = [...ids].filter(id=>plan.versions.has(id) && plan.tasks.get(id)===suspend);
   if (!selected.length || selected.some(id=>now.versions.get(id)!==plan.versions.get(id)))
     throw Error('empty or stale group selection');
   const entries = projection.entries.filter(e=>selected.includes(e.sourceEntry.id));
