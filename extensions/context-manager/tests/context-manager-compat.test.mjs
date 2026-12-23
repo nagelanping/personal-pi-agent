@@ -1812,3 +1812,194 @@ test("context-manager compatibility with installed Pi", async () => {
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("T2: branch-local evidence, nested management noise, image and copy resolution", async () => {
+  const { registerRecall, paginateText } = await import("../recall.ts");
+  const { buildSessionProjection } = await import(
+    hostModuleURL("core/session-manager.js")
+  );
+  let tool;
+  registerRecall({
+    registerTool: (definition) => {
+      tool = definition;
+    },
+  });
+  const branch = [];
+  const add = (id, message) =>
+    branch.push({
+      type: "message",
+      id,
+      timestamp: new Date(0).toISOString(),
+      parentId: branch.at(-1)?.id ?? null,
+      message,
+    });
+  const run = (params, input = ["text", "image"]) =>
+    tool.execute("test", params, undefined, undefined, {
+      model: { input },
+      sessionManager: {
+        getBranch: () => branch,
+        buildSessionProjection: () => buildSessionProjection(branch),
+      },
+    });
+  const text = async (params) => (await run(params)).content[0].text;
+  const image = {
+    type: "image",
+    mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  };
+  add("first", { role: "user", content: "old needle" });
+  add("mixed", {
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "private-only" },
+      { type: "text", text: "visible sibling" },
+      {
+        type: "toolCall",
+        name: "recall_context",
+        arguments: { query: "noise-only" },
+      },
+      {
+        type: "toolCall",
+        name: "parallel",
+        arguments: {
+          tool_uses: [
+            {
+              recipient_name: "functions.fold_context",
+              parameters: { core: "noise-only" },
+            },
+            {
+              recipient_name: "functions.read",
+              parameters: { path: "keep.ts" },
+            },
+          ],
+        },
+      },
+    ],
+  });
+  add("pic", {
+    role: "toolResult",
+    toolName: "read",
+    details: { extra: "private-only" },
+    content: [{ type: "text", text: "a😀𠀀needle" }, image],
+  });
+  add("next", {
+    role: "assistant",
+    content: [{ type: "text", text: "after hit" }],
+  });
+  add("fix", { role: "user", content: "revision" });
+  for (const query of ["private-only", "noise-only"]) {
+    assert.equal(await text({ query }), "[No matching entries found.]");
+  }
+  assert.match(await text({ query: "visible sibling" }), /keep.ts/);
+  assert.doesNotMatch(await text({ query: "keep.ts" }), /noise-only/);
+  assert.match(
+    await text({
+      query: "needle",
+      reverse: true,
+      maxHits: 1,
+      before: 1,
+      after: 1,
+      revisions: true,
+    }),
+    /^((?!old needle)[\s\S])*visible sibling[\s\S]*𠀀needle[\s\S]*after hit[\s\S]*revision/,
+  );
+  assert.doesNotMatch(
+    await text({ query: "needle", role: "toolResult", tool: "read" }),
+    /old needle/,
+  );
+  assert.match(
+    paginateText("😀".repeat(100000) + "𠀀a", 100000, 2),
+    /^😀𠀀\n\n.*cursor=100002/,
+  );
+  assert.match(
+    await text({ sources: [{ entryId: "pic", block: 0, start: 2, end: 3 }] }),
+    /\n😀𠀀$/,
+  );
+  const full = await text({ sources: ["first", "pic"] });
+  let joined = "";
+  for (let cursor = 1; cursor <= [...full].length; cursor += 3) {
+    const page = await text({ sources: ["first", "pic"], cursor, limit: 3 });
+    joined += page.split("\n\n[showing chars")[0];
+  }
+  assert.equal(joined, full);
+  assert.ok((await run({ sources: ["pic"], query: "needle" })).isError);
+  assert.match(
+    await text({ sources: ["mixed"], view: "timeline" }),
+    /revision/,
+  );
+  assert.match(
+    await text({ sources: [{ entryId: "mixed", block: 0 }] }),
+    /missing/,
+  );
+  assert.match(
+    await text({ sources: [{ entryId: "pic", block: 9 }], view: "image" }),
+    /missing/,
+  );
+  const params = { sources: [{ entryId: "pic", block: 1 }], view: "image" };
+  const original = await run(params);
+  assert.deepEqual(original.content[1], image);
+  assert.ok(!JSON.stringify(original.details).includes(image.data));
+  const [address] = original.details.sources;
+  assert.ok(address.fingerprint && address.projectionFingerprint);
+  assert.match((await run(params, ["text"])).content[0].text, /unsupported/);
+  branch.push({
+    type: "context_edit",
+    id: "edit",
+    targetId: "pic",
+    parentId: "fix",
+    replacement: "preview",
+  });
+  assert.match(
+    await text({ sources: [address], view: "image" }),
+    /projection.*mismatch/,
+  );
+  const copy = await run(params);
+  assert.deepEqual(copy.content[1], image);
+  add("copy", { role: "toolResult", toolName: "recall_context", ...copy });
+  const again = await run({ sources: ["copy"], view: "image" });
+  assert.deepEqual(again.content[1], image);
+  assert.deepEqual(again.details.sources, copy.details.sources);
+  add("textcopy", {
+    role: "toolResult",
+    toolName: "recall_context",
+    ...(await run({ query: "needle" })),
+  });
+  assert.doesNotMatch(await text({ query: "needle" }), /textcopy/);
+  branch[2].message.content[1] = { ...image, truncated: true };
+  assert.match(await text(params), /truncated/);
+  branch[2].message.content[1] = { ...image, data: "AAAA" };
+  assert.match(
+    await text({ sources: ["copy"], view: "image" }),
+    /fingerprint.*mismatch/,
+  );
+  add("opaque", {
+    role: "assistant",
+    content: [
+      { type: "text", text: "survivor" },
+      {
+        type: "toolCall",
+        name: "codemode",
+        id: "outer",
+        arguments: { code: "tools.recall_context({query:'opaque-copy'})" },
+      },
+    ],
+  });
+  add("outerresult", {
+    role: "toolResult",
+    toolName: "codemode",
+    toolCallId: "outer",
+    nestedCalls: {
+      complete: true,
+      calls: [{ name: "recall_context", status: "ok" }],
+    },
+    content: [{ type: "text", text: "opaque-copy" }],
+  });
+  assert.equal(
+    await text({ query: "opaque-copy" }),
+    "[No matching entries found.]",
+  );
+  assert.match(await text({ query: "survivor" }), /survivor/);
+  branch.splice(2);
+  assert.match(await text(params), /missing/);
+  assert.doesNotMatch(await text({ query: "needle" }), /𠀀needle/);
+});

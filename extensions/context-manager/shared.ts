@@ -20,7 +20,11 @@ export interface NativePick {
 
 export type CompactUsage = Pi.CompactionResult["usage"];
 export type Payload = Record<string, unknown>;
-export type Files = { readFiles: string[]; modifiedFiles: string[] };
+export type Files = {
+  readFiles: string[];
+  modifiedFiles: string[];
+  unverifiedFiles?: string[];
+};
 
 export interface Snapshot {
   payload: Payload;

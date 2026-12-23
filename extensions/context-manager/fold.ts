@@ -79,10 +79,36 @@ export function foldDisclosure(
   return lines.join("\n");
 }
 
-/** Shared projection size metric (JSON chars of projected message arrays), used across candidates and net-savings gates. */
+/** Legacy JSON character count. Never use this for token budgets. */
 export const projectedChars = (
   messages: readonly unknown[] | undefined,
 ): number => (messages?.length ? JSON.stringify(messages).length : 0);
+
+/** Pi's chars/4 and 1200 tokens/image heuristic, plus visible message envelopes.
+ * Count only the foldable roles. This is not provider usage. */
+export function projectedTokens(messages: readonly unknown[] | undefined): number {
+  let tokens = 0;
+  for (const m of messages ?? []) {
+    if (!isRecord(m)) continue;
+    const { role, content, toolName, toolCallId, isError } = m;
+    let chars = JSON.stringify({ role, toolName, toolCallId, isError, content: [] }).length;
+    if (typeof content === "string") chars += content.length;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!isRecord(block)) continue;
+        if (block.type === "text" && typeof block.text === "string")
+          chars += block.text.length;
+        else if (block.type === "image") tokens += 1200;
+        else if (block.type === "toolCall") {
+          const { type, id, name, arguments: args } = block;
+          chars += JSON.stringify({ type, id, name, arguments: args }).length;
+        }
+      }
+    }
+    tokens += Math.ceil(chars / 4);
+  }
+  return tokens;
+}
 
 function isFoldRecord(data: unknown): data is FoldRecord {
   if (!isRecord(data)) return false;
@@ -266,7 +292,10 @@ export function foldableTurns(
       (sum, e) => sum + projectedChars(visible.get(e.id)),
       0,
     );
-    const tokens = Math.ceil(chars / 4);
+    const tokens = context.reduce(
+      (sum, e) => sum + projectedTokens(visible.get(e.id)),
+      0,
+    );
     result.push({
       startId: first.id,
       endId: last.id,
@@ -343,61 +372,12 @@ export function selectFoldRange(
     entryIds,
     turnCount: selected.length,
     chars,
-    tokens: Math.ceil(chars / 4),
+    tokens: selected.reduce((sum, t) => sum + t.tokens, 0),
   };
 }
 
-/** Mirror Pi's `extractFileOpsFromMessage` so folded tool calls are not lost at full compaction. */
-function addFileOp(
-  toolName: unknown,
-  args: unknown,
-  read: Set<string>,
-  modified: Set<string>,
-): void {
-  if (!isRecord(args) || typeof args.path !== "string" || !args.path) return;
-  if (toolName === "read") read.add(args.path);
-  else if (toolName === "write" || toolName === "edit") modified.add(args.path);
-}
-
-function extractMessageFileOps(
-  message: unknown,
-  read: Set<string>,
-  modified: Set<string>,
-): void {
-  if (!isRecord(message)) return;
-  if (message.role === "toolResult") {
-    const nested = isRecord(message.nestedCalls)
-      ? message.nestedCalls.calls
-      : undefined;
-    if (Array.isArray(nested)) {
-      for (const call of nested) {
-        if (isRecord(call))
-          addFileOp(call.name, call.arguments, read, modified);
-      }
-    }
-    return;
-  }
-  if (message.role !== "assistant" || !Array.isArray(message.content)) return;
-  for (const block of message.content) {
-    if (!isRecord(block) || block.type !== "toolCall") continue;
-    addFileOp(block.name, block.arguments, read, modified);
-  }
-}
-
-export function collectFoldFiles(
-  branch: readonly SessionEntry[],
-  targetIds: readonly string[],
-): Files {
-  const targetSet = new Set(targetIds);
-  const read = new Set<string>();
-  const modified = new Set<string>();
-  for (const entry of branch) {
-    if (entry.type === "message" && targetSet.has(entry.id)) {
-      extractMessageFileOps(entry.message, read, modified);
-    }
-  }
-  return mergeFiles(undefined, read, modified);
-}
+import { collectFoldFiles } from "./file-tracking.ts";
+export { collectFoldFiles };
 
 /** Collect fold records whose target entries fall inside the active compaction region. */
 export function compactedFoldRecords(
@@ -451,10 +431,7 @@ export function collectCompactedFoldFiles(
   return mergeFiles(undefined, read, modified);
 }
 
-/**
- * Enqueue-time estimate of post-fold projected chars using the same `projectedChars` metric
- * as `foldableTurns` and `turn_end`, including real user/assistant/toolResult message envelopes.
- */
+/** Compatibility estimate for callers that still need JSON characters. */
 export function estimateFoldAfterChars(
   firstProjectedMessages: readonly unknown[] | undefined,
   startId: string,
@@ -775,24 +752,32 @@ export function registerFold(
         const projection = ctx.sessionManager.buildSessionProjection();
         const range = selectFoldRange(branch, projection, startId, endId);
         const files = collectFoldFiles(branch, range.entryIds);
-        const firstProjected = projection.entries.find(
-          (e) => e.sourceEntry.id === range.entryIds[0],
-        )?.messages;
-        const afterChars = estimateFoldAfterChars(
-          firstProjected,
-          startId,
-          endId,
+        const disclosure = foldDisclosure(
           name,
           core,
           range.entryIds.length,
           range.tokens,
-          ctx.model,
           Boolean(body),
           files.modifiedFiles,
         );
-        if (range.chars <= afterChars) {
+        const content = toolText(
+          `Queued fold synopsis/${name} (${range.turnCount} turn(s), ${range.entryIds.length} entries, ~${range.tokens} tokens). Commit at turn end is subject to final validation and net savings.`,
+        );
+        const call = {
+          type: "toolCall", id: toolCallId, name: "fold_context",
+          arguments: {
+            ...p, core: `[inline in synopsis/${name}]`,
+            ...(body ? { body: `[saved to synopsis/${name}]` } : {}),
+          },
+        };
+        const afterTokens = projectedTokens([
+          { role: "user", content: disclosure },
+          { role: "toolResult", toolCallId, toolName: call.name, content, isError: false },
+          { role: "assistant", content: [call] },
+        ]) - (pendingFolds.size ? projectedTokens([{ role: "assistant", content: [] }]) : 0);
+        if (range.tokens <= afterTokens) {
           throw new Error(
-            `fold would not reduce context (~${Math.ceil(range.chars / 4)} tokens before vs ~${Math.ceil(afterChars / 4)} tokens after); combine more contiguous turns or shorten core`,
+            `fold would not reduce context (~${range.tokens} tokens before vs ~${afterTokens} tokens after); combine more contiguous turns or shorten core`,
           );
         }
         const targetSet = new Set(range.entryIds);
@@ -815,9 +800,7 @@ export function registerFold(
         };
         pendingFolds.set(toolCallId, plan);
         return {
-          content: toolText(
-            `Queued fold synopsis/${name} (${range.turnCount} turn(s), ${range.entryIds.length} entries, ~${range.tokens} tokens). Commit at turn end is subject to final validation and net savings.`,
-          ),
+          content,
           details: {
             synopsis: {
               name,
@@ -908,13 +891,25 @@ export function registerFold(
       if (!succeeded.length) return;
 
       const branch = ctx.sessionManager.getBranch();
-      const projection = ctx.sessionManager.buildSessionProjection();
+      const current = ctx.sessionManager.buildSessionProjection();
+      const preview = event.context?.contextEntries;
+      const projection = preview ? { ...current, entries: preview } : current;
       const visible = new Map(
         projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
       );
-      const resultByCallId = new Map(
-        event.toolResults.map((r) => [r.toolCallId, r]),
-      );
+      const resultByCallId = new Map<string, readonly unknown[]>();
+      for (const r of event.toolResults) {
+        if (!preview) resultByCallId.set(r.toolCallId, [r]);
+      }
+      if (preview) {
+        for (const id of event.toolResultEntryIds) {
+          const messages = visible.get(id);
+          for (const m of messages ?? []) {
+            if (messages && m.role === "toolResult")
+              resultByCallId.set(m.toolCallId, messages);
+          }
+        }
+      }
       const drafts: SessionBoundaryDraft[] = [...event.entries];
       const existingEditTargets = new Set(
         drafts
@@ -970,8 +965,7 @@ export function registerFold(
         };
         files: Files;
         disclosure: string;
-        replacedFirstChars: number;
-        resultChars: number;
+        afterTokens: number;
       }[] = [];
 
       for (const plan of succeeded) {
@@ -1015,10 +1009,10 @@ export function registerFold(
               isRecord(m) ? { ...m, content: disclosure } : m,
             )
           : [{ role: "user", content: disclosure }];
-        const replacedFirstChars = projectedChars(replacedFirst);
-        const toolResultMsg = resultByCallId.get(plan.toolCallId);
-        const resultChars = toolResultMsg ? projectedChars([toolResultMsg]) : 0;
-        if (range.chars <= replacedFirstChars + resultChars) continue;
+        const results = resultByCallId.get(plan.toolCallId);
+        if (!results) continue;
+        const afterTokens = projectedTokens(replacedFirst) + projectedTokens(results);
+        if (range.tokens <= afterTokens) continue;
 
         for (const id of plan.targetIds) usedTargets.add(id);
         callReplacements.set(plan.toolCallId, {
@@ -1030,15 +1024,13 @@ export function registerFold(
           range,
           files,
           disclosure,
-          replacedFirstChars,
-          resultChars,
+          afterTokens,
         });
       }
 
       if (!staged.length) return;
 
-      // Authoritative apples-to-apples net-savings gate on the exact projected delta:
-      // compare removed target chars against disclosure + fold-related assistant overhead + tool results.
+      // Charge the shortened assistant message once across the whole batch.
       // Exclude unrelated toolCalls (e.g. write/edit on a mixed work turn) while keeping assistant text
       // so verbose prose that restates folded content still counts against net savings.
       const shortenedResult =
@@ -1073,19 +1065,11 @@ export function registerFold(
                 content: foldOverheadContent,
               }
             : undefined;
-      const assistantAfterChars = effectiveAssistantAfter
-        ? projectedChars([effectiveAssistantAfter])
-        : 0;
-      const totalBeforeChars = staged.reduce(
-        (sum, item) => sum + item.range.chars,
+      const savedTokens = staged.reduce(
+        (sum, item) => sum + item.range.tokens - item.afterTokens,
         0,
       );
-      const totalAfterChars =
-        staged.reduce(
-          (sum, item) => sum + item.replacedFirstChars + item.resultChars,
-          0,
-        ) + assistantAfterChars;
-      if (totalBeforeChars <= totalAfterChars) {
+      if (savedTokens <= projectedTokens([effectiveAssistantAfter])) {
         ctx.ui.notify(
           "context-manager: skipped fold (no net context savings after assistant turn).",
           "warning",

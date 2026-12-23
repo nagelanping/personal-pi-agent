@@ -11,7 +11,7 @@
 - **手动 `/compact -c` / `-nc`**：`pi-codex-native` 放行，由 `context-manager` 接管执行普通压缩（`-c` 优先复用已采集的 wire payload 前缀缓存，自动适配 Codex prompt envelope；`-nc` 直接执行原生本地压缩）。
 - **增量折叠（`context_status` / `fold_context` / `recall_context` / `/fold`）**：同样可用（`pi-codex-native` 0.3.13+ 的 replay parity 已基于 `buildSessionProjection` 兼容 `context_edit`）。若最新一条压缩为原生 Codex 服务端压缩，折叠活跃区自动从该压缩条目之后开始，不触碰已进入服务端 `compactedWindow` 的区间。
 
-本文按本机 Pi 1.10.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
+本文按本机 Pi 1.11.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
 
 开发任务工作集时，参见[任务工作集开发指南](WORKING-SET.md)。该指南面向 Pi 1.11，区分现有行为与拟议接口；安装和使用已发布功能仍以本页为准。
 
@@ -69,14 +69,22 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 | 工具 | 作用 |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表（含 `active` 与 `hasNotes` 标记）、受保护的最近 3 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`）、按连续边界汇总的区间列表（`spans`），以及按时间从早到晚排列的可折叠候选回合（默认最多 20 条，含 `group`、`startId`、`endId`、`excerpt`、`replyExcerpt`、工具调用数与 token 估算）。 |
-| `fold_context` | 串行执行（`executionMode: "sequential"`）。校验同一连续组内的 `[startId..endId]` 范围、唯一提要名与净节省门控（入队时含真实消息封装粗估，提交时按 `projectedChars` 统一口径对比实际被替换条目与折叠标记、缩短后 `assistant` 消息中的正文及 `fold_context` 调用、工具结果的总投影字符数，不将同轮无关工具调用误算为折叠成本；无净节省时不提交并给出告警通知）。`core` 作为简短线索留在活跃窗口中（保留结论、现行约束、未决项与实体线索）；`body` 可选，用于保存详细查证笔记（路径、符号、命令、结论、已排除路径、未决事项），纯噪声支线可省略。 |
-| `recall_context` | 读取当前分支的历史（`sessionManager.getBranch()`）。无参数时列出提要（标注 `[archived]` / `[core-only]`）；仅传 `name` 时读取提要正文及关联文件清单；仅传 `query` 时在分支历史中按字面或 `entryId` 检索（包括压缩前的条目；字面搜索自动跳过以往 `recall_context`/`context_status` 的输出噪声，命中多条时附总命中数头，命中超长条目时围绕命中位置摘录上下文并提示用 `entryId` 查全文）；同时传 `name` 和 `query` 时将范围限定在该提要涵盖的回合，`query=""` 返回这些回合的完整文本。输出包含完整的工具调用参数，图片只显示数量。`cursor` 和 `limit` 按 Unicode 码点分页。 |
+| `fold_context` | 串行校验连续范围、提要名和预计净节省。`core` 留在活跃窗口中，`body` 保存详细笔记。提交时重新计算标记、缩短后的调用、助手正文和工具结果；同批共享开销只算一次，不计无关调用。无净节省不提交。 |
+| `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，`query` 按字面或精确条目 ID 检索当前分支。`name` 配合 `query: ""` 读取提要覆盖的历史文本。字面检索跳过管理调用参数和管理结果，长命中返回摘录。 |
+
+`projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。工作集策略只观察，不自动改写投影。
+
+### 定向召回
+
+- `role`、`tool` 过滤命中；`reverse: true` 默认选择最新一项，可用 `maxHits` 指定数量。`before`、`after` 展开相邻消息，`revisions: true` 或 `view: "timeline"` 附带后续用户消息，不判断哪些是更正。结果按分支顺序展示。
+- `sources` 与 `name`、`query` 互斥。例如 `{"sources":[{"entryId":"e4","block":0,"start":1,"end":80}],"view":"original"}` 读取首块前 80 个码点。`block` 从 0 开始，选段从 1 开始且包含两端。整条读取可直接传 `{"sources":["e4"]}`。文本分页使用 `cursor` 和 `limit`，游标从 1 开始。
+- `view: "image"` 返回保存的原图，其他视图只显示图片数量。缺图、已知截断、模型不支持或版本不符时报告缺口。扩展可从结果 `details.sources` 取得来源，使用 `fingerprint` 和 `projectionFingerprint` 分别核对原始块与投影。旧副本没有来源记录时无法追溯。历史引文不是新指令。
 
 ### 边界规则与投影机制
 
 - **保护区与合法性**：`foldableTurns` 以完整 `user` 回合划界，保护最近 3 个用户回合（含当前回合，且末轮恒不可选）；仅扫描最新 `compaction` 的 `firstKeptEntryId` 之后的活跃区域。候选回合内只允许 `user` / `assistant` / `toolResult` 消息，要求工具调用与结果严格配对、末条为 `stop` 的 `assistant`，不跨越 `compaction`、`custom_message`、`branch_summary` 或外部 `context_edit`，并按连续性分配 `group` 编号。
 - **回合边界提交（`turn_end`）**：仅当 `event.outcome === "completed"` 且对应工具调用未报错、并再次通过范围与净节省门控时提交。对每个已验证的计划写入：
-  1. `custom` 条目（`context-manager.fold`，读取时同时兼容旧版 `compact-cache.fold`）：记录提要元数据、`core`、`body`、`targetIds`、`bodyTargetId` 与结构化文件操作清单（`files`：`read` / `write` / `edit`）。
+  1. `custom` 条目（`context-manager.fold`，读取时同时兼容旧版 `compact-cache.fold`）：记录提要元数据、`core`、`body`、`targetIds`、`bodyTargetId` 与结构化文件操作清单（`files`：`read`、`write`、`edit`、`apply_patch` 和本机锚点工具按调用 ID 配对，嵌套调用分别检查状态。仅确认修改列入 `modifiedFiles`，待核查路径列入 `unverifiedFiles`）。
   2. 首条 `targetIds[0]` 的 `context_edit`：替换为精简折叠标记（含提要名、条目数、token 估算、`core`、最多 6 个修改文件索引与召回提示）。
   3. 其余 `targetIds[1..]` 的 `context_edit`：设为 `null`，从 LLM 投影中省略。
   4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，将目标 `fold_context` 调用的 `arguments.core` 缩短为 `[inline in synopsis/<name>]`、非空 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免重复摘要与长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
@@ -187,6 +195,7 @@ CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
 PI_CACHE_RETENTION=long CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
 node --test extensions/context-manager/tests/context-manager-compat.test.mjs
 bun test extensions/context-manager/tests/subagent-inheritance.test.ts
+bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts
 ```
 
 Windows 原生 PowerShell：
@@ -202,4 +211,5 @@ $env:CONTEXT_MANAGER_SELFTEST = $null
 $env:PI_CACHE_RETENTION = $null
 node --test extensions/context-manager/tests/context-manager-compat.test.mjs
 bun test extensions/context-manager/tests/subagent-inheritance.test.ts
+bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts
 ```

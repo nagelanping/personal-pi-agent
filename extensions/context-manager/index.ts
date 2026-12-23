@@ -72,6 +72,7 @@ export {
   listSynopses,
   normalizeFoldName,
   projectedChars,
+  projectedTokens,
   selectFoldRange,
   shortenFoldCallArgs,
 } from "./fold.ts";
