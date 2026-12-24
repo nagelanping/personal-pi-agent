@@ -1,7 +1,7 @@
 import type { SessionEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import { activeBoundaryIndex } from "./fold.ts";
-import { isRecord, type Payload } from "./shared.ts";
+import { isRecord, isUnresolvedMeta, type Payload } from "./shared.ts";
 
 export interface ToolGroup {
   assistantId: string;
@@ -18,12 +18,22 @@ function protection(call: Payload, result: Payload, retiring: boolean): string |
   if (result.content.some(b => !isRecord(b) || b.type !== "text")) return "image or unsupported content";
   const args = isRecord(call.arguments) ? call.arguments : {};
   const d = isRecord(result.details) ? result.details : {};
-  if (args.async || args.background || d.async || d.background || d.mode === "background")
+  const structured = isRecord(result.structuredContent)
+    ? result.structuredContent
+    : {};
+  const status = typeof d.status === "string" ? d.status.toLowerCase() : "";
+  const terminalOk = ["completed", "succeeded", "done", "ok"].includes(status);
+  if (
+    !terminalOk &&
+    (args.async || args.background || d.async || d.background || d.mode === "background")
+  )
     return "background";
   if (d.error || d.success === false || d.isError || (typeof d.exitCode === "number" && d.exitCode !== 0))
     return "error";
-  if (d.pending || d.running || d.complete === false || d.partial ||
-      ["pending", "queued", "running", "unfinished", "partial", "failed", "error", "aborted", "cancelled"].includes(String(d.status)))
+  if (
+    isUnresolvedMeta(d, { includeFailed: true }) ||
+    isUnresolvedMeta(structured, { includeFailed: true })
+  )
     return "unresolved";
   const nested = result.nestedCalls;
   if (nested && (!isRecord(nested) || !nested.complete || !Array.isArray(nested.calls) ||

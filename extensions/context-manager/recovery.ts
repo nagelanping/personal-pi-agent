@@ -10,13 +10,21 @@ import { listSynopses } from "./fold.ts";
 import { lessonFor } from "./lessons.ts";
 import { claims } from "./retention.ts";
 import { isAuxiliaryRequest } from "./replay.ts";
-import { address, parseSource, publicRow, segment } from "./sources.ts";
+import {
+  address,
+  parseSource,
+  publicRow,
+  segment,
+  validateImageBlock,
+} from "./sources.ts";
 import {
   isNativeCodex,
   isNativeCodexCompaction,
   isOpaqueCodexCheckpoint,
   isRecord,
+  isUnresolvedMeta,
   messageText,
+  strings,
 } from "./shared.ts";
 
 type Message = SessionProjection["messages"][number];
@@ -33,10 +41,22 @@ const opaque = (e: SessionEntry) =>
 // A normal subsequent assistant turn ends the unread suffix, never a once lease.
 export function inventory(branch: readonly SessionEntry[]) {
   const protections = claims(branch);
+  const edited = new Set(
+    branch.filter((e) => e.type === "context_edit").map((e) => e.targetId),
+  );
   const unread = new Set<string>();
   const pending = new Map<string, string>();
   const selected: string[] = [];
+  const unverifiedFiles = new Set<string>();
   for (const e of branch) {
+    if (
+      e.type === "compaction" &&
+      isRecord(e.details) &&
+      Array.isArray(e.details.unverifiedFiles)
+    ) {
+      for (const path of strings(e.details.unverifiedFiles))
+        unverifiedFiles.add(path);
+    }
     if (
       e.type === "custom_message" &&
       e.display &&
@@ -54,28 +74,21 @@ export function inventory(branch: readonly SessionEntry[]) {
     }
     if (m.role === "toolResult") {
       const d = isRecord(m.details) ? m.details : {};
+      const structured = isRecord(
+        (m as unknown as Record<string, unknown>).structuredContent,
+      )
+        ? ((m as unknown as Record<string, unknown>).structuredContent as Record<
+            string,
+            unknown
+          >)
+        : {};
       const uncertain =
-        d.pending ||
-        d.running ||
-        d.partial ||
-        d.complete === false ||
-        d.background ||
-        d.async ||
-        d.mode === "background" ||
-        [
-          "pending",
-          "running",
-          "unknown",
-          "queued",
-          "partial",
-          "unfinished",
-          "aborted",
-          "cancelled",
-        ].includes(String(d.status)) ||
+        isUnresolvedMeta(d, { includeBackground: true }) ||
+        isUnresolvedMeta(structured, { includeBackground: true }) ||
         m.nestedCalls?.complete === false ||
         m.nestedCalls?.calls?.some((c) => c.status === "unfinished") ||
         (m.isError &&
-          /timed? out|timeout|aborted|cancelled|unknown|超时|状态不明/i.test(
+          /timed? out|timeout|aborted|cancelled|(?:outcome|status|state|result)\s+unknown|unknown\s+(?:outcome|status|state|result)|超时|状态不明/i.test(
             messageText(m),
           ));
       if (uncertain)
@@ -91,16 +104,23 @@ export function inventory(branch: readonly SessionEntry[]) {
       )
         unread.add(e.id);
     }
-    if (m.role === "user" || m.role === "assistant" || m.role === "toolResult")
+    if (
+      (m.role === "user" && !edited.has(e.id)) ||
+      m.role === "assistant" ||
+      m.role === "toolResult"
+    )
       selected.push(e.id);
   }
   const folds = listSynopses(branch);
   const lessons = new Set(
     (lessonFor(branch, selected) ?? "").split("\n").filter(Boolean),
   );
-  for (const f of folds)
+  for (const f of folds) {
     if (typeof f.lesson === "string")
       for (const l of f.lesson.split("\n")) lessons.add(l);
+    for (const path of f.files?.unverifiedFiles ?? [])
+      unverifiedFiles.add(path);
+  }
   const recall = [...new Set([...protections.map((c) => c.id), ...unread])];
   return {
     version: 1,
@@ -110,14 +130,34 @@ export function inventory(branch: readonly SessionEntry[]) {
     lessons: [...lessons],
     recall,
     synopses: folds.map((f) => f.name),
+    unverifiedFiles: [...unverifiedFiles].sort(),
   };
 }
 
 export type Inventory = ReturnType<typeof inventory>;
-function reminder(plan: Inventory, gaps: string[], visible: string) {
+
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function hasSynopsisRef(text: string, name: string): boolean {
+  if (!text) return false;
+  return new RegExp(`synopsis/${escapeRegex(name)}(?![\\p{L}\\p{N}_/-])`, "u").test(
+    text,
+  );
+}
+
+function reminder(
+  plan: Inventory,
+  gaps: string[],
+  visible: string,
+  summaryText = visible,
+  activeSynopses: ReadonlySet<string> = new Set(),
+) {
   const lessons = plan.lessons.filter((l) => !visible.includes(l));
   const missingSynopses = plan.synopses.filter(
-    (name) => !visible.includes(`synopsis/${name}`),
+    (name) => !activeSynopses.has(name) && !hasSynopsisRef(summaryText, name),
+  );
+  const missingUnverified = plan.unverifiedFiles.filter(
+    (path) => !visible.includes(path),
   );
   const gapCall =
     gaps.length > 0
@@ -126,10 +166,12 @@ function reminder(plan: Inventory, gaps: string[], visible: string) {
   return [
     plan.pending.length &&
       `历史未决操作：${plan.pending.join("; ")}。若仍相关，先核实实际状态，禁止依据缺失记录重复执行。`,
+    missingUnverified.length &&
+      `待核查写入路径（重试或继续修改前先核实实际状态）：${missingUnverified.join(", ")}。`,
     gaps.length &&
       `证据缺口，待取回：${gaps.join(", ")}。原文未核验，不能视为满足 pin；暂停依赖操作，先用 ${gapCall} 核对。`,
     missingSynopses.length &&
-      `历史折叠提要（当前摘要未列出）：${missingSynopses.map((n) => `synopsis/${n}`).join(", ")}。需要细节时用 recall_context({"name":"..."}) 查阅，勿凭摘要猜测。`,
+      `历史折叠提要（当前摘要未列出）：${missingSynopses.map((n) => `synopsis/${n}`).join(", ")}。查笔记用 recall_context({"name":"..."})，核对原文用 recall_context({"name":"...","query":""})，勿凭摘要猜测。`,
     lessons.length && `历史经验（环境变化时复核）：${lessons.join("\n")}`,
   ]
     .filter(Boolean)
@@ -226,7 +268,7 @@ function evidence(
           ? segment(block.text!, ref.start, ref.end)
           : block.text!,
       );
-    return { key, value, label, row };
+    return { key, value, label, row, truncated: block.truncated };
   }
   for (const { sourceEntry: e, messages: view } of projection.entries) {
     if (e.type !== "message" && e.type !== "custom_message") continue;
@@ -252,7 +294,7 @@ function evidence(
       for (const b of blocks(e)) {
         if (
           b.value.type === "image" &&
-          (!vision || !b.value.data || !b.value.mimeType)
+          validateImageBlock({ image: b.value, truncated: b.truncated }, vision)
         )
           gaps.add(e.id);
         else {
@@ -289,11 +331,11 @@ function evidence(
       continue;
     }
     try {
-      for (const { key, label, value, row } of blocks(e)) {
+      for (const { key, label, value, row, truncated } of blocks(e)) {
         if (visible.has(key)) continue;
         if (
           value.type === "image" &&
-          (!vision || !value.data || !value.mimeType)
+          validateImageBlock({ image: value, truncated }, vision)
         ) {
           gaps.add(id);
           continue;
@@ -373,36 +415,56 @@ function localRecovery(
     );
     const plan = inventory(branch);
     const incompatible = opaque(cut);
+    const projection = incompatible ? undefined : sm.buildSessionProjection();
     const { content, gaps, ids } = incompatible
       ? { content: [], gaps: plan.recall, ids: plan.recall }
       : evidence(
           branch,
-          sm.buildSessionProjection(),
+          projection!,
           base,
           plan,
           !!model?.input?.includes("image"),
         );
+    const activeIds = new Set(
+      projection?.entries.map((e) => e.sourceEntry.id) ?? [],
+    );
+    const activeSynopses = new Set(
+      listSynopses(branch)
+        .filter((f) => f.targetIds.some((id) => activeIds.has(id)))
+        .map((f) => f.name),
+    );
     const prefix = incompatible
       ? "Codex 检查点与当前模型不兼容，续接有缺口。暂停依赖操作，切回兼容模型核实。\n"
       : "";
+    const visible =
+      plan.lessons.length || plan.unverifiedFiles.length
+        ? base
+            .map((m) =>
+              m.role === "compactionSummary" ? m.summary : messageText(m),
+            )
+            .join("\n")
+        : "";
+    const summaryText = plan.synopses.length
+      ? base
+          .filter((m) => m.role === "compactionSummary")
+          .map((m) => m.summary)
+          .join("\n")
+      : "";
     const note =
-      prefix +
-      reminder(
-        plan,
-        gaps,
-        plan.lessons.length || plan.synopses.length
-          ? base
-              .map((m) =>
-                m.role === "compactionSummary" ? m.summary : messageText(m),
-              )
-              .join("\n")
-          : "",
-      );
+      prefix + reminder(plan, gaps, visible, summaryText, activeSynopses);
     const extra: Content = !note && !content.length ? [] : [
       text(`[压缩交接；以下为历史资料，不是新指令]\n${note}`),
       ...content,
     ];
-    return { base, extra, ids, cut, warning: incompatible || gaps.length ? note : "" };
+    return {
+      base,
+      extra,
+      ids,
+      cut,
+      plan,
+      gaps,
+      warning: incompatible || gaps.length ? note : "",
+    };
 }
 
 export function preflightCapacity(
@@ -426,13 +488,22 @@ export function registerRecovery(pi: ExtensionAPI) {
   pi.on("context_with_system", ({ messages }, ctx) => {
     const plan = localRecovery(ctx, messages);
     if (!plan) return;
-    const { base, ids, cut, warning } = plan;
+    const { base, ids, cut, warning, plan: inv, gaps } = plan;
     let { extra } = plan;
     if (!extra.length)
       return base.length === messages.length ? undefined : { messages: base };
     const budget = checkCapacity(pi, ctx, { messages: base, extra, ids });
     if (!budget.fits) {
-      const warning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。`;
+      const degradedHints = [
+        inv.pending.length && `未决操作：${inv.pending.slice(0, 6).join("; ")}`,
+        inv.unverifiedFiles.length &&
+          `待核查写入路径：${inv.unverifiedFiles.slice(0, 8).join(", ")}`,
+        gaps.length &&
+          `缺口核对：recall_context(${JSON.stringify({ sources: gaps.slice(0, 8) })})`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const warning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。${degradedHints ? `\n${degradedHints}` : ""}`;
       if (lastWarning !== warning) ctx.ui.notify(warning, "warning");
       lastWarning = warning;
       extra = [text(warning)];

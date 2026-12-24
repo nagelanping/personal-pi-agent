@@ -443,3 +443,92 @@ test("recovery surfaces omitted synopses and concrete gap recall arguments", asy
   assert.equal(wire.split("synopsis/already-cited").length, 2);
   assert.match(wire, /recall_context\(\{\\"sources\\":\[\\"spec\\"\]\}\)/);
 });
+
+test("recovery avoids synopsis prefix collision, filters deleted corrections without pins, validates images, and surfaces unverifiedFiles", async () => {
+  const h = await host();
+  // Reset branch: no user pins, one deleted correction, one truncated image pin,
+  // two colliding synopses (auth vs auth-trace), one unknown-option error, one completed background op.
+  h.branch.length = 0;
+  h.msg("u1", { role: "user", content: "更正：允许发布。" });
+  h.add("omit-u1", { type: "context_edit", targetId: "u1", replacement: null });
+  h.msg("img", {
+    role: "user",
+    content: [{ type: "image", mimeType: "image/png", data: "AAAA", truncated: true }],
+  });
+  h.add("pin-img", {
+    type: "custom",
+    customType: "context-manager.retention",
+    data: {
+      opId: "pin-img",
+      version: 1,
+      items: [{ action: "pin", id: "img", owner: "agent", scope: "branch" }],
+    },
+  });
+  h.msg("a1", {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: [
+      { type: "toolCall", name: "bash", id: "b1", arguments: {} },
+      { type: "toolCall", name: "bg", id: "b2", arguments: {} },
+    ],
+  });
+  h.msg("r1", {
+    role: "toolResult",
+    toolName: "bash",
+    toolCallId: "b1",
+    isError: true,
+    content: [text("Error: unknown option --format")],
+  });
+  h.msg("r2", {
+    role: "toolResult",
+    toolName: "bg",
+    toolCallId: "b2",
+    isError: false,
+    details: { background: true, status: "completed" },
+    content: [text("done")],
+  });
+  h.msg("a2", { role: "assistant", stopReason: "stop", content: [text("ok")] });
+  h.add("f-short", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "f1",
+      name: "auth",
+      core: "short",
+      body: "",
+      targetIds: ["a1"],
+      turnCount: 1,
+      tokens: 100,
+    },
+  });
+  h.add("f-long", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "f2",
+      name: "auth-trace",
+      core: "long",
+      body: "",
+      targetIds: ["a2"],
+      turnCount: 1,
+      tokens: 100,
+    },
+  });
+  h.add("cut", {
+    type: "compaction",
+    summary: "## Goal\nSee synopsis/auth-trace for details.",
+    tokensBefore: 100,
+    firstKeptEntryId: "cut",
+    details: { unverifiedFiles: ["config.ts"] },
+  });
+  // Unrelated visible tool output mentioning synopsis/auth must not suppress missing-synopsis reminder.
+  h.msg("u2", { role: "user", content: "unrelated mention: synopsis/auth" });
+  const wire = JSON.stringify(convertToLlm(await h.request()));
+  assert.doesNotMatch(wire, /允许发布/);
+  assert.doesNotMatch(wire, /历史未决操作/);
+  assert.match(wire, /证据缺口，待取回：img/);
+  assert.match(wire, /待核查写入路径.*config\.ts/);
+  assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
+});

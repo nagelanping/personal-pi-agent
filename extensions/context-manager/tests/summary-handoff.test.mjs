@@ -110,4 +110,28 @@ test('compaction preserves folded unverifiedFiles and all tools register guidanc
   assert.deepEqual(compaction.details.unverifiedFiles, ['pending.ts']);
   assert.deepEqual(compaction.details.modifiedFiles, ['b.ts']);
   assert.deepEqual(compaction.details.readFiles, ['a.ts']);
+
+  // Second consecutive compaction with no new folds still passes prior unverifiedFiles in prompt & details.
+  prompts.length = 0;
+  const secondBranch = [
+    ...branchEntries,
+    {
+      type: 'compaction',
+      id: 'cmp1',
+      parentId: 'tail',
+      timestamp: '2026-01-01T00:00:03Z',
+      summary: '## Goal\nSummary that omitted pending path.',
+      firstKeptEntryId: 'tail',
+      tokensBefore: 5000,
+      details: compaction.details,
+    },
+    { type: 'message', id: 'tail2', parentId: 'cmp1', timestamp: '2026-01-01T00:00:04Z', message: { role: 'user', content: 'again', timestamp: 2 } },
+  ];
+  const second = await handle({
+    ...event,
+    branchEntries: secondBranch,
+    preparation: { ...event.preparation, firstKeptEntryId: 'tail2' },
+  }, ctx);
+  assert.match(prompts[0], /pending\.ts/);
+  assert.deepEqual(second.compaction.details.unverifiedFiles, ['pending.ts']);
 });

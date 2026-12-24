@@ -101,15 +101,25 @@ function compactedFoldNote(
 ): string {
   const compactedFolds = compactedFoldRecords(branchEntries, firstKeptEntryId);
   const foldedFiles = collectCompactedFoldFiles(branchEntries, firstKeptEntryId);
+  const prevCompaction = [...branchEntries]
+    .reverse()
+    .find((e) => e.type === "compaction");
+  const prevUnverified =
+    prevCompaction?.type === "compaction" && isRecord(prevCompaction.details)
+      ? strings(prevCompaction.details.unverifiedFiles)
+      : [];
+  const unverified = [
+    ...new Set([...prevUnverified, ...(foldedFiles.unverifiedFiles ?? [])]),
+  ].sort();
   const notes: string[] = [];
   if (compactedFolds.length) {
     notes.push(
       `Preserve these folded context synopses (${compactedFolds.map((f) => `synopsis/${f.name}`).join(", ")}) with outcomes only where supported.`,
     );
   }
-  if (foldedFiles.unverifiedFiles?.length) {
+  if (unverified.length) {
     notes.push(
-      `Unverified write paths from folded turns (must check actual state before retrying): ${foldedFiles.unverifiedFiles.join(", ")}.`,
+      `Unverified write paths from prior/folded turns (must check actual state before retrying): ${unverified.join(", ")}.`,
     );
   }
   return notes.join("\n");

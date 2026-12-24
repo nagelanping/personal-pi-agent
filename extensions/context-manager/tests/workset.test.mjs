@@ -336,6 +336,30 @@ test('group items expose tool and target cues, and secondary folded stubs includ
   const second = h.project().entries.find((e) => e.sourceEntry.id === turn.toolResultEntryIds[1]).messages[0].content[0].text;
   assert.equal(
     second,
-    `[Folded result ${turn.toolResultEntryIds[1]}; synopsis/multi; recall_context({"sources":["${turn.toolResultEntryIds[1]}"]})]`,
+    `[Folded ${turn.toolResultEntryIds[1]}; synopsis/multi]`,
   );
+});
+
+test('group target prefers semantic keys, separates suspendableTokens, and paginates groups', async () => {
+  const h = host(false);
+  const c1 = call('w1', 'write', { content: 'X'.repeat(5000), path: 'src/target.ts' });
+  const c2 = call('r2', 'read', { path: 'src/pinned.ts' });
+  const turn = h.event([c1, c2], [result(c1, [text(data)]), result(c2, [text(data)])]);
+  await h.manage([{ action: 'pin', scope: 'task', taskId: 'T1', targets: [turn.toolResultEntryIds[1]] }]);
+  const status = await h.status();
+  assert.equal(status.groups.length, 1);
+  assert.equal(status.groups[0].items[0].target, 'src/target.ts');
+  assert.ok(status.groups[0].tokens > 0);
+  assert.ok(status.groups[0].suspendableTokens > 0);
+  assert.equal(status.groups[0].tokens, status.groups[0].items[0].tokens);
+  assert.equal(status.groups[0].suspendableTokens, status.groups[0].items[1].tokens);
+
+  // Add another group and paginate with limit=1 (turns=0) to verify nextOffset & truncated.
+  const c3 = call('r3', 'read', { path: 'src/second.ts' });
+  h.event([c3], [result(c3, [text(data)])]);
+  const paged = JSON.parse((await h.invoke('context_status', { offset: 0, limit: 1 })).content[0].text);
+  assert.equal(paged.totalGroups, 2);
+  assert.equal(paged.groups.length, 1);
+  assert.equal(paged.nextOffset, 1);
+  assert.equal(paged.truncated, true);
 });

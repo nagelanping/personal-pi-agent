@@ -158,3 +158,27 @@ test('T1 unresolved writes and argument-only anchors are not confirmed edits', (
     readFiles: [], modifiedFiles: [], unverifiedFiles: ['partial','queued'],
   });
 });
+
+test('status unknown is consistently treated as unresolved in file tracking and groups', async () => {
+  const { toolGroups } = await import('../groups.ts');
+  const w = call('u1', 'write', { path: 'config.ts' });
+  const r = result(w, {
+    details: { status: 'unknown' },
+    content: [{ type: 'text', text: 'status unknown' }],
+  });
+  assert.deepEqual(files([w], r), {
+    readFiles: [],
+    modifiedFiles: [],
+    unverifiedFiles: ['config.ts'],
+  });
+  const branch: any[] = [
+    { id: 'usr', type: 'message', message: { role: 'user', content: 'go' } },
+    { id: 'asst', type: 'message', message: { role: 'assistant', stopReason: 'toolUse', content: [w] } },
+    { id: 'res', type: 'message', message: r },
+  ];
+  const projection: any = {
+    entries: branch.map((sourceEntry) => ({ sourceEntry, messages: [sourceEntry.message] })),
+  };
+  const groups = toolGroups(branch, projection, new Set(), new Set());
+  assert.equal(groups[0].items[0].reason, 'unresolved');
+});

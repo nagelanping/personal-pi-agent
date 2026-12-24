@@ -1,6 +1,7 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   isRecord,
+  isUnresolvedMeta,
   mergeFiles,
   messageText,
   type Files,
@@ -111,10 +112,8 @@ export function collectFoldFiles(
     const structured = isRecord(result?.structuredContent)
       ? result.structuredContent
       : {};
-    const unresolved = [details, structured].some(d =>
-      d.pending || d.running || d.partial || d.complete === false || d.success === false ||
-      d.error || d.isError || d.ok === false ||
-      ["pending", "queued", "running", "unfinished", "partial", "failed", "error", "aborted", "cancelled"].includes(String(d.status)),
+    const unresolved = [details, structured].some((d) =>
+      isUnresolvedMeta(d, { includeFailed: true }),
     );
     const ok = !unresolved && (status === "ok" || result?.isError === false);
     const failed =

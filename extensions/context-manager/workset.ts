@@ -7,13 +7,46 @@ import { projectedTokens } from './fold.ts';
 import { isRecord, toolText } from './shared.ts';
 import { claims } from './retention.ts';
 
+const TARGET_KEYS = [
+  'path',
+  'file',
+  'filePath',
+  'pattern',
+  'query',
+  'command',
+  'cmd',
+  'url',
+  'name',
+  'target',
+] as const;
+
+function truncateCodePoints(text: string, max: number): string {
+  let out = '';
+  let count = 0;
+  let prevSpace = false;
+  for (const ch of text) {
+    const isSpace = /\s/.test(ch);
+    if (isSpace) {
+      if (!out || prevSpace) continue;
+      prevSpace = true;
+      if (++count > max) return `${out}…`;
+      out += ' ';
+      continue;
+    }
+    prevSpace = false;
+    if (++count > max) return `${out.trimEnd()}…`;
+    out += ch;
+  }
+  return out.trimEnd();
+}
+
 function itemTarget(args: unknown): string | undefined {
   if (!isRecord(args)) return undefined;
-  const val = Object.values(args).find((v) => typeof v === 'string' && v.trim());
-  if (typeof val !== 'string') return undefined;
-  const compact = val.replace(/\s+/g, ' ').trim();
-  const chars = Array.from(compact);
-  return chars.length > 48 ? `${chars.slice(0, 48).join('')}…` : compact;
+  for (const key of TARGET_KEYS) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) return truncateCodePoints(val, 48);
+  }
+  return undefined;
 }
 
 // A status handle is ephemeral. Queued plans retain their own immutable snapshot.
@@ -33,6 +66,7 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
     const targets = group.items.map(item => item.id);
     const protectedItems = group.items.filter(i => i.reason).map(i => ({id:i.id,reason:i.reason}));
     let tokens = 0;
+    let suspendableTokens = 0;
     const items: { id: string; tool: string; target?: string; tokens: number; protected?: string }[] = [];
     for (const item of group.items) {
       const messages = visible.get(item.id);
@@ -52,10 +86,19 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
       versions.set(item.id, createHash('sha256').update(JSON.stringify([
         group.assistantId, targets, item.call, item.result, messages, state.owned.has(item.id),task,
       ])).digest('hex'));
-      tokens += itemTokens;
+      if (task) suspendableTokens += itemTokens;
+      else tokens += itemTokens;
     }
-    return { id:`g${index+1}`, assistantId:group.assistantId, targets, items, protected:protectedItems, tokens };
-  }).filter(g=>g.tokens>0);
+    return {
+      id: `g${index+1}`,
+      assistantId: group.assistantId,
+      targets,
+      items,
+      protected: protectedItems,
+      tokens,
+      ...(suspendableTokens > 0 ? { suspendableTokens } : {}),
+    };
+  }).filter(g => g.tokens > 0 || (g.suspendableTokens ?? 0) > 0);
   return { id:randomUUID() as string, ancestor:branch.at(-1)?.id, boundary:branch.findLast(e=>e.type==='compaction')?.id, versions, tasks, candidates, operations:state.recent };
 }
 export type GroupPlan = ReturnType<typeof inspectGroups>;
@@ -86,7 +129,7 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
 export function resultEdits(ids:string[], disclosure:string, name:string) {
   return ids.map((id,i)=>({
     id,
-    content:toolText(i ? `[Folded result ${id}; synopsis/${name}; recall_context(${JSON.stringify({ sources: [id] })})]` : disclosure),
+    content:toolText(i ? `[Folded ${id}; synopsis/${name}]` : disclosure),
   }));
 }
 export function editDrafts(edits: ReturnType<typeof resultEdits>):SessionBoundaryDraft[] {

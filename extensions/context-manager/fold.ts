@@ -75,9 +75,11 @@ export function foldDisclosure(
   modifiedFiles?: readonly string[],
   unverifiedFiles?: readonly string[],
 ): string {
+  const notesCall = `recall_context(${JSON.stringify({ name })})`;
+  const sourceCall = `recall_context(${JSON.stringify({ name, query: "" })})`;
   const recallHint = hasBody
-    ? `Recall: recall_context(name="${name}") for notes, or add query="" for source text.`
-    : `Recall: recall_context(name="${name}", query="") for source text.`;
+    ? `Recall: ${notesCall} for notes (not original output), or ${sourceCall} / recall_context({"sources":["<id>"]}) for originals.`
+    : `Recall: ${sourceCall} or recall_context({"sources":["<id>"]}) for originals.`;
   const lines = [
     `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
     `Agent synopsis (not original output): ${core.trim()}`,
@@ -575,6 +577,22 @@ function replacementMessages(projection: SessionProjection, ids: string[], discl
   return resultEdits(ids, disclosure, name).flatMap(({id,content}) =>
     (visible.get(id) ?? []).map(m=>({...m,content})));
 }
+function activeCapabilities(pi: ExtensionAPI) {
+  try {
+    const active = pi.getActiveTools?.();
+    if (!Array.isArray(active) || !active.length)
+      return { fold: true, manage: true, recall: true };
+    const set = new Set(active);
+    return {
+      fold: set.has("fold_context"),
+      manage: set.has("manage_context"),
+      recall: set.has("recall_context"),
+    };
+  } catch {
+    return { fold: true, manage: true, recall: true };
+  }
+}
+
 export function registerFold(
   pi: ExtensionAPI,
   options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
@@ -660,8 +678,11 @@ export function registerFold(
         const turns = foldableTurns(branch, projection);
         const spans = foldSpans(turns);
         const page = turns.slice(offset, offset + limit);
+        const groupPage = latest.candidates.slice(offset, offset + limit);
+        const totalPaged = Math.max(turns.length, latest.candidates.length);
         const nextOffset =
-          offset + page.length < turns.length ? offset + page.length : null;
+          offset + limit < totalPaged ? offset + limit : null;
+        const capabilities = activeCapabilities(pi);
         return {
           content: toolText(
             JSON.stringify(
@@ -673,10 +694,11 @@ export function registerFold(
                   id,action,owner,scope,taskId,
                   ...(action==="once" ? {reason:"Retained pending verified complete delivery and successful response; unavailable on unverified adapters."} : {}),
                 })),
-                groups: latest.candidates.slice(offset, offset + limit),
+                groups: groupPage,
                 totalGroups: latest.candidates.length,
                 operations: latest.operations.slice(0,10),
-                foldingSupported: true,
+                foldingSupported: capabilities.fold,
+                capabilities,
                 protectedTurns: PROTECTED_TURNS,
                 completedFolds: synopses.filter(s => !s.status || s.status === "applied").length,
                 synopses,
@@ -898,6 +920,13 @@ export function registerFold(
       if (!ctx.isIdle()) {
         ctx.ui.notify(
           "context-manager: agent is busy; run /fold when idle.",
+          "warning",
+        );
+        return;
+      }
+      if (!activeCapabilities(pi).fold) {
+        ctx.ui.notify(
+          "context-manager: fold_context is not active in the current tool set.",
           "warning",
         );
         return;

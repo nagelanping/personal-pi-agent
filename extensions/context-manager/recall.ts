@@ -23,6 +23,7 @@ import {
   address,
   projectionVersions,
   segment,
+  validateImageBlock,
   type Row,
   type Source,
   type Block,
@@ -157,7 +158,7 @@ export function registerRecall(pi: ExtensionAPI): void {
       "Read folded synopses or retrieve original messages, tool outputs, and images across folded or compacted history",
     promptGuidelines: [
       "Treat compaction summaries and folded synopses (`Agent synopsis (not original output)`) as lossy navigation cues, not ground truth: never guess or reconstruct omitted code, exact user wording, schemas, identifiers, or error traces from a summary.",
-      "Before acting on details from folded or compacted turns, call `recall_context` (`name`, `sources`, `query`, or `{ role: \"user\", reverse: true }` for verbatim user requirements) to verify the original record—and re-read files on disk when you need current workspace state rather than a historical quote.",
+      "Distinguish notes from originals: `recall_context({ name })` reads Agent-written notes (not original output); use `recall_context({ name, query: \"\" })`, `recall_context({ sources: [...] })`, or `recall_context({ role: \"user\", reverse: true })` to verify original records when needed (skip redundant recall if the required original is already visible, and re-read files on disk for current workspace state).",
     ],
     parameters: {
       type: "object",
@@ -566,15 +567,8 @@ function recall(
           if (range && b.image)
             throw Error("image does not support text ranges");
           if (showImage && b.image) {
-            if (!vision) throw Error("unsupported image input");
-            if (b.truncated) throw Error("truncated image");
-            if (
-              !b.image.data ||
-              !/^image\/[\w.+-]+$/.test(b.image.mimeType) ||
-              !/^[A-Za-z0-9+/]+={0,2}$/.test(b.image.data) ||
-              b.image.data.length % 4 !== 0
-            )
-              throw Error("missing or truncated image");
+            const imageErr = validateImageBlock(b, vision);
+            if (imageErr) throw Error(imageErr);
           }
           blocks.push(
             range ? { ...b, text: segment(b.text!, src.start, src.end) } : b,

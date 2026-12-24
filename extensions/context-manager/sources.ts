@@ -238,3 +238,22 @@ export function segment(text: string, start = 1, end?: number) {
     throw Error("missing text range");
   return text.slice(from, to);
 }
+
+/** Shared image integrity check for both active recall and post-compaction recovery. */
+export function validateImageBlock(
+  block: Pick<Block, "image" | "truncated">,
+  vision: boolean,
+): string | undefined {
+  if (!block.image) return undefined;
+  if (!vision) return "unsupported image input";
+  if (block.truncated) return "truncated image";
+  const { data, mimeType } = block.image;
+  if (
+    !data ||
+    !/^image\/[\w.+-]+$/.test(mimeType) ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(data) ||
+    data.length % 4 !== 0
+  )
+    return "missing or truncated image";
+  return undefined;
+}

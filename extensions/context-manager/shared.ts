@@ -124,6 +124,55 @@ export interface PendingFold {
 export const isRecord = (v: unknown): v is Payload =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+const TERMINAL_OK_STATUSES = new Set(["completed", "succeeded", "done", "ok"]);
+const UNRESOLVED_STATUSES = new Set([
+  "pending",
+  "running",
+  "unknown",
+  "queued",
+  "partial",
+  "unfinished",
+  "aborted",
+  "cancelled",
+]);
+const FAILED_STATUSES = new Set(["failed", "error"]);
+
+/**
+ * Shared metadata classification for tool results (`details` / `structuredContent`).
+ * Explicit terminal success takes precedence over `background`/`async` launch flags,
+ * while `unknown` is always classified as unresolved.
+ */
+export function isUnresolvedMeta(
+  record: Payload,
+  options: { includeBackground?: boolean; includeFailed?: boolean } = {},
+): boolean {
+  const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+  if (
+    record.pending ||
+    record.running ||
+    record.partial ||
+    record.complete === false ||
+    UNRESOLVED_STATUSES.has(status)
+  )
+    return true;
+  if (
+    options.includeFailed &&
+    (record.success === false ||
+      record.error ||
+      record.isError ||
+      record.ok === false ||
+      FAILED_STATUSES.has(status))
+  )
+    return true;
+  if (
+    options.includeBackground &&
+    !TERMINAL_OK_STATUSES.has(status) &&
+    (record.background || record.async || record.mode === "background")
+  )
+    return true;
+  return false;
+}
+
 export const strings = (x: unknown): string[] =>
   Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : [];
 

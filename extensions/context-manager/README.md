@@ -77,7 +77,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 
 ### 当前请求内的工具组
 
-`context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups` 和最近的工作集操作 `operations`。组内列出结果 ID、逐项工具与参数目标摘要（`items`）、受保护项及原因、可选正文的估计 token 数。分页沿用 `offset`、`limit`。每次查询生成新计划，短 ID 只适用于对应计划。
+`context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups`、当前活跃工具能力（`capabilities` / `foldingSupported`）和最近的工作集操作 `operations`。组内列出结果 ID、逐项工具与语义参数目标摘要（`items`）、受保护项及原因、普通可折叠估计 token 数（`tokens`）及任务独占可挂起 token 数（`suspendableTokens`）。分页沿用 `offset`、`limit`，`nextOffset` 同时覆盖工具组与旧回合。每次查询生成新计划，短 ID 只适用于对应计划。
 
 `fold_context` 可用 `plan`、`targets` 替代旧回合的 `startId`、`endId`。`targets` 接受组 ID 或可选结果 ID，`except` 只排除本次选中的结果。例如：
 
@@ -85,7 +85,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 {"plan":"查询返回的计划 ID","targets":["g1"],"except":["e4"],"name":"paths","core":"已核对入口，保留配置原文供比较。"}
 ```
 
-只缩短已闭合工具组的合格结果，保留全部调用、用户和助手原文、错误、图片及未决项。首个结果标明提要由 Agent 概括，其他结果保留来源索引与 `recall_context` 召回参数。部分折叠时，入队结果列出未选中的条目 ID。`Queued` 和 `opId` 表示已入队，不代表已落盘。`context-manager.workset` 记录来源和指纹，不保存正文。重新读取分支时核对 `applied`、`partial`、`rejected`；遇到部分写入，先按来源召回核查，不自动重试。
+只缩短已闭合工具组的合格结果，保留全部调用、用户和助手原文、错误、图片及未决项。首个结果标明提要由 Agent 概括并给出转义后的 `recall_context` 笔记与原文召回参数，其他结果保留精简来源索引。部分折叠时，入队结果列出未选中的条目 ID。`Queued` 和 `opId` 表示已入队，不代表已落盘。`context-manager.workset` 记录来源和指纹，不保存正文。重新读取分支时核对 `applied`、`partial`、`rejected`；遇到部分写入，先按来源召回核查，不自动重试。
 
 `config.ts` 的 `AUTO_PREVIEW` 仅用于受控验证。启用后，符合阈值和格式的 `find` 路径列表、本机锚点 `grep` 命中可在首次展示前缩短。日志仅接受结构明确的重复成功命中，不推断整个构建成功。`bash`、主动读取和召回不自动预览。关闭后不撤销既有记录。
 
@@ -122,7 +122,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 
 ## 压缩后恢复与容量检查
 
-本地 append 和 native 压缩保存交接清单。[recovery.ts](recovery.ts) 在构造请求时按当前分支核对保护声明、未读结果、未在摘要中提及的历史折叠提要和可见内容，只追加缺失的历史证据与召回提示（证据缺口直接给出待取回的 `sources` 清单）。预览、分页和图片数量提示不会自动展开。未决操作只提供核实提示，不重放旧调用，也不拦截新调用。
+本地 append 和 native 压缩保存交接清单。[recovery.ts](recovery.ts) 在构造请求时按当前分支核对保护声明、未读结果、待核查写入路径（`unverifiedFiles`）、未在摘要中提及的历史折叠提要（按边界匹配，避免前缀碰撞）和可见内容，只追加缺失的历史证据与召回提示（证据缺口直接给出待取回的 `sources` 清单；截断或异常图片记为缺口不注入）。预览、分页和图片数量提示不会自动展开。未决操作只提供核实提示，不重放旧调用，也不拦截新调用。
 
 补回的旧用户原文可能出现在请求末尾，消息先后以分支记录为准。若其后只有一条已压出窗口的短用户消息（纯文本、不超过 160 个码点、未经投影编辑），交接可同时引用这条消息。其他情况下按时序提示核对后续要求，必要时用 `recall_context` 的 `timeline` 视图查看。出现后续消息本身不代表用户改变了要求。
 

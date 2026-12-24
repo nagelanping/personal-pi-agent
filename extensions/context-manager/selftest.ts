@@ -967,9 +967,15 @@ export function runSelftest(): void {
     );
     assert(
       foldDisclosure("noise", "Skipped noisy build.", 4, 500, false).includes(
-        'recall_context(name="noise", query="")',
+        'recall_context({"name":"noise","query":""})',
       ),
       "foldDisclosure adjusts recall hint when body is omitted",
+    );
+    assert(
+      foldDisclosure('review "phase A"', "Checked.", 2, 300, true).includes(
+        'recall_context({"name":"review \\"phase A\\""})',
+      ),
+      "foldDisclosure escapes quotes in synopsis names",
     );
     const withFiles = foldDisclosure(
       "fix",
