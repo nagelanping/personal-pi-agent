@@ -182,3 +182,50 @@ test('status unknown is consistently treated as unresolved in file tracking and 
   const groups = toolGroups(branch, projection, new Set(), new Set());
   assert.equal(groups[0].items[0].reason, 'unresolved');
 });
+
+test('background, cross-meta terminal, failed-unknown write, and error text classify consistently', async () => {
+  const { toolGroups } = await import('../groups.ts');
+  const { classifyToolResult } = await import('../shared.ts');
+
+  // structuredContent background: true is unresolved in file-tracking and protected in groups.
+  const wBg = call('bg1', 'write', { path: 'bg.ts' });
+  const rBg = result(wBg, { structuredContent: { background: true }, content: [{ type: 'text', text: 'started' }] });
+  assert.deepEqual(files([wBg], rBg), { readFiles: [], modifiedFiles: [], unverifiedFiles: ['bg.ts'] });
+  const branchBg: any[] = [
+    { id: 'u', type: 'message', message: { role: 'user', content: 'go' } },
+    { id: 'a', type: 'message', message: { role: 'assistant', stopReason: 'toolUse', content: [wBg] } },
+    { id: 'r', type: 'message', message: rBg },
+  ];
+  const projBg: any = { entries: branchBg.map((sourceEntry) => ({ sourceEntry, messages: [sourceEntry.message] })) };
+  assert.equal(toolGroups(branchBg, projBg, new Set(), new Set())[0].items[0].reason, 'background');
+
+  // Cross-object terminal status resolves background flag.
+  const wDone = call('bg2', 'write', { path: 'done.ts' });
+  const rDone = result(wDone, {
+    details: { background: true },
+    structuredContent: { status: 'completed' },
+    content: [{ type: 'text', text: 'finished' }],
+  });
+  assert.deepEqual(files([wDone], rDone), { readFiles: [], modifiedFiles: ['done.ts'] });
+  assert.equal(classifyToolResult(rDone as any, wDone.arguments), 'confirmed');
+
+  // isError: true + status: unknown preserves path in unverifiedFiles instead of dropping it.
+  const wErrUnk = call('eu1', 'write', { path: 'uncertain.ts' });
+  const rErrUnk = result(wErrUnk, {
+    isError: true,
+    details: { status: 'unknown' },
+    content: [{ type: 'text', text: 'Write outcome unknown' }],
+  });
+  assert.deepEqual(files([wErrUnk], rErrUnk), {
+    readFiles: [],
+    modifiedFiles: [],
+    unverifiedFiles: ['uncertain.ts'],
+  });
+
+  // Argument errors vs genuine uncertain error text.
+  assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'Error: unknown option --timeout' }] }), 'failed');
+  assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'invalid timeout value' }] }), 'failed');
+  assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'operation canceled' }] }), 'unresolved');
+  assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'status: unknown' }] }), 'unresolved');
+  assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: '写入结果未知' }] }), 'unresolved');
+});

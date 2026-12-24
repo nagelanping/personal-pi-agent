@@ -578,9 +578,11 @@ function replacementMessages(projection: SessionProjection, ids: string[], discl
     (visible.get(id) ?? []).map(m=>({...m,content})));
 }
 function activeCapabilities(pi: ExtensionAPI) {
+  if (typeof pi.getActiveTools !== "function")
+    return { fold: true, manage: true, recall: true };
   try {
-    const active = pi.getActiveTools?.();
-    if (!Array.isArray(active) || !active.length)
+    const active = pi.getActiveTools();
+    if (!Array.isArray(active))
       return { fold: true, manage: true, recall: true };
     const set = new Set(active);
     return {

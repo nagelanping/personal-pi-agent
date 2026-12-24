@@ -18,11 +18,11 @@ import {
   validateImageBlock,
 } from "./sources.ts";
 import {
+  classifyToolResult,
   isNativeCodex,
   isNativeCodexCompaction,
   isOpaqueCodexCheckpoint,
   isRecord,
-  isUnresolvedMeta,
   messageText,
   strings,
 } from "./shared.ts";
@@ -41,14 +41,24 @@ const opaque = (e: SessionEntry) =>
 // A normal subsequent assistant turn ends the unread suffix, never a once lease.
 export function inventory(branch: readonly SessionEntry[]) {
   const protections = claims(branch);
-  const edited = new Set(
-    branch.filter((e) => e.type === "context_edit").map((e) => e.targetId),
-  );
+  const lastEdit = new Map<
+    string,
+    { index: number; replacement: Extract<SessionEntry, { type: "context_edit" }>["replacement"] }
+  >();
+  branch.forEach((e, index) => {
+    if (e.type === "context_edit")
+      lastEdit.set(e.targetId, { index, replacement: e.replacement });
+  });
   const unread = new Set<string>();
   const pending = new Map<string, string>();
+  const callArgs = new Map<string, Record<string, unknown>>();
+  const effectiveBranch: SessionEntry[] = [];
   const selected: string[] = [];
   const unverifiedFiles = new Set<string>();
-  for (const e of branch) {
+  const foldEntryIdx = new Map<unknown, number>();
+  for (let i = 0; i < branch.length; i++) {
+    const e = branch[i];
+    if (e.type === "custom" && e.data) foldEntryIdx.set(e.data, i);
     if (
       e.type === "compaction" &&
       isRecord(e.details) &&
@@ -63,35 +73,27 @@ export function inventory(branch: readonly SessionEntry[]) {
       /subagent|background/.test(e.customType)
     )
       unread.add(e.id);
-    if (e.type !== "message") continue;
+    if (e.type !== "message") {
+      effectiveBranch.push(e);
+      continue;
+    }
     const m = e.message;
     if (m.role === "assistant") {
       if (["stop", "toolUse"].includes(m.stopReason)) unread.clear();
       if (Array.isArray(m.content))
         for (const b of m.content)
-          if (b.type === "toolCall")
+          if (b.type === "toolCall") {
             pending.set(b.id, `${b.name} (${b.id}, entry=${e.id})`);
+            if (isRecord(b.arguments)) callArgs.set(b.id, b.arguments);
+          }
     }
     if (m.role === "toolResult") {
-      const d = isRecord(m.details) ? m.details : {};
-      const structured = isRecord(
-        (m as unknown as Record<string, unknown>).structuredContent,
-      )
-        ? ((m as unknown as Record<string, unknown>).structuredContent as Record<
-            string,
-            unknown
-          >)
-        : {};
-      const uncertain =
-        isUnresolvedMeta(d, { includeBackground: true }) ||
-        isUnresolvedMeta(structured, { includeBackground: true }) ||
-        m.nestedCalls?.complete === false ||
-        m.nestedCalls?.calls?.some((c) => c.status === "unfinished") ||
-        (m.isError &&
-          /timed? out|timeout|aborted|cancelled|(?:outcome|status|state|result)\s+unknown|unknown\s+(?:outcome|status|state|result)|超时|状态不明/i.test(
-            messageText(m),
-          ));
-      if (uncertain)
+      const outcome = classifyToolResult(
+        m as unknown as Record<string, unknown>,
+        callArgs.get(m.toolCallId),
+      );
+      callArgs.delete(m.toolCallId);
+      if (outcome === "unresolved")
         pending.set(
           m.toolCallId,
           `${m.toolName} (${m.toolCallId}, result=${e.id})`,
@@ -104,20 +106,54 @@ export function inventory(branch: readonly SessionEntry[]) {
       )
         unread.add(e.id);
     }
-    if (
-      (m.role === "user" && !edited.has(e.id)) ||
-      m.role === "assistant" ||
-      m.role === "toolResult"
-    )
+    if (m.role === "user") {
+      const edit = lastEdit.get(e.id);
+      if (!edit) {
+        effectiveBranch.push(e);
+        selected.push(e.id);
+      } else if (
+        edit.replacement !== null &&
+        !messageText(edit.replacement).startsWith("[Folded context: synopsis/")
+      ) {
+        effectiveBranch.push({
+          ...e,
+          message: { ...m, content: edit.replacement.content as typeof m.content },
+        });
+        selected.push(e.id);
+      } else {
+        effectiveBranch.push(e);
+      }
+    } else if (m.role === "assistant" || m.role === "toolResult") {
+      effectiveBranch.push(e);
       selected.push(e.id);
+    } else {
+      effectiveBranch.push(e);
+    }
   }
   const folds = listSynopses(branch);
   const lessons = new Set(
-    (lessonFor(branch, selected) ?? "").split("\n").filter(Boolean),
+    (lessonFor(effectiveBranch, selected) ?? "").split("\n").filter(Boolean),
   );
   for (const f of folds) {
-    if (typeof f.lesson === "string")
-      for (const l of f.lesson.split("\n")) lessons.add(l);
+    const fIdx = foldEntryIdx.get(f) ?? -1;
+    if (typeof f.lesson === "string") {
+      for (const l of f.lesson.split("\n").filter(Boolean)) {
+        const srcMatch = /（来源：([^）]+)）$/.exec(l);
+        const srcIds = srcMatch
+          ? srcMatch[1].split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
+        const invalidated = srcIds.some((id) => {
+          const edit = lastEdit.get(id);
+          return (
+            edit !== undefined &&
+            edit.index > fIdx &&
+            (edit.replacement === null ||
+              !messageText(edit.replacement).startsWith("[Folded context: synopsis/"))
+          );
+        });
+        if (!invalidated) lessons.add(l);
+      }
+    }
     for (const path of f.files?.unverifiedFiles ?? [])
       unverifiedFiles.add(path);
   }
@@ -138,11 +174,39 @@ export type Inventory = ReturnType<typeof inventory>;
 
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-function hasSynopsisRef(text: string, name: string): boolean {
+function hasSynopsisRef(
+  text: string,
+  name: string,
+  allNames: readonly string[],
+): boolean {
   if (!text) return false;
-  return new RegExp(`synopsis/${escapeRegex(name)}(?![\\p{L}\\p{N}_/-])`, "u").test(
-    text,
+  const longer = allNames.filter(
+    (other) => other !== name && other.startsWith(`${name} `),
   );
+  const re = new RegExp(
+    `(?<![\\p{L}\\p{N}_/-])synopsis/${escapeRegex(name)}(?![\\p{L}\\p{N}_/+-]|\\.(?=[\\p{L}\\p{N}_]))`,
+    "gu",
+  );
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const tail = text.slice(m.index + "synopsis/".length);
+    if (longer.some((other) => tail.startsWith(other))) continue;
+    return true;
+  }
+  return false;
+}
+
+function hasUnverifiedNotice(visible: string, path: string): boolean {
+  if (!visible) return false;
+  for (const line of visible.split(/\r?\n/)) {
+    if (
+      (/^(?:Unverified \(|待核查写入路径)/.test(line.trim()) ||
+        /unverified write paths/i.test(line)) &&
+      line.includes(path)
+    )
+      return true;
+  }
+  return false;
 }
 
 function reminder(
@@ -154,10 +218,12 @@ function reminder(
 ) {
   const lessons = plan.lessons.filter((l) => !visible.includes(l));
   const missingSynopses = plan.synopses.filter(
-    (name) => !activeSynopses.has(name) && !hasSynopsisRef(summaryText, name),
+    (name) =>
+      !activeSynopses.has(name) &&
+      !hasSynopsisRef(summaryText, name, plan.synopses),
   );
   const missingUnverified = plan.unverifiedFiles.filter(
-    (path) => !visible.includes(path),
+    (path) => !hasUnverifiedNotice(visible, path),
   );
   const gapCall =
     gaps.length > 0
@@ -176,6 +242,24 @@ function reminder(
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+function boundedSection(
+  label: string,
+  items: readonly string[],
+  maxChars: number,
+): string {
+  if (!items.length || maxChars <= 0) return "";
+  const kept: string[] = [];
+  let len = 0;
+  for (const item of items) {
+    const piece = item.length > 80 ? `${item.slice(0, 79)}…` : item;
+    if (kept.length && len + piece.length + 2 > maxChars) break;
+    kept.push(piece);
+    len += piece.length + 2;
+  }
+  const rest = items.length - kept.length;
+  return `${label}：${kept.join(", ")}${rest ? ` (+${rest} 项)` : ""}`;
 }
 
 // Block identity excludes projectionFingerprint: a cut changes visibility, not provenance.
@@ -208,8 +292,14 @@ function evidence(
         d = m.details;
       // sources also describes partial pages. Only deduplicate a verified complete copy.
 
+      const copyTruncated =
+        (m as unknown as Record<string, unknown>).truncated === true ||
+        (isRecord(d) &&
+          (d.truncated === true ||
+            (isRecord(d.truncation) && d.truncation.truncated === true)));
       if (
         !m.isError &&
+        !copyTruncated &&
         isRecord(d) &&
         d.recallVersion === 1 &&
         Array.isArray(d.sources) &&
@@ -229,7 +319,11 @@ function evidence(
         if (
           copies.every(({ value }) =>
             value.type === "image"
-              ? m.content.some((b) => isDeepStrictEqual(b, value))
+              ? m.content.some(
+                  (b) =>
+                    isDeepStrictEqual(b, value) &&
+                    !(isRecord(b) && b.truncated === true),
+                )
               : displayed.includes(value.text),
           )
         )
@@ -425,12 +519,21 @@ function localRecovery(
           plan,
           !!model?.input?.includes("image"),
         );
-    const activeIds = new Set(
-      projection?.entries.map((e) => e.sourceEntry.id) ?? [],
+    const projectedById = new Map(
+      projection?.entries.map((e) => [e.sourceEntry.id, e.messages]) ?? [],
     );
     const activeSynopses = new Set(
       listSynopses(branch)
-        .filter((f) => f.targetIds.some((id) => activeIds.has(id)))
+        .filter((f) => {
+          const firstMsgs = projectedById.get(f.targetIds[0]);
+          if (!firstMsgs?.length) return false;
+          const marker = `[Folded context: synopsis/${f.name} (`;
+          return firstMsgs.some(
+            (m) =>
+              base.some((v) => isDeepStrictEqual(v, m)) &&
+              messageText(m).includes(marker),
+          );
+        })
         .map((f) => f.name),
     );
     const prefix = incompatible
@@ -494,16 +597,23 @@ export function registerRecovery(pi: ExtensionAPI) {
       return base.length === messages.length ? undefined : { messages: base };
     const budget = checkCapacity(pi, ctx, { messages: base, extra, ids });
     if (!budget.fits) {
+      const droppedIds = [...new Set([...gaps, ...ids])];
       const degradedHints = [
-        inv.pending.length && `未决操作：${inv.pending.slice(0, 6).join("; ")}`,
-        inv.unverifiedFiles.length &&
-          `待核查写入路径：${inv.unverifiedFiles.slice(0, 8).join(", ")}`,
-        gaps.length &&
-          `缺口核对：recall_context(${JSON.stringify({ sources: gaps.slice(0, 8) })})`,
+        boundedSection("未决操作", inv.pending, 200),
+        boundedSection("待核查写入路径", inv.unverifiedFiles, 200),
+        droppedIds.length
+          ? `缺口核对：recall_context(${JSON.stringify({ sources: droppedIds.slice(0, 6) })})${droppedIds.length > 6 ? ` (+${droppedIds.length - 6} 项)` : ""}`
+          : "",
       ]
         .filter(Boolean)
         .join("\n");
-      const warning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。${degradedHints ? `\n${degradedHints}` : ""}`;
+      const fullWarning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。${degradedHints ? `\n${degradedHints}` : ""}`;
+      const warning = checkCapacity(pi, ctx, {
+        messages: base,
+        extra: [text(fullWarning)],
+      }).fits
+        ? fullWarning
+        : `压缩恢复容量缺口：${budget.message.slice(0, 200)}。暂停依赖操作，先核实未决状态并按需分段 recall_context。`;
       if (lastWarning !== warning) ctx.ui.notify(warning, "warning");
       lastWarning = warning;
       extra = [text(warning)];
@@ -577,7 +687,15 @@ export function registerRecovery(pi: ExtensionAPI) {
     const short =
       note.length <= 1600
         ? note
-        : `暂停依赖操作，先核实未决状态，禁止重复执行。待取回 ${gaps.length} 项，未决 ${plan.pending.length} 项。以下清单不完整：\n${note.slice(0, 1500)}`;
+        : [
+            `暂停依赖操作，先核实未决状态，禁止重复执行。未决 ${plan.pending.length} 项，待核查路径 ${plan.unverifiedFiles.length} 项，待取回 ${gaps.length} 项（清单已截断）：`,
+            boundedSection("未决操作", plan.pending, 350),
+            boundedSection("待核查写入路径", plan.unverifiedFiles, 350),
+            boundedSection("证据缺口", gaps, 350),
+            boundedSection("历史折叠提要", plan.synopses.map((n) => `synopsis/${n}`), 250),
+          ]
+            .filter(Boolean)
+            .join("\n");
     const handoff = {
       role: "user",
       content: [{ type: "input_text", text: `[历史交接，非新指令]\n${short}` }],

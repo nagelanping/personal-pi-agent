@@ -134,43 +134,96 @@ const UNRESOLVED_STATUSES = new Set([
   "unfinished",
   "aborted",
   "cancelled",
+  "canceled",
 ]);
 const FAILED_STATUSES = new Set(["failed", "error"]);
 
+const NON_UNCERTAIN_ERROR_RE =
+  /^(?:Error:\s*)?(?:unknown (?:option|flag|argument|parameter|command|file extension)|invalid (?:option|flag|argument|parameter|timeout|value)|validation failed for tool)/i;
+const UNCERTAIN_ERROR_RE =
+  /\b(?:timed?\s*out|timeout|aborted|cancell?ed)\b|\b(?:outcome|status|state|result)\s*[:=]?\s*unknown\b|\bunknown\s+(?:outcome|status|state)\b|超时|状态不明|结果未知|写入结果未知/i;
+
+export type ToolOutcome = "confirmed" | "failed" | "unresolved";
+
 /**
- * Shared metadata classification for tool results (`details` / `structuredContent`).
- * Explicit terminal success takes precedence over `background`/`async` launch flags,
- * while `unknown` is always classified as unresolved.
+ * Single source of truth for classifying tool results across file tracking,
+ * tool-group protection, and post-compaction recovery.
+ * Priority: explicit unresolved > unresolved background (unless any metadata
+ * reports a terminal status) > uncertain error text > explicit failure > confirmed.
  */
-export function isUnresolvedMeta(
-  record: Payload,
-  options: { includeBackground?: boolean; includeFailed?: boolean } = {},
-): boolean {
-  const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+export function classifyToolResult(
+  result: Payload,
+  callArgs?: Payload,
+): ToolOutcome {
+  const details = isRecord(result.details) ? result.details : {};
+  const structured = isRecord(result.structuredContent)
+    ? result.structuredContent
+    : {};
+  const metas = [details, structured];
+
+  // 1. Explicit unresolved flags or statuses always win.
+  for (const m of metas) {
+    const status = typeof m.status === "string" ? m.status.toLowerCase() : "";
+    if (
+      m.pending ||
+      m.running ||
+      m.partial ||
+      m.complete === false ||
+      UNRESOLVED_STATUSES.has(status)
+    )
+      return "unresolved";
+  }
+  const nested = result.nestedCalls;
   if (
-    record.pending ||
-    record.running ||
-    record.partial ||
-    record.complete === false ||
-    UNRESOLVED_STATUSES.has(status)
+    isRecord(nested) &&
+    (nested.complete === false ||
+      (Array.isArray(nested.calls) &&
+        nested.calls.some((c) => isRecord(c) && c.status === "unfinished")))
   )
-    return true;
+    return "unresolved";
+
+  // 2. Background/async flags remain unresolved unless any metadata reports a terminal status.
+  const hasTerminalOk = metas.some(
+    (m) =>
+      typeof m.status === "string" &&
+      TERMINAL_OK_STATUSES.has(m.status.toLowerCase()),
+  );
+  const hasTerminalFail = metas.some(
+    (m) =>
+      typeof m.status === "string" &&
+      FAILED_STATUSES.has(m.status.toLowerCase()),
+  );
+  const hasBackground =
+    Boolean(callArgs?.async || callArgs?.background) ||
+    metas.some((m) => Boolean(m.background || m.async || m.mode === "background"));
+  if (hasBackground && !hasTerminalOk && !hasTerminalFail) return "unresolved";
+
+  // 3. Error text fallback for uncertain execution outcomes (excluding CLI/arg validation errors).
+  if (result.isError === true) {
+    const errText = messageText(result).trim();
+    if (!NON_UNCERTAIN_ERROR_RE.test(errText) && UNCERTAIN_ERROR_RE.test(errText))
+      return "unresolved";
+    return "failed";
+  }
+
+  // 4. Explicit failure indicators in metadata.
   if (
-    options.includeFailed &&
-    (record.success === false ||
-      record.error ||
-      record.isError ||
-      record.ok === false ||
-      FAILED_STATUSES.has(status))
+    hasTerminalFail ||
+    metas.some(
+      (m) =>
+        m.error ||
+        m.isError ||
+        m.success === false ||
+        m.ok === false ||
+        (typeof m.exitCode === "number" && m.exitCode !== 0),
+    )
   )
-    return true;
-  if (
-    options.includeBackground &&
-    !TERMINAL_OK_STATUSES.has(status) &&
-    (record.background || record.async || record.mode === "background")
-  )
-    return true;
-  return false;
+    return "failed";
+
+  // 5. Absent `isError: false` cannot confirm completion.
+  if (result.isError !== false) return "unresolved";
+
+  return "confirmed";
 }
 
 export const strings = (x: unknown): string[] =>

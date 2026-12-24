@@ -532,3 +532,57 @@ test("recovery avoids synopsis prefix collision, filters deleted corrections wit
   assert.match(wire, /待核查写入路径.*config\.ts/);
   assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
 });
+
+test("recovery handles replaced corrections, post-fold revocations, unverified substring non-suppression, and strict synopsis boundaries", async () => {
+  const h = await host();
+  h.branch.length = 0;
+  // User correction replaced via context_edit -> effective replacement should survive.
+  h.msg("u-rep", { role: "user", content: "更正：允许发布。" });
+  h.add("edit-rep", { type: "context_edit", targetId: "u-rep", replacement: { content: "更正：禁止发布。" } });
+  // Folded user correction subsequently deleted by external context_edit -> fold lesson invalidated.
+  h.msg("u-fold", { role: "user", content: "更正：开放写权限。" });
+  h.add("fold-rev", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "fr1",
+      name: "auth",
+      core: "folded auth",
+      body: "",
+      lesson: "开放写权限。（来源：u-fold）",
+      targetIds: ["u-fold"],
+      turnCount: 1,
+      tokens: 100,
+    },
+  });
+  h.add("fold-rev2", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "fr2",
+      name: "auth phase2",
+      core: "phase 2",
+      body: "",
+      targetIds: ["u-fold"],
+      turnCount: 1,
+      tokens: 100,
+    },
+  });
+  h.add("revoke-after-fold", { type: "context_edit", targetId: "u-fold", replacement: null });
+  h.add("cut", {
+    type: "compaction",
+    summary: "## Goal\nChecked notsynopsis/auth, synopsis/auth.v2, synopsis/auth phase2, and read src/config.ts.bak.",
+    tokensBefore: 100,
+    firstKeptEntryId: "cut",
+    details: { unverifiedFiles: ["config.ts"] },
+  });
+  h.msg("u-next", { role: "user", content: "继续检查 config.ts" });
+  const wire = JSON.stringify(convertToLlm(await h.request()));
+  assert.match(wire, /禁止发布/);
+  assert.doesNotMatch(wire, /允许发布/);
+  assert.doesNotMatch(wire, /开放写权限/);
+  assert.match(wire, /待核查写入路径.*config\.ts/);
+  assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
+});

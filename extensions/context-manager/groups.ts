@@ -1,7 +1,7 @@
 import type { SessionEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import { activeBoundaryIndex } from "./fold.ts";
-import { isRecord, isUnresolvedMeta, type Payload } from "./shared.ts";
+import { classifyToolResult, isRecord, type Payload } from "./shared.ts";
 
 export interface ToolGroup {
   assistantId: string;
@@ -17,24 +17,26 @@ function protection(call: Payload, result: Payload, retiring: boolean): string |
   if (!Array.isArray(result.content) || !result.content.length) return "missing content";
   if (result.content.some(b => !isRecord(b) || b.type !== "text")) return "image or unsupported content";
   const args = isRecord(call.arguments) ? call.arguments : {};
-  const d = isRecord(result.details) ? result.details : {};
-  const structured = isRecord(result.structuredContent)
-    ? result.structuredContent
-    : {};
-  const status = typeof d.status === "string" ? d.status.toLowerCase() : "";
-  const terminalOk = ["completed", "succeeded", "done", "ok"].includes(status);
-  if (
-    !terminalOk &&
-    (args.async || args.background || d.async || d.background || d.mode === "background")
-  )
-    return "background";
-  if (d.error || d.success === false || d.isError || (typeof d.exitCode === "number" && d.exitCode !== 0))
-    return "error";
-  if (
-    isUnresolvedMeta(d, { includeFailed: true }) ||
-    isUnresolvedMeta(structured, { includeFailed: true })
-  )
+  const outcome = classifyToolResult(result, args);
+  if (outcome === "failed") return "error";
+  if (outcome === "unresolved") {
+    const d = isRecord(result.details) ? result.details : {};
+    const structured = isRecord(result.structuredContent)
+      ? result.structuredContent
+      : {};
+    if (
+      args.async ||
+      args.background ||
+      d.async ||
+      d.background ||
+      d.mode === "background" ||
+      structured.async ||
+      structured.background ||
+      structured.mode === "background"
+    )
+      return "background";
     return "unresolved";
+  }
   const nested = result.nestedCalls;
   if (nested && (!isRecord(nested) || !nested.complete || !Array.isArray(nested.calls) ||
       nested.calls.some(c => !c || c.status !== "ok" || management.has(c.name) || c.arguments?.async || c.arguments?.background)))

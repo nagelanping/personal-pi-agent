@@ -1,7 +1,7 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
+  classifyToolResult,
   isRecord,
-  isUnresolvedMeta,
   mergeFiles,
   messageText,
   type Files,
@@ -112,16 +112,17 @@ export function collectFoldFiles(
     const structured = isRecord(result?.structuredContent)
       ? result.structuredContent
       : {};
-    const unresolved = [details, structured].some((d) =>
-      isUnresolvedMeta(d, { includeFailed: true }),
-    );
-    const ok = !unresolved && (status === "ok" || result?.isError === false);
-    const failed =
-      status === "error" || result?.isError === true || structured.ok === false;
+    const outcome = result
+      ? classifyToolResult(result, args)
+      : status === "ok"
+        ? "confirmed"
+        : status === "error"
+          ? "failed"
+          : "unresolved";
     if (name === "apply_patch") {
       patchFiles(
         args.input,
-        failed || unresolved,
+        outcome !== "confirmed",
         details,
         result ? messageText(result) : (pathOf(call.error) ?? ""),
         modified,
@@ -130,7 +131,7 @@ export function collectFoldFiles(
       return;
     }
     if (
-      failed ||
+      outcome === "failed" ||
       (!anchors.has(name) &&
         name !== "write" &&
         name !== "edit" &&
@@ -150,7 +151,7 @@ export function collectFoldFiles(
       ? anchorPaths(details, messageText(result))
       : new Set<string>();
     if (!paths.size && path) paths.add(path);
-    const target = !ok ? pending : name === "read" ? read : modified;
+    const target = outcome !== "confirmed" ? pending : name === "read" ? read : modified;
     for (const file of paths) target.add(file);
   }
   // Parallel calls are separate toolCall blocks. Nested calls instead carry their own status, never a result body.

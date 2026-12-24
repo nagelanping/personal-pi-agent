@@ -310,7 +310,7 @@ test('T1: uncertain write stays separate from agent notes in the projected resul
   assert.doesNotMatch(projection,/Modified:/);
 });
 
-test('group items expose tool and target cues, and secondary folded stubs include direct recall calls', async () => {
+test('group items expose tool and target cues, and secondary folded stubs keep compact source index', async () => {
   const h = host(false);
   const c1 = call('r1', 'read', { path: 'src/alpha.ts' });
   const c2 = call('r2', 'grep', { pattern: 'needle' });
