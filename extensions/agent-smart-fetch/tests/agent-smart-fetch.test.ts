@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ReadableStream as NodeReadableStream } from "node:stream/web";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const PI_HOST_ROOT = resolve(
@@ -25,7 +25,16 @@ const EXT_DIR = fileURLToPath(new URL("..", import.meta.url));
 const EXT_ENTRY = join(EXT_DIR, "src/index.ts");
 const EXT_NODE_MODULES = join(EXT_DIR, "node_modules");
 
-function createExtensionJiti(createJiti: (base: string, opts: Record<string, unknown>) => { import(id: string): Promise<Record<string, unknown>> }) {
+function tempDirectory(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-fetch-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  return dir;
+}
+
+async function createExtensionJiti() {
+  const { createJiti } = await import(
+    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
+  );
   const hostRequire = createRequire(join(PI_AGENT_PKG, "package.json"));
   const aliases = {
     "@earendil-works/pi-coding-agent": join(PI_AGENT_PKG, "dist/index.js"),
@@ -35,16 +44,38 @@ function createExtensionJiti(createJiti: (base: string, opts: Record<string, unk
   return createJiti(import.meta.url, { moduleCache: false, alias: aliases });
 }
 
-test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch cleanly", async () => {
-  const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-fetch-load-"));
+async function loadCore() {
+  const jiti = await createExtensionJiti();
+  return await jiti.import(join(EXT_DIR, "src/core/index.ts")) as typeof import("../src/core/index");
+}
+
+async function offlineHtml(core: typeof import("../src/core/index"), html: string, calls?: string[]) {
+  const jiti = await createExtensionJiti();
+  const deps = await jiti.import(join(EXT_DIR, "src/core/dependencies.ts")) as typeof import("../src/core/dependencies");
+  const { defuddle, getProfiles } = await deps.loadRuntimeDependencies();
+  return core.createDefuddleFetch({
+    defuddle, getProfiles,
+    fetch: async (url) => {
+      calls?.push(url);
+      return htmlResponse(url, html);
+    },
+  });
+}
+
+function forbidNetwork(t: TestContext) {
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("network forbidden");
+  });
+  t.after(() => assert.equal(fetch.mock.callCount(), 0, "unexpected network request"));
+}
+
+test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch cleanly", async (t) => {
+  const temp = tempDirectory(t);
   const previousDir = process.env.PI_CODING_AGENT_DIR;
-  const previousFetch = globalThis.fetch;
 
   try {
     process.env.PI_CODING_AGENT_DIR = temp;
-    globalThis.fetch = () => {
-      throw new Error("network forbidden");
-    };
+    forbidNetwork(t);
 
     const { loadExtensions, discoverAndLoadExtensions } = await import(
       pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/loader.js")).href
@@ -133,9 +164,9 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
     assert.equal(cancelledFetch.isError, true);
     assert.match(cancelledFetch.content[0]?.text ?? "", /Fetch cancelled/);
 
-    const smartBatchFetch = ext.tools.get("smart_batch_fetch")?.definition;
-    assert.ok(smartBatchFetch);
-    const cancelledBatch = await smartBatchFetch.execute(
+    const smartBatch = ext.tools.get("smart_batch_fetch")?.definition;
+    assert.ok(smartBatch);
+    const cancelledBatch = await smartBatch.execute(
       "cancel-batch", { requests: [{ url: "ftp://example.invalid/" }] },
       cancelledSignal, undefined, { cwd: temp },
     );
@@ -181,6 +212,7 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
       .join("\n");
     assert.match(collapsedText, /Title: Sample Title/);
     assert.match(collapsedText, /more lines/);
+    assert.doesNotMatch(collapsedText, /Line 12/);
     const expandedText = smartFetch
       .renderResult(sampleRenderResult, { expanded: true, isPartial: false }, stubTheme)
       .render(80)
@@ -188,8 +220,6 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
     assert.match(expandedText, /Line 12/);
 
     // 4. Verify smart_batch_fetch tool schema & renderer
-    const smartBatch = ext.tools.get("smart_batch_fetch")?.definition;
-    assert.ok(smartBatch);
     assert.equal(typeof smartBatch.execute, "function");
     assert.equal(typeof smartBatch.renderCall, "function");
     assert.equal(typeof smartBatch.renderResult, "function");
@@ -209,10 +239,8 @@ test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch c
     assert.equal(failedBatch.isError, true);
     assert.match(failedBatch.content[0]?.text ?? "", /> Failed: 1/);
   } finally {
-    globalThis.fetch = previousFetch;
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousDir;
-    rmSync(temp, { recursive: true, force: true });
   }
 });
 
@@ -303,34 +331,9 @@ test("runtime dependencies resolve exclusively from extensions/agent-smart-fetch
   assert.ok(runtimeDeps.getProfiles().some((p) => p.startsWith("chrome_")));
 });
 
-test("offline HTML extraction, formatting, batch execution, and settings resolution work", async () => {
-  const { createJiti } = await import(
-    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
-  );
-  const jiti = createExtensionJiti(createJiti);
-
-  const core = (await jiti.import(join(EXT_DIR, "src/core/index.ts"))) as {
-    createDefuddleFetch: (deps: Record<string, unknown>) => (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    buildFetchResponseText: (res: Record<string, unknown>, opts?: { verbose?: boolean }) => string;
-    buildBatchFetchResponseText: (res: Record<string, unknown>, opts?: { verbose?: boolean }) => string;
-    executeBatchFetchToolCall: (params: Record<string, unknown>, defaults: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    resolveFetchToolDefaults: (cfg?: Record<string, unknown>) => Record<string, unknown>;
-    markdownToText: (md: string) => string;
-    truncateContent: (content: string, maxChars: number) => string;
-    isError: (res: Record<string, unknown>) => boolean;
-  };
-  const settingsMod = (await jiti.import(join(EXT_DIR, "src/settings.ts"))) as {
-    resolvePiSmartFetchSettings: (globalCfg: unknown, projectCfg: unknown) => Record<string, unknown>;
-  };
-  const depsMod = (await jiti.import(join(EXT_DIR, "src/core/dependencies.ts"))) as {
-    loadRuntimeDependencies: () => Promise<{
-      defuddle: unknown;
-      getProfiles: () => string[];
-    }>;
-  };
-
-  const { defuddle: Defuddle, getProfiles } = await depsMod.loadRuntimeDependencies();
-
+test("offline article formats and mixed batch output", async (t) => {
+  forbidNetwork(t);
+  const core = await loadCore();
   const sampleHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -353,38 +356,20 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
 </body>
 </html>`;
 
-  const mockResponse = () => ({
-    ok: true,
-    status: 200,
-    statusText: "OK",
-    url: "https://example.com/articles/offline-test",
-    headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
-    body: null,
-    text: async () => sampleHtml,
-    arrayBuffer: async () => new TextEncoder().encode(sampleHtml).buffer,
-    readable: () => {
-      throw new Error("not used for text/html");
-    },
-  });
-
-  const offlineFetch = core.createDefuddleFetch({
-    fetch: async () => mockResponse(),
-    defuddle: Defuddle,
-    getProfiles,
-  });
+  const offlineFetch = await offlineHtml(core, sampleHtml);
 
   // Markdown extraction
   const mdResult = await offlineFetch({
     url: "https://example.com/articles/offline-test",
     format: "markdown",
   });
-  assert.equal(core.isError(mdResult), false);
+  if (core.isError(mdResult)) assert.fail(mdResult.error);
   assert.equal(mdResult.kind, "content");
   assert.equal(mdResult.title, "Local Offline Extraction Article");
   assert.equal(mdResult.author, "Ada Lovelace");
-  assert.ok((mdResult.wordCount as number) > 20);
-  assert.match(mdResult.content as string, /Smart fetch extracts readable content/);
-  assert.match(mdResult.content as string, /export const answer = 42;/);
+  assert.ok(mdResult.wordCount > 20);
+  assert.match(mdResult.content, /Smart fetch extracts readable content/);
+  assert.match(mdResult.content, /export const answer = 42;/);
 
   const formattedVerbose = core.buildFetchResponseText(mdResult, { verbose: true });
   assert.match(formattedVerbose, /^> URL: https:\/\/example\.com\/articles\/offline-test/m);
@@ -397,31 +382,32 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
     url: "https://example.com/articles/offline-test",
     format: "html",
   });
-  assert.equal(core.isError(htmlResult), false);
-  assert.match(htmlResult.content as string, /<p>.*Smart fetch extracts readable content/s);
+  if (core.isError(htmlResult)) assert.fail(htmlResult.error);
+  assert.match(htmlResult.content, /<p>.*Smart fetch extracts readable content/s);
 
   // Plain text extraction
   const textResult = await offlineFetch({
     url: "https://example.com/articles/offline-test",
     format: "text",
   });
-  assert.equal(core.isError(textResult), false);
-  assert.match(textResult.content as string, /structured formatting/);
-  assert.doesNotMatch(textResult.content as string, /\*\*structured formatting\*\*/);
+  if (core.isError(textResult)) assert.fail(textResult.error);
+  assert.match(textResult.content, /structured formatting/);
+  assert.doesNotMatch(textResult.content, /\*\*structured formatting\*\*/);
 
   // Raw format
   const rawResult = await offlineFetch({
     url: "https://example.com/articles/offline-test",
     format: "raw",
   });
-  assert.equal(core.isError(rawResult), false);
+  if (core.isError(rawResult)) assert.fail(rawResult.error);
   assert.equal(rawResult.content, sampleHtml);
   const limitedRaw = await offlineFetch({
     url: "https://example.com/articles/offline-test",
     format: "raw",
     maxChars: 16,
   });
-  assert.equal(limitedRaw.content, core.truncateContent(sampleHtml, 16));
+  assert.ok("content" in limitedRaw);
+  assert.equal(limitedRaw.content, "<!DOCTYPE html>\n\n\n[... truncated]");
 
   // Formatting helpers
   assert.equal(
@@ -460,44 +446,27 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
   assert.match(batchText, /> Requests: 2/);
   assert.match(batchText, /> Succeeded: 1/);
   assert.match(batchText, /> Failed: 1/);
-
-  // Settings resolution (project overrides global + legacy webFetch alias)
-  const resolvedSettings = settingsMod.resolvePiSmartFetchSettings(
-    {
-      webFetchVerboseByDefault: true,
-      smartFetchDefaultMaxChars: 40000,
-      smartFetchDefaultOs: "windows",
-    },
-    {
-      smartFetchDefaultMaxChars: 12000,
-      smartFetchDefaultOs: "linux",
-    },
-  );
-  assert.equal(resolvedSettings.verboseByDefault, true);
-  assert.equal(resolvedSettings.maxChars, 12000);
-  assert.equal(resolvedSettings.os, "linux");
+  assert.deepEqual(batchResult.items.map(item => item.status), ["done", "error"]);
+  assert.match(batchText, /Local Offline Extraction Article/);
+  assert.match(batchText, /HTTP 404/);
 });
 
-test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
-  const { createJiti } = await import(
-    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
-  );
-  const { loadPiSmartFetchSettings, resolvePiSmartFetchSettings } = (await createExtensionJiti(createJiti).import(
-    join(EXT_DIR, "src/settings.ts"),
-  )) as typeof import("../src/settings");
-  const agentDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-settings-"));
-  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+test("BOM settings honor project overrides, legacy keys and home paths", async (t) => {
+  const jiti = await createExtensionJiti();
+  const { loadPiSmartFetchSettings, resolvePiSmartFetchSettings } =
+    await jiti.import(join(EXT_DIR, "src/settings.ts")) as typeof import("../src/settings");
+  const agentDir = tempDirectory(t);
   const projectDir = join(agentDir, "project");
   const projectSettingsDir = join(projectDir, ".pi");
   mkdirSync(projectSettingsDir, { recursive: true });
 
   writeFileSync(
     join(agentDir, "settings.json"),
-    `\uFEFF${JSON.stringify({ smartFetchVerboseByDefault: true, smartFetchDefaultMaxChars: 40000 })}`,
+    `\uFEFF${JSON.stringify({ webFetchVerboseByDefault: true, smartFetchDefaultMaxChars: 40000, smartFetchDefaultOs: "windows" })}`,
   );
   writeFileSync(
     join(projectSettingsDir, "settings.json"),
-    `\uFEFF${JSON.stringify({ smartFetchDefaultMaxChars: 12000 })}`,
+    `\uFEFF${JSON.stringify({ smartFetchDefaultMaxChars: 12000, smartFetchDefaultOs: "linux" })}`,
   );
 
   const settings = await loadPiSmartFetchSettings(projectDir, agentDir);
@@ -506,6 +475,7 @@ test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
     join(homedir(), "cache", "downloads"),
   );
   assert.equal(settings.verboseByDefault, true);
+  assert.equal(settings.os, "linux");
   assert.equal(settings.maxChars, 12000);
   assert.equal(
     resolvePiSmartFetchSettings(
@@ -516,31 +486,31 @@ test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
   );
 });
 
+function withUrl(response: Response, url: string) {
+  Object.defineProperty(response, "url", { value: url });
+  return Object.assign(response, { readable: () => assert.fail("Unexpected Node stream read") });
+}
+
 test("attachment downloads preserve existing files and remove interrupted downloads", async (t) => {
-  const { createJiti } = await import(
-    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
-  );
-  const jiti = createExtensionJiti(createJiti);
-  const { createDefuddleFetch } = (await jiti.import(join(EXT_DIR, "src/core/extract.ts"))) as {
-    createDefuddleFetch: (deps: Record<string, unknown>) =>
-      (opts: { url: string; tempDir: string }) => Promise<Record<string, unknown>>;
-  };
-  const tempDir = mkdtempSync(join(tmpdir(), "pi-ext-review-fetch-download-"));
-  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const { createDefuddleFetch } = await loadCore();
+  const tempDir = tempDirectory(t);
   const existingPath = join(tempDir, "report.pdf");
   writeFileSync(existingPath, "previous report");
 
   const url = "https://example.invalid/report.pdf";
   const bytes = new TextEncoder().encode("current report");
   const makeFetch = (response: Response) => createDefuddleFetch({
-    fetch: async () => Object.defineProperty(response, "url", { value: url }),
+    fetch: async () => withUrl(response, url),
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
   });
   const options = { url, tempDir };
   const headers = { "content-type": "application/pdf" };
   const response = new Response(bytes, { headers });
   const result = await makeFetch(response)(options);
   const newPath = join(tempDir, "report-1.pdf");
-  assert.equal(result.kind, "file", String(result.error ?? ""));
+  if ("error" in result) assert.fail(result.error);
+  assert.equal(result.kind, "file");
   assert.equal(result.filePath, newPath);
   assert.equal(result.fileSize, bytes.byteLength);
   if (process.platform !== "win32") {
@@ -554,8 +524,12 @@ test("attachment downloads preserve existing files and remove interrupted downlo
       controller.error(Object.assign(new Error("source failed"), { code: "EEXIST" }));
     },
   });
+  const reads = t.mock.method(sourceFailure, Symbol.asyncIterator);
   const sourceResult = await makeFetch(new Response(sourceFailure, { headers }))(options);
-  assert.match(String(sourceResult.error), /source failed/);
+  assert.ok("error" in sourceResult);
+  assert.equal(sourceResult.code, "download_error");
+  assert.match(sourceResult.error, /source failed/);
+  assert.equal(reads.mock.callCount(), 1, "body EEXIST must not retry the download");
 
   const interrupted = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -566,6 +540,7 @@ test("attachment downloads preserve existing files and remove interrupted downlo
     },
   });
   const failed = await makeFetch(new Response(interrupted, { headers }))(options);
+  assert.ok("error" in failed);
   assert.equal(failed.code, "download_error");
   assert.match(String(failed.error), /download interrupted/);
   assert.equal(interrupted.locked, false);
@@ -581,6 +556,7 @@ test("attachment downloads preserve existing files and remove interrupted downlo
     url,
     tempDir: existingPath,
   });
+  assert.ok("error" in notSaved);
   assert.equal(notSaved.code, "download_error");
   assert.equal(unsavedCancelled, true);
 
@@ -591,27 +567,22 @@ test("attachment downloads preserve existing files and remove interrupted downlo
     },
   });
   const missing = await makeFetch(new Response(unread, { status: 404 }))(options);
+  assert.ok("error" in missing);
   assert.equal(missing.code, "http_error");
   assert.equal(missing.statusCode, 404);
   assert.equal(cancelled, true);
 });
 
 test("attachment downloads rename Windows device names and preserve ordinary names", async (t) => {
-  const { createJiti } = await import(
-    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
-  );
-  const { createDefuddleFetch } = (await createExtensionJiti(createJiti).import(
-    join(EXT_DIR, "src/core/extract.ts"),
-  )) as typeof import("../src/core/extract");
-  const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-filenames-"));
-  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const { createDefuddleFetch } = await loadCore();
+  const tempDir = tempDirectory(t);
 
   async function checkDownload(url: string, expectedName: string, filename?: string, disposition?: string) {
     const headers = new Headers({ "content-type": "application/pdf" });
     if (filename) headers.set("content-disposition", `attachment; filename="${filename}"`);
     if (disposition) headers.set("content-disposition", disposition);
     const fetch = createDefuddleFetch({
-      fetch: async () => Object.defineProperty(new Response("report", { headers }), "url", { value: url }),
+      fetch: async () => withUrl(new Response("report", { headers }), url),
       defuddle: async () => {
         throw new Error("PDF should download without extraction");
       },
@@ -628,9 +599,8 @@ test("attachment downloads rename Windows device names and preserve ordinary nam
   const reportUrl = "https://example.invalid/report.pdf";
   if (process.platform !== "win32") {
     await checkDownload(reportUrl, "CON.2026.pdf", "CON.2026.pdf");
+    t.mock.property(process, "platform", "win32");
   }
-
-  t.mock.property(process, "platform", "win32");
   await checkDownload(reportUrl, "_CON.2026.pdf", "CON.2026.pdf");
   await checkDownload(
     reportUrl, "_COM2.notes.pdf", undefined,
@@ -654,16 +624,8 @@ test("attachment downloads rename Windows device names and preserve ordinary nam
   );
 });
 
-async function loadCancellationTestCore() {
-  const { createJiti } = await import(
-    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
-  );
-  return await createExtensionJiti(createJiti).import(join(EXT_DIR, "src/core/index.ts")) as
-    typeof import("../src/core/index");
-}
-
 test("pre-cancellation prevents request dispatch; in-flight dispatch receives the signal", { timeout: 5000 }, async () => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const { createDefuddleFetch } = await loadCore();
   const controller = new AbortController();
   const started = Promise.withResolvers<void>();
   let requests = 0;
@@ -695,6 +657,21 @@ test("pre-cancellation prevents request dispatch; in-flight dispatch receives th
   assert.equal(requests, 1);
 });
 
+async function streamFetch(body: NodeReadableStream<Uint8Array>, contentType: string) {
+  const { createDefuddleFetch } = await loadCore();
+  return createDefuddleFetch({
+    fetch: async (url) => ({
+      ok: true, status: 200, statusText: "OK", url, body,
+      headers: new Headers({ "content-type": contentType }),
+      text: async () => assert.fail("Unexpected text read"),
+      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
+      readable: () => assert.fail("Unexpected Node stream read"),
+    }),
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
+  });
+}
+
 function stalledBody(firstChunk?: Uint8Array) {
   const reading = Promise.withResolvers<void>();
   const cancellations: unknown[] = [];
@@ -715,21 +692,9 @@ function stalledBody(firstChunk?: Uint8Array) {
 }
 
 test("cancellation stops text body reads after headers", { timeout: 5000 }, async () => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
   const controller = new AbortController();
   const stream = stalledBody(new TextEncoder().encode("unfinished"));
-  const fetch = createDefuddleFetch({
-    fetch: async (url) => ({
-      ok: true, status: 200, statusText: "OK", url,
-      headers: new Headers({ "content-type": "text/plain" }),
-      body: stream.body,
-      text: async () => assert.fail("Expected a cancellable stream read"),
-      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
-      readable: () => assert.fail("Unexpected Node stream read"),
-    }),
-    defuddle: async () => assert.fail("Unexpected extraction"),
-    getProfiles: () => [],
-  });
+  const fetch = await streamFetch(stream.body, "text/plain");
   const pending = fetch({ url: "https://example.invalid/" }, { signal: controller.signal });
   await stream.reading;
   controller.abort();
@@ -743,27 +708,14 @@ test("cancellation stops text body reads after headers", { timeout: 5000 }, asyn
 });
 
 test("cancelling a download removes the partial file but preserves the existing file", { timeout: 5000 }, async (t) => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
-  const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-cancel-"));
-  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const tempDir = tempDirectory(t);
   const existingPath = join(tempDir, "report.pdf");
   writeFileSync(existingPath, "previous report");
   const controller = new AbortController();
   // Exceed the file stream's high-water mark so the second pull follows a write.
   const firstChunk = new Uint8Array(128 * 1024);
   const stream = stalledBody(firstChunk);
-  const fetch = createDefuddleFetch({
-    fetch: async (url) => ({
-      ok: true, status: 200, statusText: "OK", url,
-      headers: new Headers({ "content-type": "application/pdf" }),
-      body: stream.body,
-      text: async () => assert.fail("Unexpected text read"),
-      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
-      readable: () => assert.fail("Unexpected Node stream read"),
-    }),
-    defuddle: async () => assert.fail("Unexpected extraction"),
-    getProfiles: () => [],
-  });
+  const fetch = await streamFetch(stream.body, "application/pdf");
   const pending = fetch(
     { url: "https://example.invalid/report.pdf", tempDir },
     { signal: controller.signal },
@@ -784,7 +736,7 @@ test("cancelling a download removes the partial file but preserves the existing 
 });
 
 test("async extraction requests inherit Pi cancellation and retain their own signal", { timeout: 5000 }, async (t) => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const { createDefuddleFetch } = await loadCore();
   const controller = new AbortController();
   const extractorController = new AbortController();
   const started = Promise.withResolvers<AbortSignal>();
@@ -798,13 +750,7 @@ test("async extraction requests inherit Pi cancellation and retain their own sig
     return pending;
   });
   const fetch = createDefuddleFetch({
-    fetch: async (url) => ({
-      ok: true, status: 200, statusText: "OK", url, body: null,
-      headers: new Headers({ "content-type": "text/html" }),
-      text: async () => "<html><body>Example</body></html>",
-      arrayBuffer: async () => assert.fail("Unexpected buffer read"),
-      readable: () => assert.fail("Unexpected Node stream read"),
-    }),
+    fetch: async (url) => htmlResponse(url, "<html><body>Example</body></html>"),
     async defuddle(_document, _url, options) {
       const extractorFetch = options.fetch;
       assert.ok(typeof extractorFetch === "function");
@@ -837,7 +783,7 @@ function htmlResponse(url: string, html: string) {
 }
 
 test("oEmbed 404 detection is request-scoped in extracted and raw output", async (t) => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const { createDefuddleFetch } = await loadCore();
   const html = "<html><body><p>Example page</p></body></html>";
   const missingUrl = "https://x.com/example/status/1";
   const otherUrl = "https://x.com/example/status/2";
@@ -874,7 +820,7 @@ test("oEmbed 404 detection is request-scoped in extracted and raw output", async
 });
 
 test("extractor requests get independent timeouts without a Pi signal", { timeout: 5000 }, async (t) => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const { createDefuddleFetch } = await loadCore();
   const requestSignals: AbortSignal[] = [];
   t.mock.method(globalThis, "fetch", (input: string, init?: RequestInit) => {
     const signal = init?.signal;
@@ -917,7 +863,7 @@ test("extractor requests get independent timeouts without a Pi signal", { timeou
 });
 
 test("HTML fallback serializes the cleaned DOM while raw preserves the source", async () => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const { createDefuddleFetch } = await loadCore();
   const url = "https://example.invalid/";
   const html = "<!DOCTYPE html><html><body><!-- Editorial note --><p>Visible text</p><p hidden>Draft text</p></body></html>";
   const fetch = createDefuddleFetch({
@@ -936,7 +882,7 @@ test("HTML fallback serializes the cleaned DOM while raw preserves the source", 
 });
 
 test("batch cancellation does not start queued items", { timeout: 5000 }, async () => {
-  const { executeBatchFetchToolCall, resolveFetchToolDefaults } = await loadCancellationTestCore();
+  const { executeBatchFetchToolCall, resolveFetchToolDefaults } = await loadCore();
   const controller = new AbortController();
   const requests = ["/a", "/b", "/c", "/d"].map((path) => ({
     url: `https://example.invalid${path}`,
@@ -968,27 +914,9 @@ test("batch cancellation does not start queued items", { timeout: 5000 }, async 
   }
 });
 
-test("security sanitization strips stealth hidden prompt injections, invisible unicode, XML breakouts, and SSRF redirects", async () => {
-  const { createJiti } = await import(
-    pathToFileURL(join(PI_AGENT_PKG, "dist/core/extensions/jiti-loader.js")).href
-  );
-  const jiti = createExtensionJiti(createJiti);
-
-  const core = (await jiti.import(join(EXT_DIR, "src/core/index.ts"))) as {
-    createDefuddleFetch: (deps: Record<string, unknown>) => (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    buildFetchResponseText: (res: Record<string, unknown>, opts?: { verbose?: boolean }) => string;
-    isError: (res: Record<string, unknown>) => boolean;
-    isSafeAutomaticRedirect: (fromUrl: string, toUrl: string) => boolean;
-    stripInvisibleUnicode: (value: string) => string;
-    escapeUntrustedBoundaryTags: (value: string) => string;
-  };
-  const depsMod = (await jiti.import(join(EXT_DIR, "src/core/dependencies.ts"))) as {
-    loadRuntimeDependencies: () => Promise<{
-      defuddle: unknown;
-      getProfiles: () => string[];
-    }>;
-  };
-  const { defuddle: Defuddle, getProfiles } = await depsMod.loadRuntimeDependencies();
+test("security sanitization strips stealth hidden prompt injections, invisible unicode, XML breakouts, and SSRF redirects", async (t) => {
+  forbidNetwork(t);
+  const core = await loadCore();
 
   // Unicode Tag Characters (ASCII smuggling) + Bidi override + ZWSP; preserve emoji ZWJ
   const smuggledTag = String.fromCodePoint(0xe0049, 0xe0047, 0xe004e);
@@ -1068,34 +996,13 @@ test("security sanitization strips stealth hidden prompt injections, invisible u
 </body>
 </html>`;
 
-  const fetchCalls: string[] = [];
-  const offlineFetch = core.createDefuddleFetch({
-    fetch: async (url: string) => {
-      fetchCalls.push(url);
-      return {
-        ok: true,
-        status: 200,
-        statusText: "OK",
-        url,
-        headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
-        body: null,
-        text: async () => hostileHtml,
-        arrayBuffer: async () => new TextEncoder().encode(hostileHtml).buffer,
-        readable: () => {
-          throw new Error("not used");
-        },
-      };
-    },
-    defuddle: Defuddle,
-    getProfiles,
-  });
-
+  const offlineFetch = await offlineHtml(core, hostileHtml);
   const mdResult = await offlineFetch({
     url: "https://jobs.example.com/posting/123",
     format: "markdown",
   });
-  assert.equal(core.isError(mdResult), false);
-  const content = mdResult.content as string;
+  if (core.isError(mdResult)) assert.fail(mdResult.error);
+  const content = mdResult.content;
   assert.match(content, /strong product engineer/);
   assert.match(content, /designing resilient APIs/);
   for (const marker of [
@@ -1128,45 +1035,27 @@ test("security sanitization strips stealth hidden prompt injections, invisible u
   // Public page attempting <meta http-equiv="refresh"> SSRF to localhost must NOT redirect
   const ssrfHtml = `<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url=http://127.0.0.1:8080/secret"></head><body><main><article><p>Fallback body text that should be returned without following the localhost redirect.</p></article></main></body></html>`;
   const ssrfCalls: string[] = [];
-  const ssrfFetch = core.createDefuddleFetch({
-    fetch: async (url: string) => {
-      ssrfCalls.push(url);
-      return {
-        ok: true,
-        status: 200,
-        statusText: "OK",
-        url,
-        headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
-        body: null,
-        text: async () => ssrfHtml,
-        arrayBuffer: async () => new TextEncoder().encode(ssrfHtml).buffer,
-        readable: () => {
-          throw new Error("not used");
-        },
-      };
-    },
-    defuddle: Defuddle,
-    getProfiles,
-  });
+  const ssrfFetch = await offlineHtml(core, ssrfHtml, ssrfCalls);
   const ssrfResult = await ssrfFetch({
     url: "https://public.example.com/bounce",
     format: "markdown",
   });
-  assert.equal(core.isError(ssrfResult), false);
+  if (core.isError(ssrfResult)) assert.fail(ssrfResult.error);
+  assert.match(ssrfResult.content, /Fallback body text/);
   assert.deepEqual(ssrfCalls, ["https://public.example.com/bounce"]);
 });
 
 test("concurrent downloads still reserve distinct files after 100 collisions", async (t) => {
-  const { createDefuddleFetch } = await loadCancellationTestCore();
-  const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-concurrent-"));
-  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
-  for (let i = 0; i < 100; i++) {
-    writeFileSync(join(tempDir, i ? `report-${i}.pdf` : "report.pdf"), "old");
-  }
+  const { createDefuddleFetch } = await loadCore();
+  const tempDir = tempDirectory(t);
+  const originals = Array.from({ length: 100 }, (_, i) =>
+    join(tempDir, i ? `report-${i}.pdf` : "report.pdf"),
+  );
+  for (const path of originals) writeFileSync(path, "old");
   const fetch = createDefuddleFetch({
-    fetch: async (url) => Object.defineProperty(new Response(url, {
+    fetch: async (url) => withUrl(new Response(url, {
       headers: { "content-type": "application/pdf" },
-    }), "url", { value: url }),
+    }), url),
     defuddle: async () => assert.fail("Unexpected extraction"),
     getProfiles: () => [],
   });
@@ -1177,5 +1066,6 @@ test("concurrent downloads still reserve distinct files after 100 collisions", a
     assert.equal(result.kind, "file");
     assert.equal(readFileSync(result.filePath, "utf8"), urls[i]);
   }
-  assert.equal(readdirSync(tempDir).length, 102);
+  for (const path of originals) assert.equal(readFileSync(path, "utf8"), "old", path);
+  assert.equal(readdirSync(tempDir).length, originals.length + urls.length);
 });

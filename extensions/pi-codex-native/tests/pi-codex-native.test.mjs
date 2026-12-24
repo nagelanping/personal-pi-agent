@@ -189,7 +189,11 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
     return realResolved;
   };
 
-  const assertLocalResolution = (req, specifier) => assertInLocalNodeModules(specifier, req.resolve(specifier));
+  const assertLocalResolution = (req, specifier) => {
+    const resolved = req.resolve(specifier);
+    // Bun resolves bare undici to its builtin. Check the installed package entry instead.
+    return assertInLocalNodeModules(specifier, resolved === "undici" ? req.resolve("undici/") : resolved);
+  };
 
   const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
   const assertLocalEsmResolution = (fromFile, specifier) => {
@@ -871,24 +875,28 @@ test("settings accept UTF-8 BOM and CRLF in a Unicode directory", async (t) => {
 test("Windows sharing conflicts leave the previous settings intact", async (t) => {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-locked-"));
   t.after(() => rmSync(agentDir, { recursive: true, force: true }));
-  const settings = await importCodexModule("settings.ts");
+  // Load through require so renameSync comes from the same mutable fs object on both runtimes.
+  const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
+  const load = createJiti(EXT_PKG_JSON, {
+    tryNative: false,
+    moduleCache: false,
+    alias: { "@earendil-works/pi-coding-agent": join(piRoot, "dist/config.js") },
+  });
+  const settings = load(join(EXT_DIR, "src", "settings.ts"));
   const file = settings.getCodexNativeSettingsPath(agentDir);
   const previous = '{"fastModeDefault":true}';
   writeFileSync(file, previous);
   const fs = createRequire(import.meta.url)("node:fs");
-  const { syncBuiltinESMExports } = await import("node:module");
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   const rename = t.mock.method(fs, "renameSync", () => {
     throw Object.assign(new Error("locked"), { code: "EBUSY" });
   });
   try {
-    syncBuiltinESMExports();
     Object.defineProperty(process, "platform", { value: "win32" });
     await assert.rejects(settings.setCodexNativeSetting("fastModeDefault", false, { agentDir }), /locked/);
   } finally {
     Object.defineProperty(process, "platform", platform);
     rename.mock.restore();
-    syncBuiltinESMExports();
   }
   assert.equal(rename.mock.callCount(), 2);
   assert.equal(readFileSync(file, "utf8"), previous);

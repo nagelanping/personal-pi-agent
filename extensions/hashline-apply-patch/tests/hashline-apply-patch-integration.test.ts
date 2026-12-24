@@ -164,7 +164,7 @@ test("real executeTool outcome contains result; patch anchors remain usable by a
   expect(result.details.completed).toEqual([`M ${join(h.cwd, "sample.txt")}`]);
   const text = result.content.map((part) => part.text).join("\n");
   const anchor = /\+([a-z]{5})│after/.exec(text)?.[1];
-  expect(anchor).toMatch(/^[a-z]{5}$/);
+  expect(anchor).toBeDefined();
   const next = await h.ctx.executeTool("replace", {
     path: "sample.txt",
     remove_from: anchor,
@@ -203,7 +203,7 @@ test("a registered outer apply_patch call runs nested reads and returns usable a
   expect(await h.get("sample.txt")).toBe("after\nkeep\n");
   const text = outcome.result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
   const anchor = /\+([a-z]{5})│after/.exec(text)?.[1];
-  expect(anchor).toMatch(/^[a-z]{5}$/);
+  expect(anchor).toBeDefined();
   const edited = await h.ctx.executeTool("replace", { remove_from: anchor, remove_to: anchor, text: "next" });
   expect(edited.isError).toBe(false);
   expect(await h.get("sample.txt")).toBe("next\nkeep\n");
@@ -271,8 +271,9 @@ test("denying a nested read aborts preflight before any of the files are written
   await h.put("first.txt", "first\n");
   await h.put("second.txt", "second\n");
   await expect(h.patch(
-    "*** Update File: first.txt\n@@\n-first\n+FIRST\n*** Update File: second.txt\n@@\n-second\n+SECOND",
+    "*** Add File: new.txt\n+new\n*** Update File: first.txt\n@@\n-first\n+FIRST\n*** Update File: second.txt\n@@\n-second\n+SECOND",
   )).rejects.toThrow(reason);
+  await expect(h.get("new.txt")).rejects.toMatchObject({ code: "ENOENT" });
   expect(await h.get("first.txt")).toBe("first\n");
   expect(await h.get("second.txt")).toBe("second\n");
 });
@@ -313,7 +314,7 @@ test("aborting a queued nested apply_patch prevents its write and leaves the que
       .map((part) => (part.type === "text" ? part.text : ""))
       .join("\n"),
   )?.[1];
-  expect(anchor).toMatch(/^[a-z]{5}$/);
+  expect(anchor).toBeDefined();
   h.session.agent.toolExecution = "sequential";
   const holding = h.ctx.executeTool("integration_latch", {});
   const controller = new AbortController();

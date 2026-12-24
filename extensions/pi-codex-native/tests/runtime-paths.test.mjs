@@ -13,7 +13,7 @@ test('the first request identifies the native runtime', () => {
 });
 
 test('diagnostics use the session stem for drive, UNC and POSIX paths', () => {
-  for (const sessionFile of [String.raw`C:\Pi Sessions\一.jsonl`, String.raw`\\server\share\一.jsonl`, '/tmp/一.jsonl']) {
+  for (const sessionFile of ['C:\\Pi Sessions\\一.jsonl', '\\\\server\\share\\一.jsonl', '/tmp/一.jsonl']) {
     assert.equal(basename(codexDiagnosticsLogPath({ agentDir: '.', sessionFile, sessionId: 'fallback' })), '一.log');
   }
 });

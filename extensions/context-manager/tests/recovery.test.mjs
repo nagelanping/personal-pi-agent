@@ -529,7 +529,7 @@ test("recovery avoids synopsis prefix collision, filters deleted corrections wit
   assert.doesNotMatch(wire, /允许发布/);
   assert.doesNotMatch(wire, /历史未决操作/);
   assert.match(wire, /证据缺口，待取回：img/);
-  assert.match(wire, /待核查写入路径.*config\.ts/);
+  assert.match(wire, /待核查写入路径[^：]*：config\.ts。/);
   assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
 });
 
@@ -583,11 +583,11 @@ test("recovery handles replaced corrections, post-fold revocations, unverified s
   assert.match(wire, /禁止发布/);
   assert.doesNotMatch(wire, /允许发布/);
   assert.doesNotMatch(wire, /开放写权限/);
-  assert.match(wire, /待核查写入路径.*config\.ts/);
+  assert.match(wire, /待核查写入路径[^：]*：config\.ts。/);
   assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
 });
 
-test("multi-turn fold preserves later user correction, exact unverified path matching, punctuation synopsis collision, and block-truncated copies", async () => {
+test("multi-turn fold preserves later user correction, exact unverified path matching and punctuation synopsis collision", async () => {
   const h = await host();
   h.branch.length = 0;
   h.msg("u1", { role: "user", content: "分析发布流程。" });
@@ -637,7 +637,7 @@ test("multi-turn fold preserves later user correction, exact unverified path mat
   });
   const wire = JSON.stringify(convertToLlm(await h.request()));
   assert.match(wire, /只允许检查，禁止发布。/);
-  assert.match(wire, /待核查写入路径.*config\.ts/);
+  assert.match(wire, /待核查写入路径[^：]*：config\.ts。/);
   assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
 });
 
@@ -649,5 +649,9 @@ test('T9: a branch without a cut discards a prior transient recovery message', a
   h.branch.length = 0;
   h.msg('fresh', {role: 'user', content: 'other branch'});
   const current = h.ctx.sessionManager.buildSessionProjection().messages;
-  assert.deepEqual(await h.request([...current, tail]), current);
+  const stale = [...current, tail];
+  assert.deepEqual(await h.request(stale), current);
+  const { preflightCapacity } = await import("../recovery.ts");
+  const budget = messages => preflightCapacity({}, h.ctx, { messages });
+  assert.deepEqual(budget(stale), budget(current));
 });

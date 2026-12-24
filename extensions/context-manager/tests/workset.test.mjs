@@ -71,7 +71,7 @@ function host(autoPreview = true, delivered) {
   async function manage(ops) {
     const c=call(`manage-${branch.length}`,'manage_context',{ops});
     const response=await invoke(c.name,c.arguments,c.id);
-    assert.doesNotMatch(response.content[0].text,/^Error/);
+    assert.equal(response.details?.queued, true, response.content[0].text);
     end(event([c],[{...result(c,response.content),details:response.details}])).forEach(add);
   }
   return {ctx,branch,add,msg,project,invoke,status,event,end,manage,commits:()=>commits};

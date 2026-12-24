@@ -9,6 +9,8 @@ const piPackages = dirname(piRoot);
 const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
 const load = createJiti(import.meta.url, {
   fsCache: false,
+  // Keep the provider and the canonical session reader in one Jiti module graph.
+  tryNative: false,
   alias: {
     "@earendil-works/pi-ai/providers/all": join(piPackages, "pi-ai", "dist", "providers", "all.js"),
     "@earendil-works/pi-ai": join(piPackages, "pi-ai", "dist", "index.js"),

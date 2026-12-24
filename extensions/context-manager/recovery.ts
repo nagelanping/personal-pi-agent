@@ -592,7 +592,7 @@ export function preflightCapacity(
 ) {
   const messages = request.messages ?? ctx.sessionManager.buildSessionProjection?.()?.messages ?? [];
   const plan = localRecovery(ctx, messages, request.model);
-  if (!plan) return checkCapacity(pi, ctx, { ...request, messages });
+  if (!plan) return checkCapacity(pi, ctx, { ...request, messages: withoutRecovery(messages) });
   return checkCapacity(pi, ctx, {
     ...request,
     messages: plan.base,

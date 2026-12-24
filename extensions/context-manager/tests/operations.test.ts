@@ -76,7 +76,9 @@ test("T5: external edits, stale projection, duplicates and unknown versions cann
     plan(),
   ])
     expect(state(append(branch, draft)).owned.has("a")).toBe(false);
-  expect(operationState(branch, project(raw)).owned.size).toBe(0);
+  const stale = operationState(branch, project(raw));
+  expect(stale.owned.size).toBe(0);
+  expect(stale.recent).toEqual([{ opId: "p", status: "partial" }]);
   for (const mutate of [
     (d: any) => d.version++,
     (d: any) => (d.sources[0].fingerprint = "bad"),
@@ -136,10 +138,4 @@ test("T5: reject external pre-edits, duplicate IDs, omissions and nontext edits"
   expect(() =>
     makeOperation(raw, project(raw), "p", "preview", [edits[0], edits[0]]),
   ).toThrow();
-});
-test("T5: stale host projection never confirms the batch", () => {
-  const branch = applied();
-  expect(operationState(branch, project(raw)).recent[0].status).not.toBe(
-    "applied",
-  );
 });

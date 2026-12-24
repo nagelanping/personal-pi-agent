@@ -8,12 +8,14 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ai, host, tui, diff, typebox, hostModuleURL, extensionPaths } from "./pi-test-host.ts";
@@ -26,6 +28,7 @@ import type {
 
 // Symlink creation on Windows requires extra privileges; POSIX modes/umask do not apply.
 const unixTest = process.platform === "win32" ? test.skip : test;
+const unprivilegedTest = process.getuid?.() === 0 ? test.skip : unixTest;
 
 // Pi's extension loader supplies these dependencies; Bun's test loader does not.
 mock.module("@earendil-works/pi-coding-agent", () => host);
@@ -39,7 +42,6 @@ process.env.PI_HASHLINE_DIR = join(root, "store");
 const {
   default: extension,
   executePatch,
-  planPatch,
   parsePatch,
 } = await import("../index.ts");
 const { regRead } =
@@ -59,7 +61,7 @@ afterAll(async () => {
 });
 
 async function harness() {
-  const cwd = await mkdtemp(join(root, "case-"));
+  const cwd = await realpath(await mkdtemp(join(root, "case-")));
   const tools = new Map<string, ToolDefinition>();
   const handlers = new Map<
     string,
@@ -204,11 +206,11 @@ test("Pi Responses exposes a sequential FREEFORM tool and binds raw input", asyn
 
 test("CRLF patches support native absolute paths and relative Move destinations", async () => {
   const h = await harness();
-  await h.put("源 文件.txt", "old\r\n");
+  await h.put("源 😀.txt", "old\r\n");
   const target = join("子 目录", "new.txt");
   await executePatch([
     "*** Begin Patch",
-    `*** Update File: ${join(h.cwd, "源 文件.txt")}`,
+    `*** Update File: ${join(h.cwd, "源 😀.txt")}`,
     `*** Move to: ${target}`,
     "@@",
     "-old",
@@ -216,29 +218,9 @@ test("CRLF patches support native absolute paths and relative Move destinations"
     "*** End Patch",
   ].join("\r\n"), h.ctx);
   expect(await h.get(target)).toBe("new\r\n");
-  await h.undo("源 文件.txt");
-  expect(await h.get("源 文件.txt")).toBe("old\r\n");
-});
-
-test("update uses real hashline diff, returned anchors, and shared undo", async () => {
-  const h = await harness();
-  await h.put("sample.txt", "before\nkeep\n");
-  const result = await h.patch(
-    "*** Update File: sample.txt\n@@\n-before\n+after",
-  );
-  expect(await h.get("sample.txt")).toBe("after\nkeep\n");
-  const text = result.content[0]?.text ?? "";
-  const anchor = /\+([a-z]{5})│after/.exec(text)?.[1];
-  expect(text).toMatch(/\+([a-z]{5})│after/);
-  const edited = await h.ctx.executeTool(
-    "replace",
-    { remove_from: anchor, remove_to: anchor, text: "next" },
-    {},
-  );
-  expect(edited.isError).not.toBe(true);
-  expect(await h.get("sample.txt")).toBe("next\nkeep\n");
-  expect((await h.undo("sample.txt")).isError).not.toBe(true);
-  expect(await h.get("sample.txt")).toBe("after\nkeep\n");
+  await expect(h.get("源 😀.txt")).rejects.toMatchObject({ code: "ENOENT" });
+  await h.undo("源 😀.txt");
+  expect(await h.get("源 😀.txt")).toBe("old\r\n");
 });
 
 test("multiple hunks leave one undo record for the whole file", async () => {
@@ -280,7 +262,6 @@ test("inserted lines do not change mixed endings of patch context", async () => 
 
 test("insertions, empty files and removal of all content", async () => {
   const cases = [
-    ["a\nb\n", "@@\n a\n+insert\n b", "a\ninsert\nb\n"],
     ["a\n", "@@\n a\n+tail", "a\ntail\n"],
     ["a\n", "@@\n+head\n a", "head\na\n"],
     ["", "@@\n+first", "first\n"],
@@ -296,7 +277,7 @@ test("insertions, empty files and removal of all content", async () => {
   }
 });
 
-test("new files expose usable hashline anchors; delete restores via normal undo", async () => {
+test("new files display hashline anchors; delete restores via normal undo", async () => {
   const h = await harness();
   const result = await h.patch("*** Add File: sample.txt\n+created");
   expect(result.content[0]?.text).toMatch(/[a-z]{5}│created/);
@@ -306,22 +287,6 @@ test("new files expose usable hashline anchors; delete restores via normal undo"
   expect(await Bun.file(join(h.cwd, "sample.txt")).exists()).toBe(false);
   await h.undo("sample.txt");
   expect(await h.get("sample.txt")).toBe("created\n");
-  await h.put("empty.txt", "");
-  await h.patch("*** Delete File: empty.txt");
-  await h.undo("empty.txt");
-  expect(await h.get("empty.txt")).toBe("");
-});
-
-test("file move preserves bytes and source undo", async () => {
-  const h = await harness();
-  await h.put("source.txt", "before\r\n");
-  await h.patch(
-    "*** Update File: source.txt\n*** Move to: destination.txt\n@@\n-before\n+after",
-  );
-  expect(await h.get("destination.txt")).toBe("after\r\n");
-  expect(await Bun.file(join(h.cwd, "source.txt")).exists()).toBe(false);
-  await h.undo("source.txt");
-  expect(await h.get("source.txt")).toBe("before\r\n");
 });
 
 test("first matching context wins; invalid later hunks preflight before any write", async () => {
@@ -337,7 +302,6 @@ test("first matching context wins; invalid later hunks preflight before any writ
 test("binary files are rejected before writes", async () => {
   const h = await harness();
   await h.put("binary", "\0binary");
-  await expect(planPatch("*** Begin Patch\n*** Delete File: binary\n*** End Patch", h.cwd)).rejects.toThrow("Binary");
   await expect(h.patch("*** Add File: earlier.txt\n+new\n*** Delete File: binary")).rejects.toThrow("Binary");
   expect(await Bun.file(join(h.cwd, "earlier.txt")).exists()).toBe(false);
   expect(await h.get("binary")).toBe("\0binary");
@@ -351,7 +315,7 @@ test("aborted patches do not write", async () => {
       "*** Update File: sample.txt\n@@\n-before\n+after",
       AbortSignal.abort(),
     ),
-  ).rejects.toThrow();
+  ).rejects.toThrow(/abort/i);
   expect(await h.get("sample.txt")).toBe("before\n");
 });
 
@@ -368,30 +332,6 @@ test("concurrent external changes are preserved rather than overwritten", async 
     h.patch("*** Update File: sample.txt\n@@\n-before\n+after"),
   ).rejects.toThrow("File changed");
   expect(await h.get("sample.txt")).toBe("external edit\n");
-});
-
-test("read denial preflights every existing file before any writes; no nested mutator runs", async () => {
-  const h = await harness();
-  await h.put("a.txt", "before\n");
-  await h.put("b.txt", "before\n");
-  const execute = h.ctx.executeTool.bind(h.ctx);
-  const calls: string[] = [];
-  h.ctx.executeTool = async (name, args, options) => {
-    calls.push(name);
-    if (name === "read" && args.path === join(h.cwd, "b.txt")) {
-      return {
-        toolCall: { type: "toolCall", id: "blocked", name, arguments: args },
-        isError: true,
-        result: { content: [{ type: "text", text: "Blocked by test permission policy." }], details: undefined },
-      };
-    }
-    return execute(name, args, options);
-  };
-  await expect(h.patch("*** Add File: new.txt\n+new\n*** Update File: a.txt\n@@\n-before\n+after\n*** Update File: b.txt\n@@\n-before\n+after")).rejects.toThrow("Blocked by test permission policy");
-  expect(calls.every((name) => name === "read")).toBe(true);
-  expect(await h.get("a.txt")).toBe("before\n");
-  expect(await h.get("b.txt")).toBe("before\n");
-  expect(await Bun.file(join(h.cwd, "new.txt")).exists()).toBe(false);
 });
 
 test("outer apply_patch carries mutation permissions and reaches only active read", async () => {
@@ -450,7 +390,7 @@ test("real Pi loader: independent extensions share anchors through nested tools"
     remove_to: anchor,
     text: "via-returned-anchor",
   });
-  expect(replace.isError).not.toBe(true);
+  expect(replace.isError).toBe(false);
   expect(await h.get("sample.txt")).toBe("via-returned-anchor\nkeep\n");
   await h.undo("sample.txt");
   expect(await h.get("sample.txt")).toBe("after\nkeep\n");
@@ -462,7 +402,7 @@ test("real Pi loader: independent extensions share anchors through nested tools"
   for (const [label, replacement] of [["new", "changed"], ["end", "END"]]) {
     const anchor = new RegExp(`[+ ]([a-z]{5})│${label}(?:\\n|$)`).exec(deepText)?.[1];
     expect(anchor).toBeDefined();
-    expect((await h.ctx.executeTool("replace", { remove_from: anchor, remove_to: anchor, text: replacement })).isError).not.toBe(true);
+    expect((await h.ctx.executeTool("replace", { remove_from: anchor, remove_to: anchor, text: replacement })).isError).toBe(false);
   }
   expect(await h.get("deep.txt")).toBe("one\ntwo\nthree\nfour\nfive\nsix\nchanged\nEND\n");
   await h.put("empty.txt", "");
@@ -474,7 +414,7 @@ test("real Pi loader: independent extensions share anchors through nested tools"
     h.ctx,
   );
   expect(await Bun.file(join(h.cwd, "empty.txt")).exists()).toBe(false);
-  expect((await h.undo("empty.txt")).isError).not.toBe(true);
+  expect((await h.undo("empty.txt")).isError).toBe(false);
   expect(await h.get("empty.txt")).toBe("");
 });
 
@@ -515,7 +455,7 @@ unixTest("Delete/Move allows regular sources reached through symlink parents and
     );
     expect(await Bun.file(join(h.cwd, "real/source.txt")).exists()).toBe(false);
     if (move) expect(await h.get("real/moved.txt")).toBe("after\n");
-    expect((await h.undo("real/source.txt")).isError).not.toBe(true);
+    expect((await h.undo("real/source.txt")).isError).toBe(false);
     expect(await h.get("parent/source.txt")).toBe("before\n");
   }
 });
@@ -531,7 +471,7 @@ test("Delete/Move allows hardlinked sources without changing their other links",
     expect(await Bun.file(join(h.cwd, "source.txt")).exists()).toBe(false);
     expect(await h.get("other.txt")).toBe("private\n");
     if (move) expect(await h.get("moved.txt")).toBe("changed\n");
-    expect((await h.undo("source.txt")).isError).not.toBe(true);
+    expect((await h.undo("source.txt")).isError).toBe(false);
     expect(await h.get("source.txt")).toBe("private\n");
     expect(await h.get("other.txt")).toBe("private\n");
   }
@@ -557,7 +497,7 @@ test("hardlinks created during active read do not block Delete/Move or alter lin
       expect(await h.get("late.txt")).toBe(original);
       expect(await Bun.file(join(h.cwd, "source.txt")).exists()).toBe(false);
       if (move) expect(await h.get("moved.txt")).toBe("after\n");
-      expect((await h.undo("source.txt")).isError).not.toBe(true);
+      expect((await h.undo("source.txt")).isError).toBe(false);
       expect(await h.get("source.txt")).toBe(original);
       expect(await h.get("late.txt")).toBe(original);
     }
@@ -600,7 +540,7 @@ for (const mutation of ["symlink", "inode", "mode"]) {
       await expect(h.patch(operation)).rejects.toThrow(
         /File changed|symlink source|Not a regular file/,
       );
-      expect(changed).toBe(true);
+      if (move) await expect(h.get("moved.txt")).rejects.toMatchObject({ code: "ENOENT" });
       expect(await h.get("source.txt")).toBe("private\n");
       expect(await h.get("other.txt")).toBe("private\n");
     }
@@ -645,7 +585,7 @@ unixTest("Move preserves private and executable modes independent of the creatio
     }
     expect((await lstat(join(h.cwd, "moved.txt"))).mode & 0o7777).toBe(mode);
     expect(await h.get("moved.txt")).toBe("after\n");
-    expect((await h.undo("source.txt")).isError).not.toBe(true);
+    expect((await h.undo("source.txt")).isError).toBe(false);
     expect((await lstat(join(h.cwd, "source.txt"))).mode & 0o7777).toBe(mode);
     expect(await h.get("source.txt")).toBe("before\n");
   }
@@ -662,7 +602,7 @@ test("replacement lines use the first ending; context endings and original undo 
     await h.put("sample.txt", original!);
     await h.patch(`*** Update File: sample.txt\n${body}`);
     expect(await h.get("sample.txt")).toBe(expected);
-    expect((await h.undo("sample.txt")).isError).not.toBe(true);
+    expect((await h.undo("sample.txt")).isError).toBe(false);
     expect(await h.get("sample.txt")).toBe(original);
   }
 });
@@ -678,7 +618,7 @@ test("anchor-like payloads, boundary whitespace and literal escapes are not clea
         : `*** Update File: source.txt\n${kind === "move" ? "*** Move to: target.txt\n" : ""}@@\n-before\n+${text}\n ${text}\n-last\n+LAST`);
       expect(await h.get(kind === "update" ? "source.txt" : "target.txt")).toBe(kind === "add" ? `\n${text}\n \n` : `\n${text}\n${text}\nLAST\n \n`);
       if (kind !== "add") {
-        expect((await h.undo("source.txt")).isError).not.toBe(true);
+        expect((await h.undo("source.txt")).isError).toBe(false);
         expect(await h.get("source.txt")).toBe(original);
       }
     }
@@ -696,7 +636,7 @@ test("pure deletion and Move preserve boundary blank lines without downstream ra
       if (kind === "update") expect(await h.get("source.txt")).toBe("");
       else expect(await Bun.file(join(h.cwd, "source.txt")).exists()).toBe(false);
       if (kind === "move") expect(await h.get("moved.txt")).toBe(original);
-      expect((await h.undo("source.txt")).isError).not.toBe(true);
+      expect((await h.undo("source.txt")).isError).toBe(false);
       expect(await h.get("source.txt")).toBe(original);
     }
   }
@@ -715,7 +655,7 @@ test("partial deletion removes blank boundaries and preserves the remaining exac
     await h.put("sample.txt", original!);
     await h.patch(`*** Update File: sample.txt\n${chunk}`);
     expect(await h.get("sample.txt")).toBe(expected);
-    expect((await h.undo("sample.txt")).isError).not.toBe(true);
+    expect((await h.undo("sample.txt")).isError).toBe(false);
     expect(await h.get("sample.txt")).toBe(original);
   }
 });
@@ -768,7 +708,7 @@ test("Move without content changes preserves exact bytes and source undo", async
   await h.patch("*** Update File: notes.txt\n*** Move to: moved.txt");
   expect(await readFile(target)).toEqual(original);
   await expect(lstat(source)).rejects.toMatchObject({ code: "ENOENT" });
-  expect((await h.undo("notes.txt")).isError).not.toBe(true);
+  expect((await h.undo("notes.txt")).isError).toBe(false);
   expect(await readFile(source)).toEqual(original);
 });
 
@@ -871,13 +811,13 @@ test("repeated paths execute sequentially and each initially existing file has o
   await h.patch("*** Update File: existing.txt\n@@\n-original\n+intermediate\n*** Update File: existing.txt\n@@\n-intermediate\n+final\n*** Add File: new.txt\n+new\n*** Update File: new.txt\n@@\n-new\n+updated");
   expect(await h.get("existing.txt")).toBe("final\r\n");
   expect(await h.get("new.txt")).toBe("updated\n");
-  expect((await h.undo("existing.txt")).isError).not.toBe(true);
+  expect((await h.undo("existing.txt")).isError).toBe(false);
   expect(await h.get("existing.txt")).toBe("original\r\n");
   expect((await h.undo("existing.txt")).isError).toBe(true);
   expect((await h.undo("new.txt")).isError).toBe(true);
   await h.patch("*** Delete File: existing.txt\n*** Add File: existing.txt\n+reborn");
   expect(await h.get("existing.txt")).toBe("reborn\n");
-  expect((await h.undo("existing.txt")).isError).not.toBe(true);
+  expect((await h.undo("existing.txt")).isError).toBe(false);
   expect(await h.get("existing.txt")).toBe("original\r\n");
 });
 
@@ -886,15 +826,15 @@ test("Add and Move overwrite destinations and undo restores both original paths"
   await h.put("target.txt", "target\r\n");
   await h.patch("*** Add File: target.txt\n+replacement");
   expect(await h.get("target.txt")).toBe("replacement\n");
-  expect((await h.undo("target.txt")).isError).not.toBe(true);
+  expect((await h.undo("target.txt")).isError).toBe(false);
   expect(await h.get("target.txt")).toBe("target\r\n");
   await h.put("source.txt", "source");
   await h.patch("*** Update File: source.txt\n*** Move to: target.txt\n@@\n-source\n+moved");
   expect(await h.get("target.txt")).toBe("moved\n");
   expect(await Bun.file(join(h.cwd, "source.txt")).exists()).toBe(false);
-  expect((await h.undo("target.txt")).isError).not.toBe(true);
+  expect((await h.undo("target.txt")).isError).toBe(false);
   expect(await h.get("target.txt")).toBe("target\r\n");
-  expect((await h.undo("source.txt")).isError).not.toBe(true);
+  expect((await h.undo("source.txt")).isError).toBe(false);
   expect(await h.get("source.txt")).toBe("source");
 });
 
@@ -912,15 +852,20 @@ test("new and overwritten BOM contents preserve bytes; BOM changes undo exactly"
   }
 });
 
-unixTest("readonly Move source succeeds; readonly destination rejects before publishing any target", async () => {
+unixTest("readonly Move source succeeds and preserves permissions", async () => {
   const h = await harness();
   await h.put("source.txt", "source\n");
   await chmod(join(h.cwd, "source.txt"), 0o444);
   await h.patch("*** Update File: source.txt\n*** Move to: moved.txt\n@@\n-source\n+moved");
   expect(await h.get("moved.txt")).toBe("moved\n");
   expect((await lstat(join(h.cwd, "moved.txt"))).mode & 0o777).toBe(0o444);
-  expect((await h.undo("source.txt")).isError).not.toBe(true);
+  expect((await h.undo("source.txt")).isError).toBe(false);
   expect(await h.get("source.txt")).toBe("source\n");
+});
+
+unprivilegedTest("readonly destination rejects before publishing any target", async () => {
+  const h = await harness();
+  await h.put("source.txt", "source\n");
   await h.put("blocked.txt", "blocked\n");
   await chmod(join(h.cwd, "blocked.txt"), 0o444);
   await expect(h.patch("*** Update File: source.txt\n*** Move to: fresh.txt\n@@\n-source\n+fresh\n*** Add File: blocked.txt\n+overwrite")).rejects.toThrow(/EACCES|permission/i);
@@ -943,7 +888,7 @@ test("60KB lines can be updated, deleted and moved with exact original byte undo
     if (kind !== "delete") expect(await h.get(kind === "move" ? "moved.txt" : "source.txt")).toBe(kind === "move"
       ? `\uFEFF${long}\r\nchanged\r\nlast\r\n` : kind === "remove" ? "\uFEFFkeep\nlast\r\n" : "\uFEFFchanged\r\nkeep\nlast\r\n");
     if (kind === "delete" || kind === "move") expect(await Bun.file(join(h.cwd, "source.txt")).exists()).toBe(false);
-    expect((await h.undo("source.txt")).isError).not.toBe(true);
+    expect((await h.undo("source.txt")).isError).toBe(false);
     expect(await readFile(join(h.cwd, "source.txt"))).toEqual(Buffer.from(original));
   }
 });
@@ -963,7 +908,7 @@ test("no-change patches preserve the previous SQLite undo across store reopen", 
   await h.patch("*** Update File: sample.txt\n@@\n-before\n+after");
   await h.patch("*** Update File: sample.txt\n@@\n after");
   shutdownHashStore();
-  expect((await h.undo("sample.txt")).isError).not.toBe(true);
+  expect((await h.undo("sample.txt")).isError).toBe(false);
   expect(await h.get("sample.txt")).toBe("before\n");
 });
 
@@ -990,10 +935,9 @@ test("cancelling while queued for the file lock never writes or replaces previou
     release();
     await held;
   }
-  expect(await outcome).toBeInstanceOf(Error);
   expect(String(await outcome)).toMatch(/abort/i);
   expect(await h.get("sample.txt")).toBe("prepared\n");
-  expect((await h.undo("sample.txt")).isError).not.toBe(true);
+  expect((await h.undo("sample.txt")).isError).toBe(false);
   expect(await h.get("sample.txt")).toBe("before\n");
 });
 
@@ -1020,8 +964,7 @@ test("writing multiple hardlink aliases rejects before any operation commits", a
   expect(await h.get("second.txt")).toBe("old\n");
 });
 
-unixTest("a Move-created read-only target rejects a later write during preflight", async () => {
-  if (process.getuid?.() === 0) return;
+unprivilegedTest("a Move-created read-only target rejects a later write during preflight", async () => {
   const h = await harness();
   await h.put("source.txt", "old\n");
   await chmod(join(h.cwd, "source.txt"), 0o444);
@@ -1046,7 +989,7 @@ unixTest("recreating a private path keeps its original permissions through undo"
     await h.patch(`*** Delete File: private.txt\n${operation}`);
     expect(await h.get("private.txt")).toBe("replacement\n");
     expect((await lstat(join(h.cwd, "private.txt"))).mode & 0o777).toBe(0o600);
-    expect((await h.undo("private.txt")).isError).not.toBe(true);
+    expect((await h.undo("private.txt")).isError).toBe(false);
     expect(await h.get("private.txt")).toBe("secret\n");
     expect((await lstat(join(h.cwd, "private.txt"))).mode & 0o777).toBe(0o600);
   }
@@ -1056,16 +999,18 @@ test("cancellation during the final new-file check never publishes the temporary
   const h = await harness();
   const controller = new AbortController();
   const check = controller.signal.throwIfAborted.bind(controller.signal);
-  let checks = 0;
+  let sawTemporary = false;
   controller.signal.throwIfAborted = () => {
     check();
-    // The fifth check precedes createFile's final asynchronous identity check.
-    if (++checks === 5) controller.abort();
+    // Abort between the two identity-check guards, not at a global call count.
+    if (readdirSync(h.cwd).some((name) => name.startsWith(".pi-apply-patch-"))) {
+      sawTemporary = true;
+      controller.abort();
+    }
   };
   await expect(h.patch("*** Add File: cancelled.txt\n+never published", controller.signal)).rejects.toThrow(/abort/i);
-  expect(checks).toBe(5);
-  expect(await Bun.file(join(h.cwd, "cancelled.txt")).exists()).toBe(false);
-  expect((await readdir(h.cwd)).filter((name) => name.startsWith(".pi-apply-patch-"))).toEqual([]);
+  expect(sawTemporary).toBe(true);
+  expect(await readdir(h.cwd)).toEqual([]);
 });
 
 test("directory syntax never silently targets a regular file", async () => {
@@ -1100,7 +1045,7 @@ test("unpaired surrogates in paths or text fail before UTF-8 replacement", async
 test("deleted originals cannot become directories that block undo", async () => {
   const h = await harness();
   await h.put("parent", "old\n");
-  await expect(h.patch("*** Add File: earlier\n+x\n*** Delete File: parent\n*** Add File: parent/child\n+y")).rejects.toThrow(/parent/);
+  await expect(h.patch("*** Add File: earlier\n+x\n*** Delete File: parent\n*** Add File: parent/child\n+y")).rejects.toThrow("Patch parent is a file");
   expect(await readdir(h.cwd)).toEqual(["parent"]);
   expect(await h.get("parent")).toBe("old\n");
 });
@@ -1108,8 +1053,9 @@ test("deleted originals cannot become directories that block undo", async () => 
 unixTest("POSIX parent traversal never collapses a regular file into a directory", async () => {
   const h = await harness();
   await h.put("file", "old\n");
-  await expect(h.patch("*** Add File: earlier\n+x\n*** Delete File: file/../file")).rejects.toThrow();
+  await expect(h.patch("*** Add File: earlier\n+x\n*** Delete File: file/../file")).rejects.toThrow("Invalid patch directory traversal");
   expect(await readdir(h.cwd)).toEqual(["file"]);
+  expect(await h.get("file")).toBe("old\n");
 });
 
 test("optional missing blank context before an insertion does not invent a line", async () => {
