@@ -271,4 +271,37 @@ test("dropped synopsis pages can be reopened with the suggested arguments", asyn
     assert.deepEqual(retry, args);
     assert.deepEqual((await run(retry)).content, page.content);
   }
+  // Retired terms snippet search (no details.sources) must not degrade to recall_context({}).
+  const longEntries = [user("a", `${"pad ".repeat(150)}request${" pad".repeat(150)}`)];
+  const runLong = host(...longEntries);
+  const termsCall = { type: "toolCall", id: "c2", name: "recall_context", arguments: { terms: ["request"] } };
+  const termsPage = await runLong({ terms: ["request"] });
+  assert.deepEqual(termsPage.details.sources, []);
+  const termsBranch = [...longEntries,
+    { type: "message", id: "m2", message: { role: "assistant", stopReason: "toolUse", content: [termsCall] } },
+    { type: "message", id: "r2", message: { role: "toolResult", toolCallId: termsCall.id, toolName: termsCall.name, isError: false, ...termsPage } },
+  ];
+  const termsCtxEntries = termsBranch.filter(e => e.message).map(sourceEntry => ({ sourceEntry, messages: [sourceEntry.message] }));
+  const termsDrafts = [];
+  retireResults(
+    { sessionManager: { getBranch: () => termsBranch, buildSessionProjection: () => ({ entries: termsCtxEntries }) } },
+    { context: { contextEntries: termsCtxEntries }, toolResultEntryIds: [] },
+    termsDrafts,
+    { active: [], extended: new Set(), drop: ["r2"] },
+    new Set(),
+  );
+  assert.match(termsDrafts[0].replacement.content[0].text, /repeat recall_context call c2/);
+});
+
+test("recall validates maxHits, session, blank source entryId, and ignores hidden IDs in literal search", async () => {
+  const run = host(
+    { id: "hidden-id", type: "custom", customType: "other", data: {} },
+    user("u1", "mention hidden-id in user text"),
+  );
+  assert.equal((await run({ query: "u1", maxHits: 0 })).isError, true);
+  assert.equal((await run({ session: false })).isError, true);
+  assert.equal((await run({ sources: [{ entryId: "   " }] })).isError, true);
+  const found = await run({ query: "hidden-id" });
+  assert.equal(found.isError, undefined);
+  assert.match(found.content[0].text, /mention hidden-id in user text/);
 });

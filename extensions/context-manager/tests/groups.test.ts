@@ -69,3 +69,27 @@ test("T4: unfinished nested calls protect the outer result only", () => {
   const [group] = select([user, assistant(a,b), result(b, { nestedCalls }), result(a)]);
   expect(group.items.map(i => Boolean(i.reason))).toEqual([false, true]);
 });
+
+test("T4: shortened fold_context args on assistant still allow sibling results to be grouped/retired", () => {
+  const foldCall = { type: "toolCall", id: "f1", name: "fold_context", arguments: { core: "full core" } };
+  const shortened = { ...foldCall, arguments: { core: "[inline in synopsis/s]" } };
+  const rows = [
+    user,
+    assistant(foldCall, a),
+    result(foldCall),
+    result(a),
+    { type: "context_edit", targetId: "1", replacement: { content: [text("keep"), shortened, a] } },
+  ];
+  const groups = select(rows);
+  expect(groups.length).toBe(1);
+  expect(groups[0].items.map(i => [i.call.id, Boolean(i.reason)])).toEqual([["f1", true], ["a", false]]);
+  // External edit mutating non-fold_context call must still be rejected.
+  const tampered = [
+    user,
+    assistant(foldCall, a),
+    result(foldCall),
+    result(a),
+    { type: "context_edit", targetId: "1", replacement: { content: [text("keep"), shortened, { ...a, arguments: { path: "tampered" } }] } },
+  ];
+  expect(select(tampered)).toEqual([]);
+});

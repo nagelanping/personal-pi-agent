@@ -300,11 +300,20 @@ export function registerRecall(pi: ExtensionAPI): void {
           const leafId = ctx.sessionManager.getLeafId?.() ?? ctx.sessionManager.getBranch().at(-1)?.id ?? null;
           return { sessionFile: file ? absolutePath(file) : null, leafId };
         };
-        if (p.session === true) {
-          if (Object.keys(p).length !== 1) throw Error("use {session:true} alone");
+        if (p.session !== undefined) {
+          const definedKeys = Object.keys(p).filter((k) => p[k] !== undefined);
+          if (p.session !== true || definedKeys.length !== 1)
+            throw Error("use {session:true} alone");
           const details = location();
           return { content: toolText(JSON.stringify(details)), details };
         }
+        if (
+          p.maxHits !== undefined &&
+          (typeof p.maxHits !== "number" ||
+            !Number.isSafeInteger(p.maxHits) ||
+            p.maxHits < 1)
+        )
+          throw Error("maxHits must be a positive integer");
         if (p.terms !== undefined && (
           p.query !== undefined || p.sources !== undefined || !Array.isArray(p.terms) ||
           !p.terms.length || p.terms.length > 12 ||
@@ -477,11 +486,28 @@ function recall(
 ) {
   const query = typeof p.query === "string" ? p.query : "";
   const exact = query
-    ? branch.find(
-        (e) =>
-          (!scope || scope.has(e.id)) &&
-          e.id.toLowerCase() === query.toLowerCase(),
-      )
+    ? branch.find((e) => {
+        if (
+          (scope && !scope.has(e.id)) ||
+          e.id.toLowerCase() !== query.toLowerCase()
+        )
+          return false;
+        const row = publicRow(e);
+        if (!row) return false;
+        const isRecallCopy =
+          e.type === "message" &&
+          e.message.role === "toolResult" &&
+          e.message.toolName === "recall_context";
+        if (isRecallCopy) return true;
+        if (p.role && row.role !== p.role) return false;
+        if (
+          typeof p.tool === "string" &&
+          row.tool !== p.tool &&
+          !row.blocks.some((b) => b.tools?.includes(String(p.tool)))
+        )
+          return false;
+        return true;
+      })
     : undefined;
   const image = p.view === "image";
   if (image && !p.sources && !exact)
@@ -747,7 +773,7 @@ with open(${JSON.stringify(loc.sessionFile)}, "rb") as f:
         if leaf not in offsets: raise SystemExit(f"Missing or repeated branch ID: {leaf}")
         f.seek(offsets.pop(leaf))
         entry = json.loads(f.readline())
-        leaf = entry["parentId"]
+        leaf = entry.get("parentId")
         msg = entry.get("message", {})  # role, content (string or block list), details
         # Add your own filter and bounded output here.
 PY`

@@ -152,10 +152,18 @@ const GOAL_HEADING = /^(?:#{1,3}[ \t]*Goal\b|\*\*[ \t]*Goal[ \t]*\*\*)/im;
 export function cleanSummary(raw: string): string | undefined {
   const m = GOAL_HEADING.exec(raw);
   if (!m) return undefined;
-  const text = raw
-    .slice(m.index)
-    .replace(/\r?\n[ \t]*(?:```|~~~)[ \t]*(?:\r?\n)?$/, "")
-    .trim();
+  let openFence: string | undefined;
+  for (const line of raw.slice(0, m.index).split(/\r?\n/)) {
+    const fm = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+    if (!fm) continue;
+    if (!openFence) openFence = fm[1][0];
+    else if (fm[1][0] === openFence) openFence = undefined;
+  }
+  let text = raw.slice(m.index).trim();
+  if (openFence) {
+    const closeRe = new RegExp(`\\r?\\n[ \\t]*${openFence}{3,}[ \\t]*$`);
+    text = text.replace(closeRe, "").trim();
+  }
   if (!text) return undefined;
   const lines = text.split(/\r?\n/);
   const sameLineTail = lines[0]
@@ -235,9 +243,17 @@ export function parseArgs(text: string): {
 
 /** Scoring follows @gotgenes/pi-subagents model-resolver; ties between distinct models are an error. */
 export function resolveModel(input: string, all: M[]): M | string {
-  const query = input.toLowerCase();
+  const query = input.trim().toLowerCase();
+  const formatCandidates = (models: M[]) =>
+    models
+      .map((model) => `  ${modelKey(model)}`)
+      .sort()
+      .join("\n");
+  if (!query)
+    return `Model not found: "${input}". Available models:\n${formatCandidates(all)}`;
   const exact = all.find((m) => modelKey(m).toLowerCase() === query);
   if (exact) return exact;
+  const parts = query.split(/[\s\-/]+/).filter(Boolean);
   let best = 0;
   let hits: M[] = [];
   for (const model of all) {
@@ -253,24 +269,18 @@ export function resolveModel(input: string, all: M[]): M | string {
     else if (name.includes(query))
       score = 40 + (query.length / name.length) * 20;
     else if (
-      query
-        .split(/[\s\-/]+/)
-        .every(
-          (part) =>
-            id.includes(part) ||
-            name.includes(part) ||
-            model.provider.toLowerCase().includes(part),
-        )
+      parts.length > 0 &&
+      parts.every(
+        (part) =>
+          id.includes(part) ||
+          name.includes(part) ||
+          model.provider.toLowerCase().includes(part),
+      )
     )
       score = 20;
     if (score > best) [best, hits] = [score, [model]];
     else if (score === best && score > 0) hits.push(model);
   }
-  const formatCandidates = (models: M[]) =>
-    models
-      .map((model) => `  ${modelKey(model)}`)
-      .sort()
-      .join("\n");
   if (best >= 20 && hits.length === 1) return hits[0];
   if (best >= 20)
     return `Ambiguous model "${input}". Candidates:\n${formatCandidates(hits)}`;
@@ -362,7 +372,7 @@ export function pickAnchor(
 
   if (firstNonEmpty >= 0) {
     const firstTrimmed = rawLines[firstNonEmpty].trim();
-    for (const width of ANCHOR_WIDTHS) {
+    for (const width of [...ANCHOR_WIDTHS, firstTrimmed.length]) {
       const candidate = firstTrimmed.slice(0, width).replace(/[\uD800-\uDBFF]$/, "");
       if (text.includes(candidate) && occursOnce(corpus, candidate))
         return candidate;

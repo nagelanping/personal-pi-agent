@@ -47,7 +47,11 @@ export function log(fields: Record<string, unknown>): void {
   try {
     mkdirSync(dirname(LOG), { recursive: true });
     if (existsSync(LOG) && statSync(LOG).size > MAX_LOG_BYTES) {
-      replaceSync(LOG, `${LOG}.old`);
+      try {
+        replaceSync(LOG, `${LOG}.old`);
+      } catch {
+        /* another process may have rotated the log concurrently */
+      }
     }
     const line = JSON.stringify({
       at: new Date().toISOString(),
@@ -217,22 +221,24 @@ export function capSummaryPayload(value: unknown, budget: number): unknown {
   const capThinking = (thinking: unknown): unknown => {
     if (!isRecord(thinking) || typeof thinking.budget_tokens !== "number")
       return thinking;
+    if (ceiling < 2048) return undefined;
     return {
       ...thinking,
-      budget_tokens: Math.min(
-        thinking.budget_tokens,
-        Math.max(0, ceiling - 1024),
-      ),
+      budget_tokens: Math.min(thinking.budget_tokens, ceiling - 1024),
     };
   };
-  if (payload.thinking !== undefined)
-    payload.thinking = capThinking(payload.thinking);
+  if (payload.thinking !== undefined) {
+    const capped = capThinking(payload.thinking);
+    if (capped === undefined) delete payload.thinking;
+    else payload.thinking = capped;
+  }
   const extra = payload.additionalModelRequestFields;
   if (isRecord(extra) && extra.thinking !== undefined) {
-    payload.additionalModelRequestFields = {
-      ...extra,
-      thinking: capThinking(extra.thinking),
-    };
+    const capped = capThinking(extra.thinking);
+    const nextExtra = { ...extra };
+    if (capped === undefined) delete nextExtra.thinking;
+    else nextExtra.thinking = capped;
+    payload.additionalModelRequestFields = nextExtra;
   }
   return payload;
 }
@@ -278,6 +284,8 @@ function isCacheControlBlock(
   if (api === "anthropic-messages") {
     if (role === "user")
       return isText || block.type === "image" || block.type === "tool_result";
+    if (role === "assistant")
+      return isText || block.type === "tool_use";
     if (role === "system")
       return (
         isText ||
@@ -503,13 +511,19 @@ function systemText(payload: Payload): string {
   if (payload.system !== undefined) parts.push(JSON.stringify(payload.system));
   if (typeof payload.instructions === "string") parts.push(payload.instructions);
   const key = bodyKey(payload);
-  const first = key ? (payload[key] as unknown[])[0] : undefined;
-  if (isSystemItem(first)) parts.push(JSON.stringify(first));
+  if (key) {
+    for (const item of payload[key] as unknown[]) {
+      if (!isSystemItem(item)) break;
+      parts.push(JSON.stringify(item));
+    }
+  }
   return parts.join("\n");
 }
 
 export function isAuxiliaryRequest(payload: Payload): boolean {
-  const capKey = OUTPUT_LIMIT_KEYS.find((name) => payload[name] !== undefined);
+  const capKey = OUTPUT_LIMIT_KEYS.find(
+    (name) => typeof payload[name] === "number",
+  );
   const cap =
     capKey !== undefined
       ? payload[capKey]

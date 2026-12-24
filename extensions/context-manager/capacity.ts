@@ -32,14 +32,18 @@ export function checkCapacity(pi: ExtensionAPI, ctx: ExtensionContext, request: 
       continue;
     }
     input += projectedTokens([m]);
-    if (m.role === 'assistant') {
-      for (const b of m.content) if (b.type === 'thinking') input += tokens(b.thinking);
+    if (m.role === 'assistant' && Array.isArray(m.content)) {
+      for (const b of m.content) if (b.type === 'thinking' && typeof b.thinking === 'string') input += tokens(b.thinking);
     }
     if (m.role === 'system') {
       // Pi appends content but patches named sections and declarations in order.
-      prompt ||= !!m.sections || !!m.content.length;
-      declarations ||= !!m.toolsAdded || !!m.toolsRemoved;
-      for (const [name, value] of Object.entries(m.sections ?? {})) {
+      const sectionEntries = m.sections ? Object.entries(m.sections) : [];
+      const hasContent = typeof m.content === 'string'
+        ? m.content.length > 0
+        : Array.isArray(m.content) && m.content.length > 0;
+      prompt ||= sectionEntries.length > 0 || hasContent;
+      declarations ||= (m.toolsAdded?.length ?? 0) > 0 || (m.toolsRemoved?.length ?? 0) > 0;
+      for (const [name, value] of sectionEntries) {
         if (value === null) sections.delete(name);
         else sections.set(name, value);
       }

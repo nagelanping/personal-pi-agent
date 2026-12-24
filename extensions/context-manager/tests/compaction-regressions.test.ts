@@ -3,7 +3,13 @@ import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { SNAP_KEEP_MS } from "../config.ts";
-import { isAuxiliaryRequest, pruneSnaps, snapFile } from "../replay.ts";
+import {
+  canonMessage,
+  capSummaryPayload,
+  isAuxiliaryRequest,
+  pruneSnaps,
+  snapFile,
+} from "../replay.ts";
 import { fileSection, stripFileSections } from "../shared.ts";
 import { hostModuleURL } from "./pi-test-host.mjs";
 
@@ -54,4 +60,20 @@ test("only the exact file suffix added by Pi is removed", async () => {
     }
   }
   expect(stripFileSections(body, { readFiles: [], modifiedFiles: ["other"] })).toBe(body);
+});
+
+test("capSummaryPayload disables thinking when ceiling < 2048 and canonMessage strips assistant cache_control on anthropic", () => {
+  const capped = capSummaryPayload(
+    { max_tokens: 1500, thinking: { type: "enabled", budget_tokens: 4096 } },
+    1500,
+  ) as Record<string, unknown>;
+  expect(capped.max_tokens).toBe(1500);
+  expect("thinking" in capped).toBe(false);
+
+  const a = {
+    role: "assistant",
+    content: [{ type: "text", text: "ok", cache_control: { type: "ephemeral" } }],
+  };
+  const b = { role: "assistant", content: [{ type: "text", text: "ok" }] };
+  expect(canonMessage(a, "anthropic-messages")).toBe(canonMessage(b, "anthropic-messages"));
 });

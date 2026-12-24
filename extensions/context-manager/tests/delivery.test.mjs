@@ -226,3 +226,25 @@ test("T6: no credit unless configured last, even when a logger serializes the bo
   assert.equal(enabled.prepare(), enabled.payload);
   assert.deepEqual(enabled.end(), [enabled.id]);
 });
+
+test("T6: auxiliary request in the same turn does not discard normal delivery, and image key order is ignored", () => {
+  const h = host();
+  h.start();
+  // Warmup/auxiliary request before the main request must be ignored without clearing turn state.
+  h.emit("before_provider_request", {
+    payload: { model: h.ctx.model.id, stream: true, max_output_tokens: 1, input: [] },
+  });
+  // Reorder keys on input_image block before sending to verify structural comparison.
+  const out = h.payload.input.at(-1).output;
+  if (Array.isArray(out)) {
+    h.payload.input.at(-1).output = out.map((b) =>
+      b.type === "input_image" ? { image_url: b.image_url, type: b.type, detail: b.detail } : b,
+    );
+  }
+  h.prepare();
+  // Auxiliary request after the main request must not clear captured request either.
+  h.emit("before_provider_request", {
+    payload: { model: "other-model", stream: true, input: [] },
+  });
+  assert.deepEqual(h.end(), [h.id]);
+});

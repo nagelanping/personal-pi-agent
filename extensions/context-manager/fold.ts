@@ -154,12 +154,13 @@ export function activeBoundaryIndex(branch: readonly SessionEntry[]): number {
   if (isNativeCodexCompaction(latestCompaction)) {
     return latestCompIdx + 1;
   }
-  return latestCompaction.firstKeptEntryId
-    ? Math.max(
-        0,
-        branch.findIndex((e) => e.id === latestCompaction!.firstKeptEntryId),
-      )
-    : branch.length;
+  if (latestCompaction.firstKeptEntryId) {
+    const idx = branch.findIndex(
+      (e) => e.id === latestCompaction!.firstKeptEntryId,
+    );
+    return idx >= 0 ? idx : latestCompIdx + 1;
+  }
+  return branch.length;
 }
 
 export function listSynopses(branch: readonly SessionEntry[]): FoldRecord[] {
@@ -447,7 +448,9 @@ export function compactedFoldRecords(
       SessionEntry,
       { type: "compaction" }
     >;
-    if (prevComp.firstKeptEntryId) {
+    if (isNativeCodexCompaction(prevComp)) {
+      startIdx = prevCompIdx + 1;
+    } else if (prevComp.firstKeptEntryId) {
       const idx = branch.findIndex((e) => e.id === prevComp.firstKeptEntryId);
       startIdx = idx >= 0 ? idx : prevCompIdx + 1;
     } else {
@@ -875,8 +878,15 @@ export function registerFold(
           throw Error("suspend requires task ID, plan, targets and handoff body");
         const range = groups ? selectResults(groups,branch,projection,p.targets,p.except,suspend)
           : selectFoldRange(branch, projection, startId, endId);
+        const rawLesson = p.lesson;
+        if (
+          rawLesson !== undefined &&
+          (typeof rawLesson !== "string" || rawLesson.length > 600)
+        ) {
+          throw new Error("invalid lesson: must be a string <= 600 chars");
+        }
         const files = collectFoldFiles(branch, range.entryIds);
-        const lesson = lessonFor(branch,range.entryIds,typeof p.lesson==="string"?p.lesson:undefined);
+        const lesson = lessonFor(branch, range.entryIds, rawLesson);
         const handoff = suspend ? `[Suspended ${suspend}; review later corrections and current files before resuming]\n` : "";
         const disclosure = foldDisclosure(
           name,
@@ -1247,7 +1257,7 @@ export function registerFold(
           lesson: plan.lesson,
           ...(plan.suspend ? {
             suspend:plan.suspend,
-            retained:changes.active.filter(c=>c.taskId===plan.suspend && !usedTargets.has(c.id)).map(c=>c.id),
+            retained:[...new Set(changes.active.filter(c=>c.action==="pin" && c.taskId===plan.suspend && !usedTargets.has(c.id)).map(c=>c.id))],
           } : {}),
           body: plan.body,
           targetIds: plan.targetIds,

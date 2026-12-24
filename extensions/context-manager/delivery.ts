@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -92,7 +93,7 @@ function candidates(ctx: ExtensionContext, payload: Payload) {
     )
       continue;
     const expected = output(m.content);
-    if (expected !== undefined && hash(pair[1].output) === hash(expected))
+    if (expected !== undefined && isDeepStrictEqual(pair[1].output, expected))
       versions.set(e.id, hash([m.toolCallId, m.toolName, m.content]));
   }
   if (versions.size)
@@ -137,21 +138,27 @@ export function registerDelivery(pi: ExtensionAPI, finalHandler = false) {
   });
   pi.on("before_provider_request", ({ payload }, ctx) => {
     const active = turn;
-    clear(); // A second hook in the same turn is ambiguous, even if it looks normal.
-    if (
-      !active ||
-      active.request ||
-      !isRecord(payload) ||
-      "toJSON" in payload ||
-      !normal(payload, active.model) ||
-      active.session !== ctx.sessionManager.getSessionId()
-    )
+    if (!active || active.session !== ctx.sessionManager.getSessionId()) return;
+    if (!isRecord(payload) || "toJSON" in payload) {
+      clear();
       return;
+    }
+    if (!normal(payload, active.model)) {
+      // Ignore auxiliary/unrelated requests (e.g. warmup or another model); only a
+      // second normal request in the same turn is ambiguous.
+      return;
+    }
+    if (active.request) {
+      clear();
+      return;
+    }
     const match = candidates(ctx, payload);
-    if (!match) return;
+    if (!match) {
+      clear();
+      return;
+    }
     // Hold only a reference until the boundary. Never rewrite or log the request.
     active.request = { ...match, payload };
-    turn = active;
   });
   return function delivered(
     event: TurnEndEvent,

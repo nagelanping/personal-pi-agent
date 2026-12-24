@@ -31,7 +31,7 @@ function patchFiles(
 ) {
   text = text.replaceAll("\r\n", "\n");
   const requested = Array.from(
-    (pathOf(input) ?? "").matchAll(
+    (pathOf(input) ?? "").replaceAll("\r\n", "\n").matchAll(
       /^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm,
     ),
     (m) => m[1]!,

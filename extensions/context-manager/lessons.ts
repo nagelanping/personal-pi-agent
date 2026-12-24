@@ -5,7 +5,7 @@ import { messageText } from './shared.ts';
 const embedded = 'replace_match [E_MATCH_NOT_ISOLATED]：仅明确要改较长标识符内部片段时用 allowEmbeddedMatch: true；完整名称保持默认，不要连带替换。';
 
 function diagnostic(tool: string, raw: string) {
-  const line = raw.trim().split('\n', 1)[0].replace(/^Error:\s*/i, '');
+  const line = raw.trim().split(/\r?\n/, 1)[0].replace(/^Error:\s*/i, '');
   if (tool === 'replace_match' && /^\[?E_MATCH_NOT_ISOLATED\b/.test(line)) return embedded;
   if (line === `Validation failed for tool "${tool}":`) {
     const errors = raw.split(/\r?\n\s*Received arguments:/, 1)[0].trim().split(/\r?\n/).slice(1);
@@ -38,9 +38,9 @@ export function lessonFor(branch: readonly SessionEntry[], ids: readonly string[
       if (m.role === 'user') {
         calls.clear();
         failures.clear();
-      } else {
-        for (const b of m.content) if (b.type === 'toolCall')
-          calls.set(b.id, { name: b.name, args: b.arguments, turn: id });
+      } else if (Array.isArray(m.content)) {
+        for (const b of m.content) if (b.type === 'toolCall' && b.arguments && typeof b.arguments === 'object')
+          calls.set(b.id, { name: b.name, args: b.arguments as Record<string, unknown>, turn: id });
       }
       const label = m.role === 'user' ? /^(?:更正|纠正|correction)[:：]\s*(.+)/i : /^(?:经验|lesson)[:：]\s*(.+)/i;
       for (const line of messageText(m).split('\n')) {

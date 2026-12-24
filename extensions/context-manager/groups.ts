@@ -10,6 +10,22 @@ export interface ToolGroup {
 
 const management = new Set(["context_status", "fold_context", "recall_context", "manage_context"]);
 
+function sameExceptShortenedFold(raw: readonly unknown[], projected: readonly unknown[]): boolean {
+  if (raw.length !== projected.length) return false;
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i], b = projected[i];
+    if (isDeepStrictEqual(a, b)) continue;
+    if (
+      isRecord(a) && isRecord(b) &&
+      a.type === "toolCall" && b.type === "toolCall" &&
+      a.name === "fold_context" && b.name === "fold_context" &&
+      a.id === b.id
+    ) continue;
+    return false;
+  }
+  return true;
+}
+
 function protection(call: Payload, result: Payload, retiring: boolean): string | undefined {
   if (retiring && call.name==="recall_context" && result.isError===false) return;
   if (management.has(String(call.name))) return "management";
@@ -82,8 +98,11 @@ export function toolGroups(
     const e = messages[i];
     if (e.type !== "message" || e.message.role !== "assistant") continue;
     const m = e.message, projected = visible.get(e.id)?.[0];
-    if (!Array.isArray(m.content) || !["toolUse", "stop"].includes(m.stopReason) || blocked.has(e.id) || edited.has(e.id) ||
-        projected?.role !== "assistant" || !isDeepStrictEqual(projected.content, m.content)) continue;
+    if (!Array.isArray(m.content) || !["toolUse", "stop"].includes(m.stopReason) || blocked.has(e.id) ||
+        projected?.role !== "assistant" || !Array.isArray(projected.content) ||
+        (edited.has(e.id)
+          ? !sameExceptShortenedFold(m.content, projected.content)
+          : !isDeepStrictEqual(projected.content, m.content))) continue;
     const batch = m.content.filter(c => c.type === "toolCall");
     if (!batch.length || batch.some(c => !c.name || ambiguous.has(c.id))) continue;
     const byId = new Map(batch.map(c => [c.id, c]));

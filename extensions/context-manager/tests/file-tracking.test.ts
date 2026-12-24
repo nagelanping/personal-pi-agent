@@ -249,8 +249,15 @@ test('T1 unknown ledger distinguishes a colon-bearing path from its completed pr
   const p = call('p', 'apply_patch', {
     input: '*** Begin Patch\r\n*** Add File: report\r\n*** Add File: report: final.txt\r\n*** End Patch',
   });
-  const content = 'error\r\nCompleted operations (not rolled back):\r\nA report\r\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\r\nreport: final.txt: stat failed\r\nInspect the affected paths before retrying.';
+  const content = 'error\nCompleted operations (not rolled back):\nA report\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\nreport: final.txt: stat failed\nInspect the affected paths before retrying.';
   assert.deepEqual(files([p], result(p, {isError: true, content})), {
     readFiles: [], modifiedFiles: ['report'], unverifiedFiles: ['report: final.txt'],
+  });
+  // CRLF input with partial failure and details.completed must not leak \r into unverifiedFiles.
+  const crlf = call('p2', 'apply_patch', {
+    input: '*** Begin Patch\r\n*** Add File: ok.ts\r\n*** Delete File: rest.ts\r\n*** End Patch',
+  });
+  assert.deepEqual(files([crlf], result(crlf, { isError: true, details: { completed: ['A ok.ts'] } })), {
+    readFiles: [], modifiedFiles: ['ok.ts'], unverifiedFiles: ['rest.ts'],
   });
 });

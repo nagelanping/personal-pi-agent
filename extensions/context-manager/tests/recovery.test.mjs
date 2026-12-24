@@ -655,3 +655,52 @@ test('T9: a branch without a cut discards a prior transient recovery message', a
   const budget = messages => preflightCapacity({}, h.ctx, { messages });
   assert.deepEqual(budget(stale), budget(current));
 });
+
+test("recovery ignores invalid unpinned visible recall image and keeps folded later user correction", async () => {
+  const h = await host();
+  h.branch.length = 0;
+  h.msg("u1", { role: "user", content: "初始要求：允许发布。" });
+  h.add("pin-u1", {
+    type: "custom",
+    customType: "context-manager.retention",
+    data: {
+      version: 1,
+      opId: "p1",
+      items: [{ id: "u1", owner: "user", scope: "branch", action: "pin" }],
+    },
+  });
+  h.msg("u2", { role: "user", content: "更正：禁止发布。" });
+  h.msg("a2", { role: "assistant", stopReason: "stop", content: [text("确认禁止。")] });
+  h.add("f2", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "f2",
+      name: "rule",
+      core: "folded rule",
+      body: "",
+      lesson: "禁止发布。（来源：u2）",
+      targetIds: ["u2", "a2"],
+      turnCount: 1,
+      tokens: 20,
+    },
+  });
+  h.add("e2a", { type: "context_edit", targetId: "u2", replacement: { content: "[Folded context: synopsis/rule]" } });
+  h.add("e2b", { type: "context_edit", targetId: "a2", replacement: null });
+  h.add("cut", { type: "compaction", summary: "## Goal\nReview.", tokensBefore: 100, firstKeptEntryId: "cut" });
+  // Visible unpinned recall_context image copy with non-vision model must not create a gap.
+  h.msg("r-img", {
+    role: "toolResult",
+    toolCallId: "rc1",
+    toolName: "recall_context",
+    isError: false,
+    content: [{ type: "image", mimeType: "image/png", data: "invalid" }],
+    details: { recallVersion: 1, sources: [{ entryId: "u1", block: 0, fingerprint: "x" }] },
+  });
+  h.msg("a-after", { role: "assistant", stopReason: "stop", content: [text("done")] });
+  h.ctx.model = { ...h.ctx.model, input: ["text"] };
+  const wire = JSON.stringify(convertToLlm(await h.request()));
+  assert.match(wire, /禁止发布/);
+  assert.doesNotMatch(wire, /r-img/);
+});

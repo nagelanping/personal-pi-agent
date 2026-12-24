@@ -1222,6 +1222,41 @@ export function runSelftest(): void {
         /^snap-[0-9a-f]{32}\.json$/.test(basename(snapReserved)),
       "snapFile uses fixed-length hash names safe from MAX_PATH, reserved names, and case collisions",
     );
+
+    // ── cleanSummary trailing code fence, resolveModel blank/separator queries, long single-line pickAnchor ──
+    const withCodeBlock = "## Goal\nVerify build.\n\n## Verification\n```bash\nbun test\n```";
+    assert(
+      cleanSummary(withCodeBlock) === withCodeBlock,
+      "cleanSummary preserves trailing code block closing fence",
+    );
+    assert(
+      cleanSummary("Preamble:\n```markdown\n## Goal\nDone.\n```\n\n\n") === "## Goal\nDone.",
+      "cleanSummary strips outer fence even with multiple trailing newlines",
+    );
+    const dummyModel = {
+      provider: "mock",
+      id: "chat-1",
+      name: "Chat",
+      api: "openai-completions",
+      baseUrl: "https://invalid.example",
+      reasoning: false,
+      input: ["text"],
+      contextWindow: 128000,
+      maxTokens: 4096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    } as M;
+    assert(
+      typeof resolveModel("", [dummyModel]) === "string" &&
+        typeof resolveModel("---", [dummyModel]) === "string",
+      "resolveModel rejects blank and separator-only queries",
+    );
+    const longPrefix = "a".repeat(250);
+    const longFirst = { role: "user", content: `${longPrefix} unique-tail` };
+    const longOlder = { role: "user", content: `${longPrefix} older-tail` };
+    assert(
+      pickAnchor(longFirst, [longOlder, longFirst]) === `${longPrefix} unique-tail`,
+      "pickAnchor tries full first line when longer than 240 chars",
+    );
   }
 }
 

@@ -11,7 +11,7 @@ function recoveryHint(id: string, call: Payload, result: Payload) {
         Array.isArray(details.sources) && details.sources.length)) {
     // Synopsis pages and snippets have no addressable original copy.
     const args = isRecord(call.arguments) ? call.arguments : {};
-    if (args.query !== undefined || args.sources || args.view || args.role || args.tool)
+    if (args.query !== undefined || args.terms !== undefined || args.session !== undefined || args.sources || args.view || args.role || args.tool)
       return `repeat recall_context call ${call.id}`;
     const { name, cursor, limit } = args;
     return `recall_context(${JSON.stringify({ name, cursor, limit })})`;

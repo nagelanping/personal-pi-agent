@@ -69,9 +69,15 @@ ${contexts[Number(process.env.T7_GROUP)-1]}
 // no tool execution, no estimate of task success, recurrence or comparative advantage.
 test('T7: keep distinct Pi validation details but not echoed arguments', () => {
   const rows = ['mode', 'page'].flatMap(key => attempt(key, {},
-    `Validation failed for tool "search":\n  - ${key}: required\n\nReceived arguments:\nprivate`, 'search'));
+    `Validation failed for tool "search":\r\n  - ${key}: required\r\n\r\nReceived arguments:\r\nprivate`, 'search'));
   const result = lesson(rows)!;
   expect(result).toContain('mode: required');
   expect(result).toContain('page: required');
   expect(result).not.toContain('private');
+  // Malformed toolCall with null arguments must not throw.
+  const malformed = [
+    { id: 'a', type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'search', arguments: null }] } },
+    { id: 'r', type: 'message', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'search', isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  ];
+  expect(lesson(malformed)).toBeUndefined();
 });

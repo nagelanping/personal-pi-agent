@@ -128,4 +128,10 @@ test('T11: exact fit accepts, one more input token refuses; unknown window is no
   ctx.model = undefined;
   assert.equal(check(1001).window, null);
   assert.equal(check(1001).fits, true);
+  // Empty sections/toolsAdded/missing content on a system message must fall back to prompt and tool declarations.
+  const baseline = checkCapacity(pi, ctx, { messages: [] }).input;
+  const emptySys = checkCapacity(pi, ctx, {
+    messages: [{ role: 'system', sections: {}, toolsAdded: [], toolsRemoved: [] }],
+  }).input;
+  assert.ok(emptySys >= baseline, 'empty system patches must not zero out prompt or tool declarations');
 });

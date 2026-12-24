@@ -418,9 +418,9 @@ function evidence(
         if (
           b.value.type === "image" &&
           validateImageBlock({ image: b.value, truncated: b.truncated }, vision)
-        )
-          gaps.add(e.id);
-        else {
+        ) {
+          if (needed.has(e.id)) gaps.add(e.id);
+        } else {
           visible.add(b.key);
           if (b.row.role === "user") visibleUsers.add(b.row.id);
         }
@@ -503,7 +503,7 @@ function evidence(
       content.push(text(`\n[${label}${hint}]`));
       // A timeline link is not evidence. A partial copy is not a whole message.
       const covered = later.filter((e) => {
-        if (edits.has(e.id) || inline) return true;
+        if (inline) return true;
         if (e.type === "message" && messages.some((m) => isDeepStrictEqual(m, e.message)))
           return true;
         if (!quotedUsers.has(e.id) && !visibleUsers.has(e.id)) return false;

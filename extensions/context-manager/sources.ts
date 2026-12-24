@@ -181,8 +181,8 @@ export function projectionVersions(projection?: SessionProjection) {
   };
 }
 export function parseSource(raw: unknown): Source {
-  if (typeof raw === "string" && raw) return { entryId: raw };
-  if (!isRecord(raw) || typeof raw.entryId !== "string")
+  if (typeof raw === "string" && raw.trim()) return { entryId: raw };
+  if (!isRecord(raw) || typeof raw.entryId !== "string" || !raw.entryId.trim())
     throw Error("invalid source");
   for (const k of ["block", "start", "end"])
     if (

@@ -146,6 +146,7 @@ export default function contextManager(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     pending = undefined;
+    nativePick = undefined;
     snaps.clear();
     candidates.clear();
     dirty.clear();
@@ -178,6 +179,7 @@ export default function contextManager(pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     flush();
     pending = undefined;
+    nativePick = undefined;
     snaps.clear();
     candidates.clear();
     dirty.clear();
@@ -244,11 +246,10 @@ export default function contextManager(pi: ExtensionAPI): void {
   // A 200 makes this a replay candidate, not proof of a cache write or successful stream.
   // Rejected requests must not replace the last accepted prefix.
   pi.on("after_provider_response", (e, ctx) => {
-    if (e.status !== 200) return;
     const key = `${ctx.sessionManager.getSessionId()}|${modelKey(ctx.model)}`;
     const snap = candidates.get(key);
-    if (!snap) return;
     candidates.delete(key);
+    if (e.status !== 200 || !snap) return;
     snaps.set(key, snap);
     dirty.add(key);
   });
@@ -327,11 +328,11 @@ export default function contextManager(pi: ExtensionAPI): void {
       cw: cur.contextWindow,
       thinking: String(ctx.thinkingLevel ?? ""),
       entries: event.branchEntries.length,
-      forced: args.c,
+      forced: args.c && !args.nc,
       effort: args.effort,
     };
     try {
-      if (args.model) {
+      if (args.model !== undefined) {
         const r = resolveModel(args.model, ctx.modelRegistry.getAvailable());
         if (typeof r === "string") {
           ctx.ui.notify(r, "error");
