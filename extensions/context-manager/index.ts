@@ -17,6 +17,7 @@ import {
 } from "./config.ts";
 import { collectCompactedFoldFiles, registerFold } from "./fold.ts";
 import { registerDelivery } from "./delivery.ts";
+import { inventory, registerRecovery } from "./recovery.ts";
 import { registerRecall } from "./recall.ts";
 import {
   bodyKey,
@@ -122,6 +123,7 @@ export default function contextManager(pi: ExtensionAPI): void {
     onCommitted: () => candidates.clear(),
   });
   registerRecall(pi);
+  registerRecovery(pi);
 
   let nativePick: NativePick | null | undefined;
   const nativeChoice = (ctx: ExtensionContext): NativePick | null => {
@@ -272,6 +274,7 @@ export default function contextManager(pi: ExtensionAPI): void {
       );
       return { cancel: true };
     }
+    const recovery = inventory(event.branchEntries);
     const latestCompaction = [...event.branchEntries]
       .reverse()
       .find((e) => e.type === "compaction");
@@ -279,7 +282,14 @@ export default function contextManager(pi: ExtensionAPI): void {
     if (isNativeCodex(cur)) {
       // 默认 `/compact`、`/compact -codex` 与自动压缩交由 pi-codex-native 执行服务端压缩；
       // 仅在手动显式指定 `-c`/`-nc` 时由本扩展接管普通压缩。
-      if (event.reason !== "manual" || (!args.c && !args.nc)) return undefined;
+      if (event.reason !== "manual" || (!args.c && !args.nc)) {
+        if (recovery.protections.some((c) => c.action === "pin"))
+          ctx.ui.notify(
+            "Codex 检查点无法保证固定原文在场；需要持续可见时请在建立检查点前选择本地压缩 /compact -nc。",
+            "warning",
+          );
+        return undefined;
+      }
       if (opaqueCodexPrior && args.nc) {
         ctx.ui.notify(
           "context-manager: cannot run /compact -nc over an opaque Codex server checkpoint without a readable summary; use /compact -codex.",
@@ -452,7 +462,7 @@ export default function contextManager(pi: ExtensionAPI): void {
                 firstKeptEntryId: event.preparation.firstKeptEntryId,
                 tokensBefore: event.preparation.tokensBefore,
                 usage: r.usage,
-                details: files,
+                details: { ...files, recovery },
               },
             };
           }
@@ -481,12 +491,16 @@ export default function contextManager(pi: ExtensionAPI): void {
       cur,
       args.focus,
       stat,
+      recovery,
     );
   });
 }
 
 // ponytail: one runnable check, no framework. `CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts`.
-if (process.env.CONTEXT_MANAGER_SELFTEST || process.env.COMPACT_CACHE_SELFTEST) {
+if (
+  process.env.CONTEXT_MANAGER_SELFTEST ||
+  process.env.COMPACT_CACHE_SELFTEST
+) {
   import("./selftest.ts")
     .then(({ runSelftest }) => runSelftest())
     .catch((err) => {

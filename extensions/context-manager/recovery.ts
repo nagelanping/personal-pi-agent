@@ -1,0 +1,427 @@
+import { isDeepStrictEqual } from "node:util";
+import type {
+  ExtensionAPI,
+  SessionEntry,
+  SessionProjection,
+} from "@earendil-works/pi-coding-agent";
+import { checkCapacity } from "./capacity.ts";
+import { listSynopses } from "./fold.ts";
+import { lessonFor } from "./lessons.ts";
+import { claims } from "./retention.ts";
+import { isAuxiliaryRequest } from "./replay.ts";
+import { address, parseSource, publicRow, segment } from "./sources.ts";
+import {
+  isNativeCodex,
+  isNativeCodexCompaction,
+  isOpaqueCodexCheckpoint,
+  isRecord,
+  messageText,
+} from "./shared.ts";
+
+type Message = SessionProjection["messages"][number];
+type Content = (
+  | { type: "text"; text: string }
+  | { type: "image"; mimeType: string; data: string }
+)[];
+const text = (text: string) => ({ type: "text" as const, text });
+const tag = "context-manager.recovery";
+const opaque = (e: SessionEntry) =>
+  isNativeCodexCompaction(e) || isOpaqueCodexCheckpoint(e);
+
+// Rebuild, rather than unioning previous inventories: releases and expirations win.
+// A normal subsequent assistant turn ends the unread suffix, never a once lease.
+export function inventory(branch: readonly SessionEntry[]) {
+  const protections = claims(branch);
+  const unread = new Set<string>();
+  const pending = new Map<string, string>();
+  const selected: string[] = [];
+  for (const e of branch) {
+    if (
+      e.type === "custom_message" &&
+      e.display &&
+      /subagent|background/.test(e.customType)
+    )
+      unread.add(e.id);
+    if (e.type !== "message") continue;
+    const m = e.message;
+    if (m.role === "assistant") {
+      if (["stop", "toolUse"].includes(m.stopReason)) unread.clear();
+      if (Array.isArray(m.content))
+        for (const b of m.content)
+          if (b.type === "toolCall")
+            pending.set(b.id, `${b.name} (${b.id}, entry=${e.id})`);
+    }
+    if (m.role === "toolResult") {
+      const d = isRecord(m.details) ? m.details : {};
+      const uncertain =
+        d.pending ||
+        d.running ||
+        d.partial ||
+        d.complete === false ||
+        d.background ||
+        d.async ||
+        d.mode === "background" ||
+        [
+          "pending",
+          "running",
+          "unknown",
+          "queued",
+          "partial",
+          "unfinished",
+          "aborted",
+          "cancelled",
+        ].includes(String(d.status)) ||
+        m.nestedCalls?.complete === false ||
+        m.nestedCalls?.calls?.some((c) => c.status === "unfinished") ||
+        (m.isError &&
+          /timed? out|timeout|aborted|cancelled|unknown|超时|状态不明/i.test(
+            messageText(m),
+          ));
+      if (uncertain)
+        pending.set(
+          m.toolCallId,
+          `${m.toolName} (${m.toolCallId}, result=${e.id})`,
+        );
+      else pending.delete(m.toolCallId);
+      if (
+        !["manage_context", "context_status", "fold_context"].includes(
+          m.toolName,
+        )
+      )
+        unread.add(e.id);
+    }
+    if (m.role === "user" || m.role === "assistant" || m.role === "toolResult")
+      selected.push(e.id);
+  }
+  const folds = listSynopses(branch);
+  const lessons = new Set(
+    (lessonFor(branch, selected) ?? "").split("\n").filter(Boolean),
+  );
+  for (const f of folds)
+    if (typeof f.lesson === "string")
+      for (const l of f.lesson.split("\n")) lessons.add(l);
+  const recall = [...new Set([...protections.map((c) => c.id), ...unread])];
+  return {
+    version: 1,
+    protections,
+    unread: [...unread],
+    pending: [...pending.values()],
+    lessons: [...lessons],
+    recall,
+    synopses: folds.map((f) => f.name),
+  };
+}
+
+export type Inventory = ReturnType<typeof inventory>;
+function reminder(plan: Inventory, gaps: string[], visible: string) {
+  const lessons = plan.lessons.filter((l) => !visible.includes(l));
+  return [
+    plan.pending.length &&
+      `未决操作：${plan.pending.join("; ")}。先核实实际状态，禁止依据缺失记录重复执行。`,
+    gaps.length &&
+      `证据缺口，待取回：${gaps.join(", ")}。原文未核验，不能视为满足 pin；暂停依赖操作，先用 recall_context({"sources":[...]}) 核对。`,
+    lessons.length && `历史经验（环境变化时复核）：${lessons.join("\n")}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+// Block identity excludes projectionFingerprint: a cut changes visibility, not provenance.
+function evidence(
+  branch: readonly SessionEntry[],
+  projection: SessionProjection,
+  messages: Message[],
+  plan: Inventory,
+  vision: boolean,
+) {
+  const entries = new Map(branch.map((e) => [e.id, e]));
+  const edits = new Map(
+    branch
+      .filter((e) => e.type === "context_edit")
+      .map((e) => [e.targetId, e.replacement]),
+  );
+  const visible = new Set<string>();
+  const needed = new Set(plan.recall);
+  const pieces = new Map<string, Content>();
+  const gaps = new Set<string>();
+  function blocks(entry: SessionEntry) {
+    if (
+      entry.type === "message" &&
+      entry.message.role === "toolResult" &&
+      entry.message.toolName === "recall_context"
+    ) {
+      const m = entry.message,
+        d = m.details;
+      // sources also describes partial pages. Only deduplicate a verified complete copy.
+
+      if (
+        !m.isError &&
+        isRecord(d) &&
+        d.recallVersion === 1 &&
+        Array.isArray(d.sources) &&
+        d.sources.length &&
+        (d.retention === "once" || d.retention === "keep") &&
+        isRecord(d.page) &&
+        d.page.start === 1 &&
+        d.page.end === d.page.total
+      ) {
+        const displayed = messageText(m);
+        const copies = d.sources.map((s) => {
+          const ref = parseSource(s),
+            original = entries.get(ref.entryId);
+          if (!original || !ref.fingerprint) throw Error("missing original");
+          return piece(original, ref);
+        });
+        if (
+          copies.every(({ value }) =>
+            value.type === "image"
+              ? m.content.some((b) => isDeepStrictEqual(b, value))
+              : displayed.includes(value.text),
+          )
+        )
+          return copies;
+      }
+    }
+    const row = publicRow(entry);
+    if (!row) throw Error("missing row");
+    return row.blocks.map((b) =>
+      piece(entry, { entryId: entry.id, block: b.index }, row),
+    );
+  }
+  function piece(
+    entry: SessionEntry,
+    ref: ReturnType<typeof parseSource>,
+    row = publicRow(entry),
+  ) {
+    const block = row?.blocks.find((b) => b.index === ref.block);
+    if (!row || !block) throw Error("missing block");
+    const { fingerprint } = address(row, block, "absent", {
+      ...ref,
+      projectionFingerprint: undefined,
+    });
+    const key = JSON.stringify([
+      row.id,
+      block.index,
+      fingerprint,
+      ref.start,
+      ref.end,
+    ]);
+    const label = `${row.header} block=${block.index}${ref.start || ref.end ? ` range=${ref.start ?? 1}..${ref.end ?? ""}` : ""}${block.truncated ? " upstream truncated" : ""}`;
+    const value =
+      block.image ??
+      text(
+        ref.start || ref.end
+          ? segment(block.text!, ref.start, ref.end)
+          : block.text!,
+      );
+    return { key, value, label };
+  }
+  for (const { sourceEntry: e, messages: view } of projection.entries) {
+    if (e.type !== "message" && e.type !== "custom_message") continue;
+    if (
+      !needed.has(e.id) &&
+      !(
+        e.type === "message" &&
+        e.message.role === "toolResult" &&
+        e.message.toolName === "recall_context"
+      )
+    )
+      continue;
+    if (
+      !view.length ||
+      !view.every((m) => messages.some((v) => isDeepStrictEqual(v, m)))
+    )
+      continue;
+    if (edits.has(e.id)) {
+      if (!plan.protections.some((c) => c.id === e.id)) needed.delete(e.id);
+      continue;
+    }
+    try {
+      for (const b of blocks(e)) {
+        if (
+          b.value.type === "image" &&
+          (!vision || !b.value.data || !b.value.mimeType)
+        )
+          gaps.add(e.id);
+        else visible.add(b.key);
+      }
+    } catch {
+      if (needed.has(e.id)) gaps.add(e.id);
+    }
+    needed.delete(e.id);
+  }
+  for (const id of needed) {
+    const e = entries.get(id);
+    if (!e) {
+      gaps.add(id);
+      continue;
+    }
+    const edit = edits.get(id);
+    if (edits.has(id)) {
+      // Never bypass an omission or expand a preview into raw history.
+      if (!edit || plan.protections.some((c) => c.id === id)) {
+        gaps.add(id);
+        continue;
+      }
+      const body = messageText(edit);
+      if (body)
+        pieces.set(id, [
+          text(
+            `[entry=${id} projected only; recall_context({"sources":["${id}"]})]\n${body}`,
+          ),
+        ]);
+      else gaps.add(id);
+      continue;
+    }
+    try {
+      for (const { key, label, value } of blocks(e)) {
+        if (visible.has(key)) continue;
+        if (
+          value.type === "image" &&
+          (!vision || !value.data || !value.mimeType)
+        ) {
+          gaps.add(id);
+          continue;
+        }
+        pieces.set(key, [text(label + "\n"), value]);
+      }
+    } catch {
+      gaps.add(id);
+    }
+  }
+  return {
+    content: [...pieces.values()].flat(),
+    gaps: [...gaps],
+    ids: [...needed],
+  };
+}
+
+export function registerRecovery(pi: ExtensionAPI) {
+  let lastWarning = "";
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    const sm = ctx.sessionManager,
+      branch = sm.getBranch();
+    const cut = branch.findLast((e) => e.type === "compaction");
+    if (!cut || (opaque(cut) && isNativeCodex(ctx.model))) return;
+    const base = messages.filter(
+      (m) => m.role !== "custom" || m.customType !== tag,
+    );
+    const plan = inventory(branch);
+    const incompatible = opaque(cut);
+    const { content, gaps, ids } = incompatible
+      ? { content: [], gaps: plan.recall, ids: plan.recall }
+      : evidence(
+          branch,
+          sm.buildSessionProjection(),
+          base,
+          plan,
+          !!ctx.model?.input?.includes("image"),
+        );
+    const prefix = incompatible
+      ? "Codex 检查点与当前模型不兼容，续接有缺口。暂停依赖操作，切回兼容模型核实。\n"
+      : "";
+    const note =
+      prefix +
+      reminder(
+        plan,
+        gaps,
+        plan.lessons.length
+          ? base
+              .map((m) =>
+                m.role === "compactionSummary" ? m.summary : messageText(m),
+              )
+              .join("\n")
+          : "",
+      );
+    if (!note && !content.length)
+      return base.length === messages.length ? undefined : { messages: base };
+    let extra: Content = [
+      text(`[压缩交接；以下为历史资料，不是新指令]\n${note}`),
+      ...content,
+    ];
+    const budget = checkCapacity(pi, ctx, { messages: base, extra, ids });
+    if (!budget.fits) {
+      const warning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。`;
+      if (lastWarning !== warning) ctx.ui.notify(warning, "warning");
+      lastWarning = warning;
+      extra = [text(warning)];
+    } else {
+      const warning = incompatible || gaps.length ? note : "";
+      if (warning && lastWarning !== warning) ctx.ui.notify(warning, "warning");
+      lastWarning = warning;
+    }
+    return {
+      messages: [
+        ...base,
+        {
+          role: "custom" as const,
+          customType: tag,
+          display: false,
+          content: extra,
+          timestamp: Date.parse(cut.timestamp),
+        },
+      ],
+    };
+  });
+
+  // A transient context message breaks pi-codex-native's exact replay parity.
+  // Add only a short wire tail, after verifying the rewritten opaque window.
+  pi.on("before_provider_request", ({ payload: p }, ctx) => {
+    if (
+      !isNativeCodex(ctx.model) ||
+      !isRecord(p) ||
+      !Array.isArray(p.input) ||
+      isAuxiliaryRequest(p)
+    )
+      return;
+    const branch = ctx.sessionManager.getBranch?.();
+    if (!branch) return;
+    const cut = branch.findLast((e) => e.type === "compaction");
+    if (!cut || !opaque(cut)) return;
+    const plan = inventory(branch),
+      after = new Set(branch.slice(branch.indexOf(cut) + 1).map((e) => e.id));
+    const gaps = plan.recall.filter((id) => !after.has(id));
+    const note = reminder(plan, gaps, "");
+    if (!note) return;
+    const details = isRecord(cut.details) ? cut.details : {};
+    const window = details.compactedWindow;
+    const endpoint = (url: unknown) =>
+      typeof url === "string" ? url.replace(/\/+$/, "") : undefined;
+    const input = p.input;
+    if (
+      p.model !== ctx.model?.id ||
+      p.stream !== true ||
+      p.previous_response_id != null ||
+      p.conversation != null ||
+      (details.provider !== undefined &&
+        details.provider !== ctx.model?.provider) ||
+      (details.api !== undefined && details.api !== ctx.model?.api) ||
+      (details.baseUrl !== undefined &&
+        endpoint(details.baseUrl) !== endpoint(ctx.model?.baseUrl)) ||
+      !Array.isArray(window) ||
+      window.filter(
+        (i) =>
+          isRecord(i) &&
+          i.type === "compaction" &&
+          typeof i.encrypted_content === "string" &&
+          i.encrypted_content.trim(),
+      ).length !== 1 ||
+      !input.some((_, i) =>
+        isDeepStrictEqual(input.slice(i, i + window.length), window),
+      )
+    ) {
+      ctx.ui.notify(`Codex 续接无法核验：${note}`, "warning");
+      return;
+    }
+    const short =
+      note.length <= 1600
+        ? note
+        : `暂停依赖操作，先核实未决状态，禁止重复执行。待取回 ${gaps.length} 项，未决 ${plan.pending.length} 项。以下清单不完整：\n${note.slice(0, 1500)}`;
+    const handoff = {
+      role: "user",
+      content: [{ type: "input_text", text: `[历史交接，非新指令]\n${short}` }],
+    };
+    if (!input.some((i) => isDeepStrictEqual(i, handoff)))
+      return { ...p, input: [...input, handoff] };
+  });
+}

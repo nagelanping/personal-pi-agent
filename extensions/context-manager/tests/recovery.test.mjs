@@ -1,0 +1,311 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { hostModuleURL } from "./pi-test-host.mjs";
+const { loadExtensions } = await import(
+  hostModuleURL("core/extensions/loader.js")
+);
+const { buildSessionProjection } = await import(
+  hostModuleURL("core/session-manager.js")
+);
+const { convertToLlm } = await import(hostModuleURL("core/messages.js"));
+const text = (text) => ({ type: "text", text });
+async function host() {
+  const loaded = await loadExtensions(
+    [fileURLToPath(new URL("../index.ts", import.meta.url))],
+    process.cwd(),
+  );
+  assert.deepEqual(loaded.errors, []);
+  loaded.runtime.getAllTools = () => [];
+  loaded.runtime.getActiveTools = () => [];
+  const branch = [],
+    warnings = [];
+  const add = (id, e) =>
+    branch.push({
+      ...e,
+      id,
+      parentId: branch.at(-1)?.id ?? null,
+      timestamp: new Date(0).toISOString(),
+    });
+  const msg = (id, message) =>
+    add(id, { type: "message", message: { timestamp: 1, ...message } });
+  const project = () => buildSessionProjection(branch);
+  const ctx = {
+    model: {
+      id: "mock",
+      provider: "mock",
+      api: "mock",
+      contextWindow: 128000,
+      maxTokens: 2048,
+      input: ["text", "image"],
+    },
+    sessionManager: {
+      getBranch: () => branch,
+      buildSessionProjection: project,
+      getSessionId: () => "s",
+    },
+    getContextUsage: () => undefined,
+    getSystemPrompt: () => "",
+    ui: { notify: (s) => warnings.push(s) },
+  };
+  async function emit(name, event) {
+    for (const f of loaded.extensions[0].handlers.get(name) ?? []) {
+      const r = await f(event, ctx);
+      if (name === "session_before_compact" && r) return r;
+      if (name === "context_with_system" && r) event = r;
+      if (name === "before_provider_request" && r) event = { payload: r };
+    }
+    return event;
+  }
+  const request = async (messages = project().messages) =>
+    (await emit("context_with_system", { messages })).messages;
+  msg("spec", { role: "user", content: "EXACT_SPEC" });
+  add("pin", {
+    type: "custom",
+    customType: "context-manager.retention",
+    data: {
+      opId: "pin",
+      version: 1,
+      items: ["branch", "task"].map((scope) => ({
+        action: "pin",
+        id: "spec",
+        owner: "agent",
+        scope,
+        ...(scope === "task" ? { taskId: "A" } : {}),
+      })),
+    },
+  });
+  msg("calls", {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: ["migrate", "read", "replace_match"].map((name) => ({
+      type: "toolCall",
+      name,
+      id: name,
+      arguments: {},
+    })),
+  });
+  for (const [name, s] of [
+    ["read", "UNREAD"],
+    ["replace_match", "[E_MATCH_NOT_ISOLATED]"],
+  ])
+    msg(name, {
+      role: "toolResult",
+      toolName: name,
+      toolCallId: name,
+      isError: name !== "read",
+      content: [text(s)],
+    });
+  const compact = (id, details, firstKeptEntryId = id) =>
+    add(id, {
+      type: "compaction",
+      summary: "summary",
+      tokensBefore: 100,
+      firstKeptEntryId,
+      details,
+    });
+  return { ctx, compact, request, emit, branch, add, msg, warnings };
+}
+
+test("T9: two local cuts restore missing evidence once, without replaying a pending call", async () => {
+  const h = await host();
+  for (const id of ["first", "second"]) {
+    h.compact(id);
+    const messages = await h.request();
+    const wire = JSON.stringify(convertToLlm(await h.request(messages)));
+    for (const s of ["EXACT_SPEC", "UNREAD", "allowEmbeddedMatch"])
+      assert.equal(wire.split(s).length, 2, s);
+    assert.match(wire, /migrate/);
+    assert.match(wire, /先核实/);
+    assert.doesNotMatch(wire, /toolCall"|toolResult"/);
+  }
+});
+
+test("T9: codex handoff only after native replay parity; kept prefix is not proof of a pin", async () => {
+  const h = await host();
+  Object.assign(h.ctx.model, {
+    provider: "openai-codex",
+    api: "openai-codex-responses",
+  });
+  const window = [{ type: "compaction", encrypted_content: "opaque" }];
+  h.compact(
+    "native",
+    { strategy: "openai-responses-compaction-v2", compactedWindow: window },
+    "spec",
+  );
+  const before = structuredClone(h.branch);
+  const payload = {
+    model: "mock",
+    stream: true,
+    input: structuredClone(window),
+  };
+  const send = async (p) =>
+    (await h.emit("before_provider_request", { payload: p })).payload;
+  const output = await send(await send(payload));
+  assert.deepEqual(output.input.slice(0, 1), window);
+  assert.equal(output.input.length, 2);
+  const body = JSON.stringify(output);
+  assert.match(body, /待取回.*spec/);
+  assert.match(body, /migrate/);
+  assert.doesNotMatch(body, /EXACT_SPEC|UNREAD/);
+  assert.deepEqual(h.branch, before);
+});
+
+test("T11: small window reports a single gap, retains protection on retry", async () => {
+  const h = await host();
+  h.compact("tiny");
+  h.ctx.model.contextWindow = 10;
+  const m = await h.request();
+  const retry = await h.request(m);
+  assert.equal(m.length, retry.length);
+  assert.equal(h.warnings.length, 1);
+  assert.match(h.warnings[0], /spec/);
+  assert.doesNotMatch(JSON.stringify(m), /EXACT_SPEC/);
+  assert.match(JSON.stringify(m), /缺口/);
+  h.ctx.model.contextWindow = 128000;
+  assert.match(JSON.stringify(await h.request()), /EXACT_SPEC/);
+});
+
+import { registerRecall } from "../recall.ts";
+async function recall(h, args) {
+  let tool;
+  registerRecall({ registerTool: (t) => (tool = t) });
+  return tool.execute("copy", args, undefined, undefined, h.ctx);
+}
+test("T9: pages and image counts recover only the displayed content even with legacy whole-source references", async () => {
+  const h = await host();
+  h.msg("source", {
+    role: "user",
+    content: [
+      text("PAGE_ONLY" + "x".repeat(400) + "NOT_ON_PAGE"),
+      { type: "image", mimeType: "image/png", data: "AAAA" },
+    ],
+  });
+  const full = await recall(h, { sources: ["source"] });
+  const image = await recall(h, { sources: ["source"], view: "image" });
+  const page = await recall(h, { sources: ["source"], limit: 200 });
+  page.details.sources = [...full.details.sources, ...image.details.sources];
+  const count = await recall(h, { sources: [{ entryId: "source", block: 1 }] });
+  count.details.sources = image.details.sources;
+  for (const [id, r] of [
+    ["page", page],
+    ["count", count],
+  ])
+    h.msg(id, {
+      role: "toolResult",
+      toolName: "recall_context",
+      toolCallId: id,
+      isError: false,
+      ...r,
+    });
+  h.compact("cut");
+  const wire = JSON.stringify(await h.request());
+  assert.match(wire, /PAGE_ONLY/);
+  assert.match(wire, /image\(s\) omitted/);
+  assert.doesNotMatch(wire, /NOT_ON_PAGE|AAAA/);
+});
+test("T9: complete copy deduplicates against pinned source, missing source reports gap", async () => {
+  const h = await host();
+  h.msg("copy", {
+    role: "toolResult",
+    toolName: "recall_context",
+    toolCallId: "copy",
+    isError: false,
+    ...(await recall(h, { sources: ["spec"] })),
+  });
+  h.compact("cut");
+  assert.equal(JSON.stringify(await h.request()).split("EXACT_SPEC").length, 2);
+  h.branch.shift();
+  h.branch[0].parentId = null;
+  assert.match(JSON.stringify(await h.request()), /缺口.*spec/);
+});
+test("T9: incompatible model warns without expanding checkpoint; unverified native wire unchanged", async () => {
+  const h = await host();
+  h.compact("cut", {
+    strategy: "openai-responses-compaction-v2",
+    compactedWindow: [{ type: "compaction", encrypted_content: "opaque" }],
+  });
+  const m = JSON.stringify(await h.request());
+  assert.match(m, /缺口.*spec/);
+  assert.doesNotMatch(m, /EXACT_SPEC/);
+  Object.assign(h.ctx.model, {
+    provider: "openai-codex",
+    api: "openai-codex-responses",
+  });
+  const payload = { model: "mock", stream: true, input: [] };
+  assert.equal(
+    (await h.emit("before_provider_request", { payload })).payload,
+    payload,
+  );
+  assert.match(h.warnings.at(-1), /无法核验/);
+});
+test("T9: replacement stays a preview, uncertain result survives another response and two cuts", async () => {
+  const h = await host();
+  h.add("preview", {
+    type: "context_edit",
+    targetId: "read",
+    replacement: { content: "PREVIEW" },
+  });
+  h.msg("timeout", {
+    role: "toolResult",
+    toolCallId: "migrate",
+    toolName: "migrate",
+    isError: true,
+    content: [text("timed out")],
+  });
+  h.compact("one");
+  const first = JSON.stringify(await h.request());
+  assert.match(first, /PREVIEW/);
+  assert.doesNotMatch(first, /UNREAD/);
+  h.msg("reply", {
+    role: "assistant",
+    stopReason: "stop",
+    content: [text("checking")],
+  });
+  h.compact("two");
+  const next = JSON.stringify(await h.request());
+  assert.match(next, /migrate.*先核实/);
+  assert.doesNotMatch(next, /PREVIEW|UNREAD/);
+});
+test("T9: local native compaction persists the pre-cut inventory but no evidence bodies", async () => {
+  const h = await host();
+  const { prepareCompaction } = await import(
+    hostModuleURL("core/compaction/compaction.js")
+  );
+  h.ctx.ui.setStatus = () => {};
+  h.ctx.modelRegistry = {
+    getAvailable: () => [h.ctx.model],
+    streamSimple: () => ({
+      result: async () => ({
+        stopReason: "stop",
+        content: [text("## Goal\nContinue")],
+        usage: {
+          cost: { total: 0 },
+          input: 100,
+          output: 10,
+          cacheRead: 0,
+          cacheWrite: 0,
+        },
+      }),
+    }),
+  };
+  h.msg("tail", { role: "user", content: "continue" });
+  const preparation = prepareCompaction(h.branch, {
+    enabled: true,
+    reserveTokens: 16384,
+    keepRecentTokens: 1,
+  });
+  const { compaction } = await h.emit("session_before_compact", {
+    branchEntries: h.branch,
+    preparation,
+    customInstructions: "-nc",
+    reason: "manual",
+    signal: new AbortController().signal,
+  });
+  const plan = compaction.details.recovery;
+  assert.deepEqual(plan.recall, ["spec", "read", "replace_match"]);
+  assert.equal(plan.protections.length, 2);
+  assert.match(plan.pending.join(), /migrate/);
+  assert.match(plan.lessons.join(), /allowEmbeddedMatch/);
+  assert.doesNotMatch(JSON.stringify(plan), /EXACT_SPEC|UNREAD/);
+});

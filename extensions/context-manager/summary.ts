@@ -1,3 +1,4 @@
+import type { Inventory } from "./recovery.ts";
 import {
   compact,
   convertToLlm,
@@ -507,6 +508,7 @@ export async function nativeCompact(
   cur: M,
   focus: string,
   stat: Stat,
+  recovery: Inventory,
 ) {
   const compactedFolds = compactedFoldRecords(
     event.branchEntries,
@@ -602,7 +604,7 @@ export async function nativeCompact(
         compaction: {
           ...r,
           summary: stripFileSections(r.summary) + fileSection(files),
-          details: files,
+          details: { ...files, recovery },
         },
       };
     } catch (error) {
