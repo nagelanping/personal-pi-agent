@@ -8,6 +8,43 @@ const text = text => ({type:'text', text});
 const call = (id, name, args) => ({type:'toolCall', id, name, arguments:args});
 const result = (c, content, isError=false) => ({role:'toolResult',toolName:c.name,toolCallId:c.id,isError,content});
 const data = Array.from({length:500},(_,i)=>`src/components/module-${i}.ts`).join('\n');
+const {convertToLlm}=await import(hostModuleURL('core/messages.js'));
+const {stream}=await import(hostModuleURL('../../pi-ai/dist/api/openai-responses.js'));
+
+async function responses(projected,ids) {
+  const model={id:'gpt-4.1',api:'openai-responses',provider:'openai',input:['text'],baseUrl:'http://127.0.0.1:1/v1'};
+  let body;
+  const stopped=await stream(model,{messages:convertToLlm(projected)},{
+    apiKey:'sk-offline',
+    onPayload(payload){
+      body=JSON.stringify(payload);
+      throw new Error('offline payload captured');
+    },
+  }).result();
+  assert.match(stopped.errorMessage,/offline payload captured/);
+  const {input}=JSON.parse(body);
+  assert.equal(input[0].role,'user');
+  assert.equal(input[0].content[0].text,'keep request');
+  assert.ok(input.some(item=>item.role==='assistant' && item.content[0].text==='keep prose'));
+  const calls=new Set(), outputs=new Map();
+  for(const item of input){
+    const id=item.call_id;
+    if(item.type==='function_call'){
+      assert.ok(!calls.has(id));
+      calls.add(id);
+    }else if(item.type==='function_call_output'){
+      assert.ok(calls.has(id) && !outputs.has(id));
+      outputs.set(id,item.output);
+    }
+  }
+  assert.deepEqual([...calls],ids);
+  assert.equal(outputs.size,ids.length);
+  for(const m of projected.filter(m=>m.role==='toolResult')){
+    assert.equal(outputs.get(m.toolCallId),m.content.map(c=>c.text).join('\n'));
+  }
+  return {body,bytes:Buffer.byteLength(body),outputs};
+}
+
 function host(autoPreview = true, delivered) {
   const branch = [], tools = new Map(), hooks = new Map();
   let commits = 0;
@@ -157,8 +194,11 @@ test('T8: suspend A only, keep shared evidence and review revisions before re-pi
   await h.manage([{...pin,targets:[copyId]}]);
   assert.ok((await h.status()).protections.some(p=>p.id===copyId && p.taskId==='A'));
 });
-test('T4: result-level fold keeps paired calls, exceptions and user text',async()=>{
+test('T4: result-level fold keeps paired calls, exceptions and user text',async t=>{
   const h=host(), {turn,id}=await queue(h);
+  const ids=['a','b','c','f'];
+  const raw=await responses(h.project().messages,ids);
+  assert.equal(raw.outputs.get('a'),data);
   const drafts=h.end(turn);
   drafts.forEach(h.add);
   assert.deepEqual(listSynopses(h.branch)[0]?.targetIds,[id]);
@@ -171,12 +211,15 @@ test('T4: result-level fold keeps paired calls, exceptions and user text',async(
   assert.equal(messages[2].content[0].text,'diagnostic');
   assert.equal(messages[3].content[0].text,'except');
   assert.match(messages[4].content[0].text,/found sources/);
-  assert.ok(!JSON.stringify(messages).includes('module-400'));
+  const folded=await responses(messages,ids);
+  assert.ok(!folded.body.includes('src/components/module-'));
+  assert.ok(folded.bytes<raw.bytes);
+  t.diagnostic(`OpenAI Responses JSON bytes: raw=${raw.bytes}, folded=${folded.bytes}`);
   assert.match((await h.invoke('recall_context',{name:'search'})).content[0].text,/notes/);
   assert.equal((await h.status()).operations[0].status,'applied');
 });
 
-test('T3: one hundred searches and a successful log stay paired after preview and fold',async()=>{
+test('T3: one hundred searches and a successful log stay paired after preview and fold',async t=>{
   const h=host();
   const calls=Array.from({length:100},(_,i)=>call(`c${i}`,'find',{pattern:`module-${i}*`}));
   const results=calls.map(c=>result(c,[text(data)]));
@@ -184,11 +227,18 @@ test('T3: one hundred searches and a successful log stay paired after preview an
   const logText='=== build.log ===\n'+Array.from({length:500},(_,i)=>`${i+1}:│ abcde│PASS`).join('\n');
   results.push({...result(log,[text(logText)]),details:{metrics:{matches:500,files:1,truncated:false}}});
   const e=h.event([...calls,log],results);
+  const ids=[...calls,log].map(c=>c.id);
+  const raw=await responses(h.project().messages,ids);
+  assert.equal(raw.outputs.get('log'),logText);
+  assert.equal(raw.outputs.get('c0'),data);
   const drafts=h.end(e);
   assert.equal(drafts.length,102);
   drafts.forEach(h.add);
-  const {convertToLlm}=await import(hostModuleURL('core/messages.js'));
-  const request=convertToLlm(h.project().messages);
+  const projected=h.project().messages;
+  const preview=await responses(projected,ids);
+  assert.ok(!/module-300\.ts|300:│ abcde│PASS/.test(preview.body));
+  for(const id of ids) assert.match(preview.outputs.get(id),/预览/);
+  const request=convertToLlm(projected);
   assert.equal(request.length,103);
   assert.ok(!JSON.stringify(request).includes('module-300.ts'));
   assert.deepEqual(request.slice(2).map(m=>m.toolCallId),[...calls,log].map(c=>c.id));
@@ -201,6 +251,10 @@ test('T3: one hundred searches and a successful log stay paired after preview an
   assert.equal(listSynopses(h.branch)[0]?.targetIds.length,101);
   assert.match(h.project().messages[2].content[0].text,/checked paths/);
   assert.equal((await h.status()).operations[0].status,'applied');
+  const folded=await responses(h.project().messages,[...ids,f.id]);
+  assert.ok(!/src\/components\/module-|abcde│PASS/.test(folded.body));
+  t.diagnostic(`OpenAI Responses JSON bytes: raw=${raw.bytes}, preview=${preview.bytes}, folded=${folded.bytes}`);
+  assert.ok(folded.bytes<preview.bytes && preview.bytes<raw.bytes);
   const recalled=await h.invoke('recall_context',{sources:[e.toolResultEntryIds.at(-1)],view:'original',limit:8000});
   assert.ok(recalled.content[0].text.includes(logText.slice(0,7000)));
 });

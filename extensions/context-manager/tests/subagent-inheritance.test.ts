@@ -65,3 +65,30 @@ test("inheritance bounds long history and retains recent text", () => {
   );
   assert.equal(history, history.toWellFormed());
 });
+
+test("T10: immediate compaction inherits only projected history and the edited tail", async () => {
+  const { prepareCompaction } = await import(
+    hostModuleURL("core/compaction/compaction.js")
+  );
+  const { add, inherit, sessionManager } = fixture();
+  const omitted = add("unrelated history");
+  const old = add("unloaded task body");
+  const tail = add("superseded request");
+  sessionManager.appendContextEdit(old, { content: "approved synopsis" });
+  sessionManager.appendContextEdit(omitted, null);
+  sessionManager.appendContextEdit(tail, { content: "current request" });
+  const preparation = prepareCompaction(sessionManager.getBranch(), {
+    enabled: true,
+    reserveTokens: 16384,
+    keepRecentTokens: 1,
+  });
+  assert.equal(preparation.firstKeptEntryId, tail);
+  const summary = preparation.messagesToSummarize
+    .map((message: { content: string }) => message.content)
+    .join("\n");
+  assert.equal(summary, "approved synopsis");
+  sessionManager.appendCompaction(summary, tail, preparation.tokensBefore);
+  const inherited = inherit();
+  assert.match(inherited, /\[Summary\]: approved synopsis\s+\[User\]: current request/);
+  assert.doesNotMatch(inherited, /unloaded task body|unrelated history|superseded request/);
+});
