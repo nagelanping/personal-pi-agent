@@ -775,7 +775,7 @@ test("async extraction requests inherit Pi cancellation and retain their own sig
 function htmlResponse(url: string, html: string) {
   return {
     ok: true, status: 200, statusText: "OK", url, body: null,
-    headers: new Headers({ "content-type": "text/html" }),
+    headers: new Headers({ "content-type": "Text/HTML; charset=UTF-8" }),
     text: async () => html,
     arrayBuffer: async () => assert.fail("Unexpected buffer read"),
     readable: () => assert.fail("Unexpected Node stream read"),

@@ -1494,7 +1494,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
 
       if (format === "json") {
         if (!jsonResponse) {
-          if (HTML_CONTENT_TYPES.some((value) => contentType.includes(value))) {
+          if (HTML_CONTENT_TYPES.includes(normalizeContentType(contentType))) {
             const alternateLinks = extractQualifiedAlternateLinks(
               await parseLinkedomHTML(rawBody, finalUrl),
               finalUrl,
@@ -1587,7 +1587,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         return result;
       }
 
-      if (!HTML_CONTENT_TYPES.some((value) => contentType.includes(value))) {
+      if (!HTML_CONTENT_TYPES.includes(normalizeContentType(contentType))) {
         return {
           error: `Not an HTML page (content-type: ${contentType})`,
           code: "unexpected_response",
