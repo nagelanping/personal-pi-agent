@@ -2,7 +2,7 @@
 
 本文规定 `context-manager` 在 Pi 1.11 上的首版开发范围和验收条件。**工作集是下一次模型决策需要同时看到的材料。** 优先保证任务正确、约束有效、操作经验可复用；其次移除干扰，为必要的长原文腾出空间。质量相当时，再比较整个任务的请求量、缓存费用和耗时。
 
-当前功能与使用方法见 [README](README.md)。M0～M2 已完成本地实现与 T1～T8 用例验证。下一批从 M3 的连续压缩与保护项恢复测试开始。自动预览和一次性副本自动到期默认关闭。
+当前功能与使用方法见 [README](README.md)。M0～M3 已完成本地实现与 T1～T11 用例验证。线上适配器续接、任务质量和费用对照尚待验证，自动预览和一次性副本自动到期默认关闭。
 
 ## 1. 现有基线与开发顺序
 
@@ -13,7 +13,7 @@
 | 批次 | 实现入口与交付物 | 进入下一批次的条件 |
 | --- | --- | --- |
 | M0 计量与召回 | [fold.ts](fold.ts) 的 `projectedTokens`、[file-tracking.ts](file-tracking.ts) 的 `collectFoldFiles`、[sources.ts](sources.ts) 的来源解析和 [recall.ts](recall.ts) 的检索与分页。 | T1、T2 已通过；只观察模式不自动改写投影。 |
-| M1 安全投影 | [groups.ts](groups.ts) 选择已闭合组，[preview.ts](preview.ts) 识别列表，[workset.ts](workset.ts) 与 `registerFold` 合并提交，[operations.ts](operations.ts) 核对分支记录。 | [T3～T5](tests/workset.test.mjs) 通过 Pi 本地投影及 `convertToLlm` 验证。适配器最终请求与上线评测留到 M3。 |
+| M1 安全投影 | [groups.ts](groups.ts) 选择已闭合组，[preview.ts](preview.ts) 识别列表，[workset.ts](workset.ts) 与 `registerFold` 合并提交，[operations.ts](operations.ts) 核对分支记录。 | [T3～T5](tests/workset.test.mjs) 通过 Pi 本地投影及 `convertToLlm` 验证。OpenAI Responses 适配器已离线核对序列化结果，未发送线上请求。 |
 | M2 保留与提炼 | [index.ts](index.ts) 关联请求和完成结果；扩展工具接口，支持 `once`、`pin`、操作经验和任务挂起。 | T6～T8 通过；无法确认发送的适配器不自动到期。 |
 | M3 压缩与上线 | 核对 [summary.ts](summary.ts)、[replay.ts](replay.ts) 及 [子代理继承](README.md#子代理继承)。分路径验证恢复和回退。 | T9～T11 及现有回归通过，再按适配器启用自动整理。 |
 
@@ -138,7 +138,9 @@
 
 ## 5. M3：全量压缩与容量控制
 
-全量压缩前列出当前保护项、未读材料、未决操作、有效经验和召回入口。压缩后，给已移出活跃区的旧条目追加 `context_edit` 不能恢复可见性。需要恢复的内容以带来源的证据追加，不重放旧工具调用，不重置期限。
+- [T9](tests/recovery.test.mjs) 核对 [recovery.ts](recovery.ts) 的连续压缩恢复、来源去重和未决操作提醒。Codex 请求采用离线样本，不验证线上检查点内容。
+- [T10](tests/replay-workset.test.mjs) 验证旧前缀拒绝回放和 native 降级。[继承测试](tests/subagent-inheritance.test.ts) 调用已安装的子代理历史提取函数，不启动远程模型。
+- [T11](tests/capacity.test.mjs) 验证 [capacity.ts](capacity.ts) 的固定、并行召回和小窗口检查。未知窗口不阻断请求，尚未返回的其他工具结果无法预估。
 
 | 路径 | 首次续接前的动作 |
 | --- | --- |

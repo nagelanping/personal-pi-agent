@@ -103,7 +103,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 {"ops":[{"action":"pin","targets":["e4","e9"],"scope":"task","taskId":"A"}]}
 ```
 
-省略 `scope` 时按分支固定。`unpin` 仅解除同一范围内的 Agent 固定，不移除正文。`drop` 仅申请移出未受保护的工具结果，调用与来源仍保留。保护仅约束本扩展的增量整理，不能保证全量压缩后原文仍在窗口内。
+省略 `scope` 时按分支固定。`unpin` 仅解除同一范围内的 Agent 固定，不移除正文。`drop` 仅申请移出未受保护的工具结果，调用与来源仍保留。本地全量压缩后，扩展按当前分支的有效保护声明补回缺失证据。
 
 完整原文或原图副本默认使用 `retention: "once"`，`"keep"` 不声明自动到期。`manage_context` 的 `once` 也只适用于工具结果。自动到期默认关闭。仅当确认本扩展是最后一个 `before_provider_request` 处理器时，才可在启动 Pi 前设置 `CONTEXT_MANAGER_FINAL_REQUEST_HANDLER=1`。目前只核验 `openai` 的 `openai-responses` 完整请求。Codex、未确认发送、中断及重试对应不明时保留副本。同轮固定或延长优先于到期。
 
@@ -119,6 +119,14 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
   4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，将目标 `fold_context` 调用的 `arguments.core` 缩短为 `[inline in synopsis/<name>]`、非空 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免重复摘要与长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
 - **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 参数缩短的 `assistant` 回合，在移出最近 3 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），并在压缩提示中保留折叠标记的提要名与关键结论作为召回路标，避免仅出现在折叠回合中的文件操作或召回索引漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
 - **与缓存压缩的配合**：折叠提交会清除未确认的候选快照；由于投影前缀已变化，紧接其后的 `/compact -c` 会在前缀校验时安全降级为 native，待下一轮正常请求获得 HTTP 200 后自动建立新快照。全量压缩提示词也会保留折叠标记中的提要名与核心结论作为召回路标。
+
+## 压缩后恢复与容量检查
+
+本地 append 和 native 压缩保存交接清单。[recovery.ts](recovery.ts) 在构造请求时按当前分支核对保护声明、未读结果和可见内容，只追加缺失的历史证据。预览、分页和图片数量提示不会自动展开。未决操作只提供核实提示，不重放旧调用，也不拦截新调用。
+
+Codex 服务端检查点不提供原文可见性证明。扩展核对请求中的 `compactedWindow` 后，在窗口外追加短交接，不自动补回旧原文。无法核验时显示警告。出现证据缺口时，先按来源召回并确认执行状态，再继续依赖该证据的操作。
+
+`context_status.capacity` 返回输入估值、输出预留、误差余量和预计缺口 `gap`。固定和召回前检查容量，同批召回共享预算。切换模型时若窗口不足，扩展提示缩小范围、解除可选保护、拆分调查或换用更大窗口，不主动压缩或解除保护。窗口未知时不阻断操作。估值不包括其他工具尚未返回的内容。
 
 ## 全量压缩：窗口与输出预算
 
@@ -222,11 +230,8 @@ native 保留两次尝试：
 ```bash
 CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
 PI_CACHE_RETENTION=long CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
-node --test extensions/context-manager/tests/context-manager-compat.test.mjs
-bun test extensions/context-manager/tests/subagent-inheritance.test.ts
-bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts extensions/context-manager/tests/groups.test.ts extensions/context-manager/tests/operations.test.ts extensions/context-manager/tests/preview.test.ts
-node --test extensions/context-manager/tests/workset.test.mjs extensions/context-manager/tests/delivery.test.mjs extensions/context-manager/tests/recall-retention.test.mjs
-bun test extensions/context-manager/tests/retention.test.ts extensions/context-manager/tests/lessons.test.ts
+node --test extensions/context-manager/tests/*.test.mjs
+bun test extensions/context-manager/tests/*.test.ts
 ```
 
 Windows 原生 PowerShell：
@@ -240,9 +245,8 @@ $env:PI_CACHE_RETENTION = 'long'
 bun extensions/context-manager/index.ts
 $env:CONTEXT_MANAGER_SELFTEST = $null
 $env:PI_CACHE_RETENTION = $null
-node --test extensions/context-manager/tests/context-manager-compat.test.mjs
-bun test extensions/context-manager/tests/subagent-inheritance.test.ts
-bun test extensions/context-manager/tests/metering.test.ts extensions/context-manager/tests/file-tracking.test.ts extensions/context-manager/tests/groups.test.ts extensions/context-manager/tests/operations.test.ts extensions/context-manager/tests/preview.test.ts
-node --test extensions/context-manager/tests/workset.test.mjs extensions/context-manager/tests/delivery.test.mjs extensions/context-manager/tests/recall-retention.test.mjs
-bun test extensions/context-manager/tests/retention.test.ts extensions/context-manager/tests/lessons.test.ts
+$nodeTests = (Get-ChildItem extensions/context-manager/tests/*.test.mjs).FullName
+$bunTests = (Get-ChildItem extensions/context-manager/tests/*.test.ts).FullName
+node --test @nodeTests
+bun test @bunTests
 ```
