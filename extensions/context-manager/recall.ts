@@ -1,3 +1,4 @@
+import { resolve as absolutePath } from "node:path";
 import { claims } from "./retention.ts";
 import { preflightCapacity } from "./recovery.ts";
 import type {
@@ -63,6 +64,34 @@ function finishPage(total: number, slice: string, start: number, size: number) {
 const escapeRegex = (literal: string): string =>
   literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// Only suggest IDs on a miss. Never turn approximate matches into source copies.
+function suggest(query: string, rows: Row[], eligible: number[]) {
+  const fragments = new Set<string>();
+  for (const [run] of query.matchAll(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu)) {
+    const chars = [...run];
+    if (chars.length < 2) continue;
+    if (/^\p{Script=Han}/u.test(run)) {
+      for (let i = 1; i < chars.length; i++) fragments.add(chars[i - 1] + chars[i]);
+    } else fragments.add(run.toLowerCase());
+  }
+  fragments.delete(query.toLowerCase());
+  const terms = [...fragments].slice(0, 12);
+  if (!terms.length) return "No shorter fragments to try.";
+  const patterns = terms.map(t => new RegExp(escapeRegex(t), "iu"));
+  const candidates = [];
+  for (const i of eligible) {
+    const text = rowText(rows[i]);
+    const matched = terms.filter((_, j) => patterns[j].test(text));
+    if (matched.length) candidates.push({ i, matched });
+  }
+  candidates.sort((a, b) => b.matched.length - a.matched.length || b.i - a.i);
+  return [
+    `Also checked ${JSON.stringify(terms)} in the same scope. Partial leads only (${candidates.length} entries; top 3 by coverage, newest ties). Verify with sources:`,
+    ...candidates.slice(0, 3).map(({ i, matched }) =>
+      `${rows[i].id} ${rows[i].role}: ${JSON.stringify(matched)}`),
+  ].join("\n");
+}
+
 function alignStart(text: string, idx: number): number {
   if (idx <= 0) return 0;
   const code = text.charCodeAt(idx);
@@ -81,7 +110,7 @@ function alignEnd(text: string, idx: number): number {
  */
 export function excerptAroundMatch(
   formatted: string,
-  needle: string,
+  needle: string | string[],
   entryId: string,
 ): string {
   const totalChars = scan(formatted).total;
@@ -89,15 +118,28 @@ export function excerptAroundMatch(
   const nl = formatted.indexOf("\n");
   const header = nl >= 0 ? formatted.slice(0, nl) : "";
   const bodyText = nl >= 0 ? formatted.slice(nl + 1) : formatted;
-  const re = new RegExp(escapeRegex(needle), "giu");
+  const terms = [needle].flat().filter(Boolean);
+  const matches = new Map<number, string>();
+  // Reserve a window for each distinct term before filling slots with repeats.
+  if (terms.length > 1) {
+    for (const term of terms) {
+      const hit = new RegExp(escapeRegex(term), "iu").exec(bodyText);
+      if (hit && (matches.get(hit.index)?.length ?? 0) < hit[0].length)
+        matches.set(hit.index, hit[0]);
+      if (matches.size >= RECALL_SNIPPET_MAX_MATCHES) break;
+    }
+  }
+  if (terms.length && matches.size < RECALL_SNIPPET_MAX_MATCHES) {
+    const re = new RegExp(terms.map(escapeRegex).join("|"), "giu");
+    for (const hit of bodyText.matchAll(re)) {
+      if (!matches.has(hit.index)) matches.set(hit.index, hit[0]);
+      if (matches.size >= RECALL_SNIPPET_MAX_MATCHES) break;
+    }
+  }
 
   const ranges: [number, number][] = [];
-  let hits = 0;
-  let m: RegExpExecArray | null;
-  while (hits < RECALL_SNIPPET_MAX_MATCHES && (m = re.exec(bodyText))) {
-    hits += 1;
-    const matchStart = m.index;
-    const matchEnd = m.index + m[0].length;
+  for (const [matchStart, value] of [...matches].sort(([a], [b]) => a - b)) {
+    const matchEnd = matchStart + value.length;
     const from = alignStart(
       bodyText,
       Math.max(0, matchStart - RECALL_SNIPPET_CONTEXT),
@@ -109,7 +151,6 @@ export function excerptAroundMatch(
     const prev = ranges[ranges.length - 1];
     if (prev && from <= prev[1]) prev[1] = Math.max(prev[1], to);
     else ranges.push([from, to]);
-    if (m[0].length === 0) re.lastIndex += 1;
   }
   if (!ranges.length) {
     // Match occurred only in the entry header (e.g., role=toolResult / tool=read):
@@ -148,11 +189,14 @@ export function registerRecall(pi: ExtensionAPI): void {
       "Call patterns:",
       "- {} -> list all folded synopses on this branch.",
       "- { name } -> read notes and, for suspended tasks, later user messages without activating the task.",
-      "- { query } -> literal case-insensitive search (skips prior recall_context/context_status outputs; long entries are excerpted around matches) or exact entryId lookup (returns full entry) across branch history.",
+      "- { session: true } alone -> current absolute JSONL path (if available) and branch leaf ID.",
+      "- { query } -> exact entry ID first, else case-insensitive literal substring (like grep -iF on decoded entry text, not lines). On a miss also checks up to 12 distinct overlapping Han pairs and other alphanumeric runs of 2+ characters. Top 3 partial IDs by distinct fragments in one entry, any order, newest ties; verify via sources.",
+      '- { terms: ["摘要","8k"], match: "all" | "any" } -> explicit literal substrings in one entry, any order, no splitting or ID lookup. Default all.',
+      "In-memory branch search skips management calls/results, hidden fields and details. No regex input, semantic matching, disk grep or Python. A miss is not proof of absence. Change filters or wording, not the same scan. For unsearched fields inspect JSONL read-only; verify ancestry via parentId from leaf.",
       '- { name, query: "" } -> read the full text of the turns in that synopsis (or pass a non-empty query to search them).',
       '- { sources: ["e4"], view: "original" | "timeline" | "image" } -> read exact original entry/block/range, include later user messages (`timeline`), or retrieve saved images (`image`).',
       '- { role: "user", reverse: true, maxHits: 5 } or { tool: "bash", query: "..." } -> filter by role/tool, optionally with `before`/`after` neighboring messages.',
-      "Use `cursor` from the pagination footer to read long outputs across pages.",
+      "Long hits are excerpted; use sources for originals. Use `cursor` from the pagination footer for more.",
     ].join("\n"),
     promptSnippet:
       "Read folded synopses or retrieve original messages, tool outputs, and images across folded or compacted history",
@@ -163,6 +207,13 @@ export function registerRecall(pi: ExtensionAPI): void {
     parameters: {
       type: "object",
       properties: {
+        session: { type: "boolean", description: "Use true alone for session location." },
+        terms: {
+          type: "array", minItems: 1, maxItems: 12,
+          items: { type: "string", minLength: 1, maxLength: 200 },
+          description: "Instead of query or sources; may narrow by name, role or tool.",
+        },
+        match: { type: "string", enum: ["all", "any"] },
         name: {
           type: "string",
           description:
@@ -244,6 +295,23 @@ export function registerRecall(pi: ExtensionAPI): void {
     async execute(_id, rawParams, _signal, _onUpdate, ctx) {
       try {
         const p: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
+        const location = () => {
+          const file = ctx.sessionManager.getSessionFile?.();
+          const leafId = ctx.sessionManager.getLeafId?.() ?? ctx.sessionManager.getBranch().at(-1)?.id ?? null;
+          return { sessionFile: file ? absolutePath(file) : null, leafId };
+        };
+        if (p.session === true) {
+          if (Object.keys(p).length !== 1) throw Error("use {session:true} alone");
+          const details = location();
+          return { content: toolText(JSON.stringify(details)), details };
+        }
+        if (p.terms !== undefined && (
+          p.query !== undefined || p.sources !== undefined || !Array.isArray(p.terms) ||
+          !p.terms.length || p.terms.length > 12 ||
+          p.terms.some(t => typeof t !== "string" || !t.trim() || [...t].length > 200)
+        )) throw Error("use 1–12 nonblank terms (≤200 characters each) instead of query or sources");
+        if (p.match !== undefined && (!p.terms || !["all", "any"].includes(String(p.match))))
+          throw Error("match requires terms and must be all or any");
         if (
           p.retention !== undefined &&
           p.retention !== "once" &&
@@ -297,11 +365,11 @@ export function registerRecall(pi: ExtensionAPI): void {
                 (s) => s.name === rawName.replace(/(?:\.md)+$/i, "").trim(),
               ));
         if (rawName !== undefined && !selected) {
-          throw new Error(`synopsis not found: "${rawName}"`);
+          throw new Error(`synopsis not found: "${rawName}" on this branch. List names with {} or search history without name. Use {session:true} for JSONL location.`);
         }
 
         let output: string;
-        if (!hasQuery && !p.sources && !p.role && !p.tool && !p.view) {
+        if (!hasQuery && !p.terms && !p.sources && !p.role && !p.tool && !p.view) {
           if (selected) {
             const parts = [
               `synopsis/${selected.name} (${selected.turnCount} turn(s), ${selected.targetIds.length} entries, ~${selected.tokens} tokens)`,
@@ -379,6 +447,7 @@ export function registerRecall(pi: ExtensionAPI): void {
             ctx.model?.input?.includes("image") === true,
             cursor,
             Math.max(1, Math.min(limit, RECALL_MAX_LIMIT)),
+            location,
           );
           guard(result.content, result.details.sources.map(s => s.entryId));
           return result;
@@ -404,6 +473,7 @@ function recall(
   vision: boolean,
   cursor: number,
   limit: number,
+  location: () => { sessionFile: string | null; leafId: string | null },
 ) {
   const query = typeof p.query === "string" ? p.query : "";
   const exact = query
@@ -467,8 +537,10 @@ function recall(
       gaps.push(`[gap ${src.entryId}: ${(e as Error).message}]`);
     }
   }
-  const literal =
-    !requested && query ? new RegExp(escapeRegex(query), "iu") : undefined;
+  const terms = p.terms as string[] | undefined;
+  const needles = terms ?? (!requested && query ? [query] : []);
+  const patterns = needles.map(t => new RegExp(escapeRegex(t), "iu"));
+  const literal = patterns.length > 0;
   const opaque = new Set<string>();
   const rows: Row[] = [];
   // Results follow calls; scan backwards to identify opaque nested managers.
@@ -491,6 +563,7 @@ function recall(
   }
   rows.reverse();
   const hits: number[] = [];
+  const eligible: number[] = [];
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     if (requested ? !refs.has(r.id) : scope && !scope.has(r.id)) continue;
@@ -501,7 +574,12 @@ function recall(
       !r.blocks.some((b) => b.tools?.includes(String(p.tool)))
     )
       continue;
-    if (literal && !literal.test(rowText(r))) continue;
+    if (literal) {
+      eligible.push(i);
+      const text = rowText(r);
+      const matches = (re: RegExp) => re.test(text);
+      if (!(p.match === "any" ? patterns.some(matches) : patterns.every(matches))) continue;
+    }
     hits.push(i);
   }
   const count = Number(p.maxHits ?? (p.reverse ? 1 : hits.length));
@@ -600,10 +678,13 @@ function recall(
     const formatted = formatRow({ ...r, blocks, header });
     const display =
       literal && selected.has(i) && !p.view
-        ? excerptAroundMatch(formatted, query, r.id)
+        ? excerptAroundMatch(formatted, needles, r.id)
         : formatted;
-    if (display !== formatted) {
-      // Search snippets are not continuous copies of the source blocks.
+    const filtered = !refs.has(r.id) && blocks.some(
+      b => b.tools && b.text !== raw.blocks.find(x => x.index === b.index)?.text,
+    );
+    if (display !== formatted || filtered) {
+      // Snippets and filtered batch arguments lack continuous original coordinates.
       complete = false;
       part(display);
       continue;
@@ -634,7 +715,35 @@ function recall(
       pos += length + 1;
     }
   }
-  if (!hasPart) append("[No matching entries found.]");
+  if (!hasPart) {
+    const loc = location();
+    append([
+      "[No matching entries found.]",
+      `Current branch and filters only; not proof of absence. ${literal ? `${eligible.length} searchable entries.` : ""}`,
+      ...(literal && !terms ? [suggest(query, rows, eligible)] : []),
+      "Try different wording, relax filters or browse by role. Management traffic and private metadata are not text-searched.",
+      JSON.stringify(loc),
+      loc.sessionFile && loc.leafId
+        ? `For unsearched fields, filter locally and print only short relevant excerpts. Current branch, newest first; skip the search itself.
+python3 - <<'PY'
+import json
+leaf = ${JSON.stringify(loc.leafId)}
+with open(${JSON.stringify(loc.sessionFile)}, "rb") as f:
+    offsets = {}
+    pos = 0
+    for line in f:
+        if line.strip(): offsets[json.loads(line).get("id")] = pos
+        pos += len(line)
+    while leaf:
+        f.seek(offsets.pop(leaf))
+        entry = json.loads(f.readline())
+        leaf = entry["parentId"]
+        msg = entry.get("message", {})  # role, content (string or block list), details
+        # Add your own filter and bounded output here.
+PY`
+        : "No session file or branch leaf available.",
+    ].join("\n"));
+  }
   return {
     content: [...toolText(finishPage(total, page, cursor, limit)), ...images],
     details: {

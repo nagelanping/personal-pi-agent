@@ -1604,9 +1604,9 @@ test("context-manager compatibility with installed Pi", async () => {
       undefined,
       refCtx,
     );
-    assert.equal(
+    assert.match(
       noiseSearch.content[0].text,
-      "[No matching entries found.]",
+      /^\[No matching entries found\.\]/,
       "keyword search skips prior recall_context toolResult outputs",
     );
     const multiHit = await recallTool.execute(
@@ -1888,7 +1888,7 @@ test("T2: branch-local evidence, nested management noise, image and copy resolut
   });
   add("fix", { role: "user", content: "revision" });
   for (const query of ["private-only", "noise-only"]) {
-    assert.equal(await text({ query }), "[No matching entries found.]");
+    assert.match(await text({ query }), /^\[No matching entries found\.\]/);
   }
   assert.match(await text({ query: "visible sibling" }), /keep.ts/);
   assert.doesNotMatch(await text({ query: "keep.ts" }), /noise-only/);
@@ -1994,9 +1994,9 @@ test("T2: branch-local evidence, nested management noise, image and copy resolut
     },
     content: [{ type: "text", text: "opaque-copy" }],
   });
-  assert.equal(
+  assert.match(
     await text({ query: "opaque-copy" }),
-    "[No matching entries found.]",
+    /^\[No matching entries found\.\]/,
   );
   assert.match(await text({ query: "survivor" }), /survivor/);
   branch.splice(2);

@@ -59,7 +59,7 @@ Switch to compaction mode. Do not continue the conversation, answer prior questi
 {{focus_block}}
 ${HANDOFF}
 Merge prior checkpoints into one current state as of the compaction boundary. Later retained messages take precedence. Preserve exact paths, symbols, commands and key errors needed to resume, not raw logs or long code blocks.
-Use fewer than 8,000 tokens when possible, strictly under 12,000. There is no minimum.
+Choose the summary length based on the conversation length, how much information matters for resuming work, and the user's instructions. Any length up to 8,000 tokens is fine; there is no minimum or target. Go beyond 8,000 only when needed to preserve essential context, and stay strictly under 12,000 tokens. Keep decisions and binding constraints in the summary; for important details left out, include precise recall_context search cues rather than copying the full source.
 
 Start with \`## Goal\`. Use the sections below as a default structure; omit any section that has nothing substantive to report (do not write filler or "(none)"), and adjust detail where the task demands it:
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolve } from "node:path";
 import { registerRecall } from "../recall.ts";
 import { hostModuleURL } from "./pi-test-host.mjs";
 const { buildSessionProjection } = await import(
@@ -28,9 +29,9 @@ function host(...entries) {
     getBranch: () => branch,
     buildSessionProjection: () => buildSessionProjection(branch),
   };
-  return (args) =>
+  return (args, overrides = {}) =>
     tool.execute("id", args, undefined, undefined, {
-      sessionManager,
+      sessionManager: { ...sessionManager, ...overrides },
       model: { input: ["text", "image"] },
     });
 }
@@ -140,11 +141,72 @@ import { retireResults } from "../retire.ts";
 test("literal hits exclude historical labels and image placeholders before maxHits", async () => {
   const run = host(user("a", [image]), user("b", "actual instructions"));
   for (const query of ["historical", "not", "image(s) omitted"]) {
-    assert.equal((await run({ query })).content[0].text, "[No matching entries found.]");
+    assert.match((await run({ query })).content[0].text, /^\[No matching entries found\.\]/);
   }
   const hit = await run({ query: "instructions", maxHits: 1 });
   assert.match(hit.content[0].text, /actual instructions/);
   assert.deepEqual(hit.details.sources.map(s => s.entryId), ["b"]);
+});
+
+test("session lookup uses the live path and leaf without requiring a persisted file", async () => {
+  const run = host(user("a", "sample"));
+  const info = { getSessionFile: () => "test dir/chat.jsonl", getLeafId: () => "leaf" };
+  const result = await run({ session: true }, info);
+  assert.deepEqual(JSON.parse(result.content[0].text), {
+    sessionFile: resolve("test dir/chat.jsonl"), leafId: "leaf",
+  });
+  assert.deepEqual((await run({ session: true })).details, { sessionFile: null, leafId: "a" });
+  const miss = (await run({ query: "unknown" }, info)).content[0].text;
+  assert.match(miss, /chat\.jsonl.*leaf/);
+  assert.ok(miss.includes(`with open(${JSON.stringify(resolve("test dir/chat.jsonl"))},`));
+  assert.match(miss, /python3 - <<'PY'[\s\S]*json\.loads\(line\)[\s\S]*\nPY$/);
+  assert.doesNotMatch((await run({ query: "unknown" })).content[0].text, /python3/);
+});
+
+test("miss suggests filtered overlapping Han pairs and words, not source copies", async () => {
+  const run = host(user("old", "摘要"), user("best", "长度 8K 摘要"), user("new", "长度"),
+    { id: "skip", type: "message", message: { role: "assistant", content: [text("8k 摘要 长度")] } });
+  const result = await run({ query: "摘要长度8k", role: "user" });
+  const output = result.content[0].text;
+  assert.match(output, /not proof of absence/);
+  assert.match(output, /\["摘要","要长","长度","8k"\]/);
+  assert.match(output, /best user:.*\nnew user:.*\nold user:/);
+  assert.doesNotMatch(output, /skip assistant:|长度 8K 摘要/);
+  assert.deepEqual(result.details.sources, []);
+  assert.equal(result.details.retention, undefined);
+});
+
+test("explicit terms are literal, unordered and entry-local", async () => {
+  const run = host(user("a", "8K 摘要.*"), user("b", "摘要"), user("c", "8k"));
+  const ids = async args => (await run(args)).details.sources.map(s => s.entryId);
+  assert.deepEqual(await ids({ terms: ["摘要", "8k"] }), ["a"]);
+  assert.deepEqual(await ids({ terms: [".*"] }), ["a"]);
+  assert.deepEqual(await ids({ terms: ["摘要", "8k"], match: "any", reverse: true, maxHits: 2 }), ["b", "c"]);
+  assert.deepEqual(await ids({ terms: ["a"] }), []);
+  for (const args of [{ terms: [] }, { terms: ["x"], query: "x" }, { match: "all" }, { session: true, role: "user" }])
+    assert.match((await run(args)).content[0].text, /terms|alone/);
+});
+
+test("long excerpts cover distant terms before repeated hits", async () => {
+  const run = host(user("a", `alpha alpha alpha ${"x".repeat(3000)} omega`));
+  const result = await run({ terms: ["alpha", "omega"] });
+  assert.match(result.content[0].text, /alpha[\s\S]*omega[\s\S]*excerpted/);
+  assert.deepEqual(result.details.sources, []);
+});
+
+test("filtered parallel arguments do not claim original source coordinates", async () => {
+  const run = host({ id: "a", type: "message", message: { role: "assistant", content: [{
+    type: "toolCall", name: "parallel", id: "call", arguments: { tool_uses: [
+      { recipient_name: "functions.recall_context", parameters: { query: "hidden" } },
+      { recipient_name: "functions.read", parameters: { path: "visible.ts" } },
+    ] },
+  }] } });
+  const hit = await run({ query: "visible.ts" });
+  assert.match(hit.content[0].text, /visible\.ts/);
+  assert.doesNotMatch(hit.content[0].text, /hidden/);
+  assert.deepEqual(hit.details.sources, []);
+  assert.equal(hit.details.retention, undefined);
+  assert.match((await run({ sources: ["a"] })).content[0].text, /hidden/);
 });
 
 test("dropped synopsis pages can be reopened with the suggested arguments", async () => {

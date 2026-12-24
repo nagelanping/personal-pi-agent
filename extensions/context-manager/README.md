@@ -2,7 +2,7 @@
 
 `extensions/context-manager/` 为 Pi 提供两层互补的上下文管理能力：
 
-1. **增量上下文折叠（`context_status` / `fold_context` / `recall_context`）**：在完整会话尚未触发全量压缩前，由模型主动把已结束的旧回合收拢为精简提要（synopsis），通过 Pi 的 `context_edit` 投影折叠上下文，同时保留原始会话历史随时召回。
+1. **工作集管理（`context_status` / `fold_context` / `manage_context` / `recall_context`）**：模型可查看剩余容量，固定关键材料，把已完成的旧回合或当前请求中的工具结果折叠成提要，按需取回原文或原图。折叠只改变后续请求中模型看到的内容，不删除会话原始记录。
 2. **前缀缓存复用压缩（`/compact` 与自动压缩）**：在全量压缩时，于完整会话末尾追加检查点指令，尝试复用最近一次请求的前缀缓存；无法安全回放或生成失败时，由扩展调用 Pi 的 `compact()` 降级处理。切点、会话落盘、上下文重建及消息调度仍由 Pi 管理。
 
 当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时：
@@ -12,8 +12,6 @@
 - **增量折叠（`context_status` / `fold_context` / `recall_context` / `/fold`）**：同样可用（`pi-codex-native` 0.3.13+ 的 replay parity 已基于 `buildSessionProjection` 兼容 `context_edit`）。若最新一条压缩为原生 Codex 服务端压缩，折叠活跃区自动从该压缩条目之后开始，不触碰已进入服务端 `compactedWindow` 的区间。
 
 本文按本机 Pi 1.11.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
-
-开发任务工作集时，参见[任务工作集开发指南](WORKING-SET.md)。该指南面向 Pi 1.11，区分现有行为与拟议接口；安装和使用已发布功能仍以本页为准。
 
 ## 加载配置
 
@@ -51,7 +49,11 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 | `replay.ts`   | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。                                                                     |
 | `summary.ts`  | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。                            |
 | `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `foldSpans` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
-| `recall.ts`   | 原始分支记录格式化（`formatRecalledEntry`）、搜索命中摘录（`excerptAroundMatch`）、码点安全分页（`paginateText`）与 `recall_context` 工具。                                                                                                                                     |
+| `groups.ts`、`workset.ts`、`operations.ts`、`preview.ts` | 选择已完成的工具组、生成预览、提交整理计划并核对实际结果。 |
+| `retention.ts`、`delivery.ts`、`retire.ts`、`lessons.ts` | 管理固定与到期，核验请求是否携带指定材料，保留操作经验。 |
+| `recall.ts`、`sources.ts` | 检索当前分支，按来源和版本取回原文或原图，按码点分页。 |
+| `file-tracking.ts`、`recovery.ts`、`capacity.ts` | 跟踪文件操作，核对压缩后缺失的材料，估算窗口余量。 |
+| `subagent-compat.ts` | 校验子代理的历史继承补丁。 |
 | `selftest.ts` | 完整自检套件，由 `CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts` 触发，也可直接运行。                                                                                                                                                                          |
 
 ## 增量上下文折叠
@@ -90,6 +92,12 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 `config.ts` 的 `AUTO_PREVIEW` 仅用于受控验证。启用后，符合阈值和格式的 `find` 路径列表、本机锚点 `grep` 命中可在首次展示前缩短。日志仅接受结构明确的重复成功命中，不推断整个构建成功。`bash`、主动读取和召回不自动预览。关闭后不撤销既有记录。
 
 ### 定向召回
+
+`recall_context` 在内存中搜索当前分支已解码的消息正文、可检索的工具调用与结果、压缩和分支摘要。它不调用 `rg`、`grep` 或 Python。字面检索不区分大小写，跳过上下文管理调用与结果、隐藏记录和 `details` 等元数据。
+
+- `{"query":"摘要长度8k"}` 优先匹配条目 ID，否则查找连续原文。未命中时，在相同筛选范围内再查 `摘要`、`要长`、`长度`、`8k`。连续汉字按相邻两字滑动拆分，其他字母和数字按连续串提取，忽略单字符、原查询和重复项，取前 12 项。按同一条记录命中的不同片段数排序，同分优先近期记录。最多列出 3 个候选 ID 和各自命中的片段，不拼接原文；用 `sources` 核实。
+- `{"terms":["摘要","8k"],"match":"all","role":"user"}` 查找同时包含两词的用户消息，不要求相邻或按序。`any` 只需命中一词。`terms` 接受 1～12 个字面串，默认 `all`，不拆词、不查 ID，与 `query`、`sources` 互斥。
+- `{"session":true}` 单独使用，返回当前 JSONL 绝对路径 `sessionFile` 和分支末端 `leafId`，无路径时为 `null`。未命中不代表记录不存在。先查看已查片段，调整措辞或筛选条件。若需要核对未检索的字段，可只读解析 JSONL，从 `leafId` 沿 `parentId` 核实分支。直接搜索文件可能命中其他分支或检索请求本身。
 
 - `role`、`tool` 过滤命中；`reverse: true` 默认选择最新一项，可用 `maxHits` 指定数量。`before`、`after` 展开相邻消息，`revisions: true` 或 `view: "timeline"` 附带后续用户消息，不判断哪些是更正。结果按分支顺序展示。
 - `sources` 与 `name`、`query` 互斥。例如 `{"sources":[{"entryId":"e4","block":0,"start":1,"end":80}],"view":"original"}` 读取首块前 80 个码点。`block` 从 0 开始，选段从 1 开始且包含两端。整条读取可直接传 `{"sources":["e4"]}`。文本分页使用 `cursor` 和 `limit`，游标从 1 开始。
@@ -132,7 +140,7 @@ Codex 服务端检查点不提供原文可见性证明。扩展核对请求中�
 
 ## 全量压缩：窗口与输出预算
 
-模型的 128k 最大输出是通用能力上限，不是摘要目标，也不是 `reserveTokens` 必须预留的额度。摘要仍以 8000 token 为目标，提示词要求不超过 12000 token。请求另留思考空间，最高输出额度为 32768 token。
+模型的 128k 最大输出是通用能力上限，不是摘要目标，也不是 `reserveTokens` 必须预留的额度。append 压缩提示词让模型根据会话长度、续接任务所需的关键信息和用户指示，在 8000 token 以内自主决定摘要长度，不设下限或目标值。仅在保留必要信息时可超过 8000 token，全文必须少于 12000 token。摘要保留关键决策和有效约束，并为省略的重要细节提供 `recall_context` 检索线索。请求另留思考空间，最高输出额度为 32768 token。
 
 ### append
 
@@ -226,6 +234,8 @@ native 保留两次尝试：
 开关从行首连续解析，遇到非开关文本即停止，剩余部分作为 focus。`-nc` 优先于 `-c`；`-codex` 仅用于 `openai-codex` 模型且不能与 `-c`/`-nc` 同时指定。只有手动压缩解析这些开关。
 
 每次压缩的成功或失败信息写入 `~/.pi/agent/context-manager.log`，超过 64KB 轮转为 `.log.old`。read ratio ≥75% 标记 HIT，≤25% 标记 MISS 并告警。统计显示在 widget 中，不写入 summary，下一次 `agent_start` 清除。
+
+自动预览和一次性副本自动到期默认关闭。评估是否启用时，应在相同模型、工具版本和输入下比较完整任务的正确率、耗时和费用，计入回读、重试及缓存读写。首轮输入减少不代表整项任务更便宜。若出现调用与结果不配对、跨分支取证、保护项丢失或未决操作被重复执行，应停用对应策略并核查历史记录。
 
 集成测试默认按 `BUN_INSTALL`（未设时回退到用户主目录下的 `.bun`）查找 `install/global/node_modules` 中的 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
