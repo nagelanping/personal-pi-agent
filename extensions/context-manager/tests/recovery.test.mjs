@@ -586,3 +586,57 @@ test("recovery handles replaced corrections, post-fold revocations, unverified s
   assert.match(wire, /待核查写入路径.*config\.ts/);
   assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
 });
+
+test("multi-turn fold preserves later user correction, exact unverified path matching, punctuation synopsis collision, and block-truncated copies", async () => {
+  const h = await host();
+  h.branch.length = 0;
+  h.msg("u1", { role: "user", content: "分析发布流程。" });
+  h.msg("a1", { role: "assistant", stopReason: "stop", content: [text("已分析。")] });
+  h.msg("u2", { role: "user", content: "更正：只允许检查，禁止发布。" });
+  h.msg("a2", { role: "assistant", stopReason: "stop", content: [text("确认。")] });
+  // Simulate a real multi-turn fold: metadata followed by contiguous context_edits (disclosure + nulls).
+  h.add("f-multi", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "fm1",
+      name: "auth",
+      core: "checked release",
+      body: "",
+      lesson: "只允许检查，禁止发布。（来源：u2）",
+      targetIds: ["u1", "a1", "u2", "a2"],
+      turnCount: 2,
+      tokens: 300,
+    },
+  });
+  h.add("fe1", { type: "context_edit", targetId: "u1", replacement: { content: "[Folded context: synopsis/auth (4 entries, ~300 tokens)]" } });
+  h.add("fe2", { type: "context_edit", targetId: "a1", replacement: null });
+  h.add("fe3", { type: "context_edit", targetId: "u2", replacement: null });
+  h.add("fe4", { type: "context_edit", targetId: "a2", replacement: null });
+  h.add("f-colon", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "fm2",
+      name: "auth:phase2",
+      core: "phase2",
+      body: "",
+      targetIds: ["a2"],
+      turnCount: 1,
+      tokens: 100,
+    },
+  });
+  h.add("cut", {
+    type: "compaction",
+    summary: "## Goal\nSee synopsis/auth:phase2.\nUnverified (check before retrying): src/config.ts.bak",
+    tokensBefore: 100,
+    firstKeptEntryId: "cut",
+    details: { unverifiedFiles: ["config.ts"] },
+  });
+  const wire = JSON.stringify(convertToLlm(await h.request()));
+  assert.match(wire, /只允许检查，禁止发布。/);
+  assert.match(wire, /待核查写入路径.*config\.ts/);
+  assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
+});

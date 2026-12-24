@@ -3,27 +3,43 @@ import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { SNAP_KEEP_MS } from "../config.ts";
-import { pruneSnaps, snapFile } from "../replay.ts";
+import { isAuxiliaryRequest, pruneSnaps, snapFile } from "../replay.ts";
 import { fileSection, stripFileSections } from "../shared.ts";
 import { hostModuleURL } from "./pi-test-host.mjs";
 
-test("pruning removes only expired snapshot names", () => {
+test("pruning removes only expired snapshot names and stale staging files", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-prune-"));
   try {
     const old = new Date(Date.now() - SNAP_KEEP_MS - 60000);
+    const staleStagingTime = new Date(Date.now() - 3600_000 - 60000);
     const fresh = basename(snapFile("fresh"));
+    const staleStaging = ".snapshot-11111111-2222-3333-4444-555555555555.tmp";
+    const freshStaging = ".snapshot-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp";
     const unrelated = ["notes.json", "snap-other.json", `${fresh}.bak`];
     for (const name of [...unrelated, basename(snapFile("expired"))]) {
       const path = join(dir, name);
       writeFileSync(path, "{}");
       utimesSync(path, old, old);
     }
+    writeFileSync(join(dir, staleStaging), "{}");
+    utimesSync(join(dir, staleStaging), staleStagingTime, staleStagingTime);
+    writeFileSync(join(dir, freshStaging), "{}");
     writeFileSync(join(dir, fresh), "{}");
     pruneSnaps(dir);
-    expect(readdirSync(dir).sort()).toEqual([...unrelated, fresh].sort());
+    expect(readdirSync(dir).sort()).toEqual([...unrelated, fresh, freshStaging].sort());
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("isAuxiliaryRequest detects Responses API top-level summarization instructions", () => {
+  expect(
+    isAuxiliaryRequest({
+      instructions: "You are a context summarization assistant",
+      input: [{ role: "user", content: "hi" }],
+      max_output_tokens: 8192,
+    }),
+  ).toBe(true);
 });
 
 test("only the exact file suffix added by Pi is removed", async () => {

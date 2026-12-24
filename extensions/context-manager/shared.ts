@@ -145,6 +145,12 @@ const UNCERTAIN_ERROR_RE =
 
 export type ToolOutcome = "confirmed" | "failed" | "unresolved";
 
+export function classifyNestedCallStatus(status: unknown): ToolOutcome {
+  if (status === "ok") return "confirmed";
+  if (status === "error") return "failed";
+  return "unresolved";
+}
+
 /**
  * Single source of truth for classifying tool results across file tracking,
  * tool-group protection, and post-compaction recovery.
@@ -178,7 +184,11 @@ export function classifyToolResult(
     isRecord(nested) &&
     (nested.complete === false ||
       (Array.isArray(nested.calls) &&
-        nested.calls.some((c) => isRecord(c) && c.status === "unfinished")))
+        nested.calls.some(
+          (c) =>
+            !isRecord(c) ||
+            classifyNestedCallStatus(c.status) === "unresolved",
+        )))
   )
     return "unresolved";
 

@@ -178,6 +178,40 @@ export function listSynopses(branch: readonly SessionEntry[]): FoldRecord[] {
 }
 
 /**
+ * Synopses whose disclosure marker is genuinely present in the active projection
+ * (and, when supplied, in the outgoing message array).
+ */
+export function activeSynopsisNames(
+  branch: readonly SessionEntry[],
+  projection?: SessionProjection,
+  visibleMessages?: readonly unknown[],
+): Set<string> {
+  const active = new Set<string>();
+  if (!projection) return active;
+  const projectedById = new Map(
+    projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
+  );
+  const visibleSet = visibleMessages ? new Set(visibleMessages) : undefined;
+  for (const f of listSynopses(branch)) {
+    const firstId = f.targetIds[0];
+    if (!firstId) continue;
+    const msgs = projectedById.get(firstId);
+    if (!msgs?.length) continue;
+    const marker = `[Folded context: synopsis/${f.name} (`;
+    if (
+      msgs.some(
+        (m) =>
+          (!visibleSet || visibleSet.has(m)) &&
+          messageText(m).includes(marker),
+      )
+    ) {
+      active.add(f.name);
+    }
+  }
+  return active;
+}
+
+/**
  * Identify complete, self-contained user turns eligible for folding.
  * Protects the latest `k` user turns, never crosses compaction/system/custom boundaries,
  * never splits tool calls from their results, and allows previously body-shortened
@@ -662,9 +696,8 @@ export function registerFold(
             ? Math.max(1, Math.min(50, params.limit))
             : 20;
         const branch = ctx.sessionManager.getBranch();
-        const boundary = activeBoundaryIndex(branch);
-        const activeIds = new Set(branch.slice(boundary).map((e) => e.id));
         const projection = ctx.sessionManager.buildSessionProjection();
+        const activeNames = activeSynopsisNames(branch, projection);
         latest = inspectGroups(branch, projection);
         const statuses = new Map(latest.operations.map(op => [op.opId, op.status]));
         const synopses = listSynopses(branch).map((s) => ({
@@ -674,7 +707,7 @@ export function registerFold(
           turnCount: s.turnCount,
           ...(s.suspend ? {suspend:s.suspend,retained:s.retained} : {}),
           tokens: s.tokens,
-          active: s.targetIds.some((id) => activeIds.has(id)),
+          active: activeNames.has(s.name),
           hasNotes: Boolean(s.body),
         }));
         const turns = foldableTurns(branch, projection);

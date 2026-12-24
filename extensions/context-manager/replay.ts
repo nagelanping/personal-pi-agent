@@ -158,6 +158,8 @@ export function loadSnap(key: string): Snapshot | undefined {
   return readSnapFile(snapFile(key), key) ?? readSnapFile(legacySnapFile(key), key);
 }
 
+const STAGING_KEEP_MS = 3600_000;
+
 export function pruneSnaps(dir = SNAP_DIR): void {
   if (!existsSync(dir)) return;
   let names: string[];
@@ -172,11 +174,17 @@ export function pruneSnaps(dir = SNAP_DIR): void {
   const now = Date.now();
   for (const name of names) {
     // Legacy keys have no reserved prefix; avoid deleting unrelated files.
-    if (!/^snap-[0-9a-f]{32}\.json$/.test(name)) continue;
+    const isSnap = /^snap-[0-9a-f]{32}\.json$/.test(name);
+    const isStaging =
+      /^\.snapshot-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(
+        name,
+      );
+    if (!isSnap && !isStaging) continue;
+    const maxAge = isStaging ? STAGING_KEEP_MS : SNAP_KEEP_MS;
     const file = join(dir, name);
     try {
       const st = lstatSync(file);
-      if (st.isFile() && now - st.mtimeMs > SNAP_KEEP_MS) unlinkSync(file);
+      if (st.isFile() && now - st.mtimeMs > maxAge) unlinkSync(file);
     } catch {
       // On Windows a sibling process or antivirus may temporarily lock a file; keep pruning the rest.
     }
@@ -491,10 +499,13 @@ export function replay(
 
 /** System text of a payload, used only to recognise pi's own summarization requests. */
 function systemText(payload: Payload): string {
-  if (payload.system !== undefined) return JSON.stringify(payload.system);
+  const parts: string[] = [];
+  if (payload.system !== undefined) parts.push(JSON.stringify(payload.system));
+  if (typeof payload.instructions === "string") parts.push(payload.instructions);
   const key = bodyKey(payload);
   const first = key ? (payload[key] as unknown[])[0] : undefined;
-  return isSystemItem(first) ? JSON.stringify(first) : "";
+  if (isSystemItem(first)) parts.push(JSON.stringify(first));
+  return parts.join("\n");
 }
 
 export function isAuxiliaryRequest(payload: Payload): boolean {

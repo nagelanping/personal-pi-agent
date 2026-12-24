@@ -103,7 +103,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 {"ops":[{"action":"pin","targets":["e4","e9"],"scope":"task","taskId":"A"}]}
 ```
 
-省略 `scope` 时按分支固定。`unpin` 仅解除同一范围内的 Agent 固定，不移除正文。`drop` 仅申请移出未受保护的工具结果，调用与来源仍保留。本地全量压缩后，扩展按当前分支的有效保护声明补回缺失证据。
+省略 `scope` 时按分支固定。`unpin` 仅解除同一范围内的 Agent 固定，不移除正文。`cancel_once` 仅解除同一范围内的 Agent `once` 租约（压缩移出活跃区后仍可释放，不影响用户或 Agent 固定）。`drop` 仅申请移出未受保护的工具结果，调用与来源仍保留。本地全量压缩后，扩展按当前分支的有效保护声明补回缺失证据。
 
 完整原文或原图副本默认使用 `retention: "once"`，`"keep"` 不声明自动到期。`manage_context` 的 `once` 也只适用于工具结果。自动到期默认关闭。仅当确认本扩展是最后一个 `before_provider_request` 处理器时，才可在启动 Pi 前设置 `CONTEXT_MANAGER_FINAL_REQUEST_HANDLER=1`。目前只核验 `openai` 的 `openai-responses` 完整请求。Codex、未确认发送、中断及重试对应不明时保留副本。同轮固定或延长优先于到期。
 

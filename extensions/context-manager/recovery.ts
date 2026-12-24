@@ -6,7 +6,7 @@ import type {
   SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { checkCapacity } from "./capacity.ts";
-import { listSynopses } from "./fold.ts";
+import { activeSynopsisNames, listSynopses } from "./fold.ts";
 import { lessonFor } from "./lessons.ts";
 import { claims } from "./retention.ts";
 import { isAuxiliaryRequest } from "./replay.ts";
@@ -136,6 +136,17 @@ export function inventory(branch: readonly SessionEntry[]) {
   );
   for (const f of folds) {
     const fIdx = foldEntryIdx.get(f) ?? -1;
+    // Identify contiguous context_edits emitted by this fold itself right after `fIdx`,
+    // so multi-turn null omissions from the fold are never mistaken for external revocations.
+    const ownEditEnd = new Map<string, number>();
+    if (fIdx >= 0) {
+      const targets = new Set(f.targetIds);
+      for (let j = fIdx + 1; j < branch.length; j++) {
+        const next = branch[j];
+        if (next.type !== "context_edit" || !targets.has(next.targetId)) break;
+        ownEditEnd.set(next.targetId, j);
+      }
+    }
     if (typeof f.lesson === "string") {
       for (const l of f.lesson.split("\n").filter(Boolean)) {
         const srcMatch = /（来源：([^）]+)）$/.exec(l);
@@ -144,9 +155,10 @@ export function inventory(branch: readonly SessionEntry[]) {
           : [];
         const invalidated = srcIds.some((id) => {
           const edit = lastEdit.get(id);
+          const ownIdx = ownEditEnd.get(id) ?? fIdx;
           return (
             edit !== undefined &&
-            edit.index > fIdx &&
+            edit.index > ownIdx &&
             (edit.replacement === null ||
               !messageText(edit.replacement).startsWith("[Folded context: synopsis/"))
           );
@@ -181,7 +193,7 @@ function hasSynopsisRef(
 ): boolean {
   if (!text) return false;
   const longer = allNames.filter(
-    (other) => other !== name && other.startsWith(`${name} `),
+    (other) => other.length > name.length && other.startsWith(name),
   );
   const re = new RegExp(
     `(?<![\\p{L}\\p{N}_/-])synopsis/${escapeRegex(name)}(?![\\p{L}\\p{N}_/+-]|\\.(?=[\\p{L}\\p{N}_]))`,
@@ -198,13 +210,18 @@ function hasSynopsisRef(
 
 function hasUnverifiedNotice(visible: string, path: string): boolean {
   if (!visible) return false;
-  for (const line of visible.split(/\r?\n/)) {
-    if (
-      (/^(?:Unverified \(|待核查写入路径)/.test(line.trim()) ||
-        /unverified write paths/i.test(line)) &&
-      line.includes(path)
-    )
-      return true;
+  for (const rawLine of visible.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const match =
+      /^(?:Unverified \([^)]*\):|待核查写入路径[^：:]*[：:]|Unverified write paths[^:]*:)\s*(.+)$/i.exec(
+        line,
+      );
+    if (!match) continue;
+    const listed = match[1]
+      .replace(/[。.]$/, "")
+      .replace(/\s*\(\+\d+ more\)$/, "")
+      .split(/\s*,\s*/);
+    if (listed.some((item) => item.trim() === path)) return true;
   }
   return false;
 }
@@ -244,6 +261,16 @@ function reminder(
     .join("\n");
 }
 
+function truncateSafe(text: string, maxCodePoints: number): string {
+  let out = "";
+  let count = 0;
+  for (const ch of text) {
+    if (++count > maxCodePoints) return `${out}…`;
+    out += ch;
+  }
+  return out;
+}
+
 function boundedSection(
   label: string,
   items: readonly string[],
@@ -253,7 +280,7 @@ function boundedSection(
   const kept: string[] = [];
   let len = 0;
   for (const item of items) {
-    const piece = item.length > 80 ? `${item.slice(0, 79)}…` : item;
+    const piece = truncateSafe(item, 79);
     if (kept.length && len + piece.length + 2 > maxChars) break;
     kept.push(piece);
     len += piece.length + 2;
@@ -296,7 +323,9 @@ function evidence(
         (m as unknown as Record<string, unknown>).truncated === true ||
         (isRecord(d) &&
           (d.truncated === true ||
-            (isRecord(d.truncation) && d.truncation.truncated === true)));
+            (isRecord(d.truncation) && d.truncation.truncated === true))) ||
+        (Array.isArray(m.content) &&
+          m.content.some((b) => isRecord(b) && b.truncated === true));
       if (
         !m.isError &&
         !copyTruncated &&
@@ -519,23 +548,7 @@ function localRecovery(
           plan,
           !!model?.input?.includes("image"),
         );
-    const projectedById = new Map(
-      projection?.entries.map((e) => [e.sourceEntry.id, e.messages]) ?? [],
-    );
-    const activeSynopses = new Set(
-      listSynopses(branch)
-        .filter((f) => {
-          const firstMsgs = projectedById.get(f.targetIds[0]);
-          if (!firstMsgs?.length) return false;
-          const marker = `[Folded context: synopsis/${f.name} (`;
-          return firstMsgs.some(
-            (m) =>
-              base.some((v) => isDeepStrictEqual(v, m)) &&
-              messageText(m).includes(marker),
-          );
-        })
-        .map((f) => f.name),
-    );
+    const activeSynopses = activeSynopsisNames(branch, projection, base);
     const prefix = incompatible
       ? "Codex 检查点与当前模型不兼容，续接有缺口。暂停依赖操作，切回兼容模型核实。\n"
       : "";
@@ -608,12 +621,13 @@ export function registerRecovery(pi: ExtensionAPI) {
         .filter(Boolean)
         .join("\n");
       const fullWarning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。${degradedHints ? `\n${degradedHints}` : ""}`;
+      const shortWarning = `压缩恢复容量缺口：${truncateSafe(budget.message, 160)}。暂停依赖操作，先核实未决状态并按需分段 recall_context。`;
       const warning = checkCapacity(pi, ctx, {
         messages: base,
         extra: [text(fullWarning)],
       }).fits
         ? fullWarning
-        : `压缩恢复容量缺口：${budget.message.slice(0, 200)}。暂停依赖操作，先核实未决状态并按需分段 recall_context。`;
+        : shortWarning;
       if (lastWarning !== warning) ctx.ui.notify(warning, "warning");
       lastWarning = warning;
       extra = [text(warning)];
@@ -688,11 +702,12 @@ export function registerRecovery(pi: ExtensionAPI) {
       note.length <= 1600
         ? note
         : [
-            `暂停依赖操作，先核实未决状态，禁止重复执行。未决 ${plan.pending.length} 项，待核查路径 ${plan.unverifiedFiles.length} 项，待取回 ${gaps.length} 项（清单已截断）：`,
-            boundedSection("未决操作", plan.pending, 350),
-            boundedSection("待核查写入路径", plan.unverifiedFiles, 350),
-            boundedSection("证据缺口", gaps, 350),
-            boundedSection("历史折叠提要", plan.synopses.map((n) => `synopsis/${n}`), 250),
+            `暂停依赖操作，先核实未决状态，禁止重复执行。未决 ${plan.pending.length} 项，待核查路径 ${plan.unverifiedFiles.length} 项，待取回 ${gaps.length} 项，历史经验/更正 ${plan.lessons.length} 项（清单已截断）：`,
+            boundedSection("未决操作", plan.pending, 300),
+            boundedSection("待核查写入路径", plan.unverifiedFiles, 280),
+            boundedSection("证据缺口", gaps, 280),
+            boundedSection("历史经验/更正", plan.lessons, 300),
+            boundedSection("历史折叠提要", plan.synopses.map((n) => `synopsis/${n}`), 200),
           ]
             .filter(Boolean)
             .join("\n");

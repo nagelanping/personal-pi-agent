@@ -172,3 +172,21 @@ test("once renewal resists old expiry and repeated operation records", async () 
   next.drafts.forEach(h.add);
   expect(claims(h.branch)).toEqual([]);
 });
+
+test("cancel_once releases agent once lease without affecting pins, even when hidden", async () => {
+  const h = host();
+  await h.apply({ ...pin, action: "once" });
+  h.add({
+    type: "custom",
+    customType: "context-manager.retention",
+    data: { version: 1, opId: "user-pin", items: [{ id: "e1", owner: "user", scope: "branch", action: "pin" }] },
+  });
+  expect(claims(h.branch).length).toBe(2);
+  // Hide e1 from projection to simulate post-compaction state; cancel_once still succeeds.
+  h.add({ type: "context_edit", targetId: "e1", replacement: null });
+  await h.apply({ ...pin, action: "cancel_once" });
+  const remaining = claims(h.branch);
+  expect(remaining).toHaveLength(1);
+  expect(remaining[0].owner).toBe("user");
+  expect(remaining[0].action).toBe("pin");
+});

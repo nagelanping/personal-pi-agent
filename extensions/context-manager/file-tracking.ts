@@ -1,5 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
+  classifyNestedCallStatus,
   classifyToolResult,
   isRecord,
   mergeFiles,
@@ -114,11 +115,7 @@ export function collectFoldFiles(
       : {};
     const outcome = result
       ? classifyToolResult(result, args)
-      : status === "ok"
-        ? "confirmed"
-        : status === "error"
-          ? "failed"
-          : "unresolved";
+      : classifyNestedCallStatus(status);
     if (name === "apply_patch") {
       patchFiles(
         args.input,

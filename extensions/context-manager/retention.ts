@@ -15,7 +15,11 @@ const customType = "context-manager.retention";
 const name = "manage_context";
 type Target = { id: string; owner: "agent" | "user"; scope: "branch" | "task"; taskId?: string };
 export type Claim = Target & { action: "pin" | "once"; opId: string };
-type Item = Target & { action: Claim["action"] | "unpin" | "drop"; version: string; release?: string };
+type Item = Target & {
+  action: Claim["action"] | "unpin" | "cancel_once" | "drop";
+  version: string;
+  release?: string;
+};
 const key = (c: Target) => JSON.stringify([c.id, c.owner, c.scope, c.taskId]);
 const valid = (s: unknown): s is string => typeof s === "string" && !!s.trim();
 
@@ -72,6 +76,8 @@ function replay(entries: readonly (SessionEntry | SessionBoundaryDraft)[]) {
       const target: Target = { id, owner, scope, ...(valid(taskId) ? { taskId } : {}) };
       if (action === "unpin" && item.release === active.get("pin" + key(target))?.opId)
         active.delete("pin" + key(target));
+      if (action === "cancel_once" && item.release === active.get("once" + key(target))?.opId)
+        active.delete("once" + key(target));
       if (action === "pin" || action === "once")
         active.set(action + key(target), { ...target, action, opId });
     }
@@ -91,7 +97,7 @@ function versions(branch: readonly SessionEntry[], projection: SessionProjection
     if ((action === "once" || action === "drop") && (e.type !== "message" || e.message.role !== "toolResult"))
       throw Error(`${action} requires tool results`);
     const version = projected(id);
-    if (action !== "unpin") {
+    if (action !== "unpin" && action !== "cancel_once") {
       const original = projectionVersions({
         ...projection,
         entries: [{ sourceEntry: e, messages: [e.message] }],
@@ -150,11 +156,11 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
     name,
     label: "Manage Context",
     description:
-      "Queue visible entry IDs or context_status group IDs with plan. Pin across this branch (default) or a named task (scope task + taskId); unpin only your matching pin. For tool results, once requests one verified use; drop requests removal of unprotected noise. Recall hidden originals first and pin the copy. Use direct calls only.",
+      "Queue visible entry IDs or context_status group IDs with plan. Pin across this branch (default) or a named task (scope task + taskId); unpin only your matching pin. For tool results, once requests one verified use, cancel_once releases your matching once lease (even after compaction), and drop requests removal of unprotected noise. Recall hidden originals first and pin the copy. Use direct calls only.",
     promptSnippet:
-      "Pin critical originals across folding/compaction, unpin finished items, or drop obsolete tool noise",
+      "Pin critical originals across folding/compaction, unpin/cancel_once finished leases, or drop obsolete tool noise",
     promptGuidelines: [
-      "Use `manage_context` sparingly: `pin` binding user specs, contracts, or error baselines that must remain verbatim across folds or compaction (prefer `scope: \"task\"` for task-local items and `unpin` when finished), and `drop` large obsolete tool results you no longer need.",
+      "Use `manage_context` sparingly: `pin` binding user specs, contracts, or error baselines that must remain verbatim across folds or compaction (prefer `scope: \"task\"` for task-local items and `unpin` when finished), `cancel_once` to release un-expired `once` recall leases you no longer need, and `drop` large obsolete tool results.",
     ],
     parameters: {
       type: "object",
@@ -170,7 +176,7 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
             required: ["action", "targets"],
             additionalProperties: false,
             properties: {
-              action: { type: "string", enum: ["pin", "unpin", "once", "drop"] },
+              action: { type: "string", enum: ["pin", "unpin", "once", "cancel_once", "drop"] },
               targets: { type: "array", minItems: 1, items: { type: "string" } },
               plan: { type: "string" },
               scope: { type: "string", enum: ["branch", "task"] },
@@ -194,7 +200,13 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         for (const op of raw.ops) {
           if (!isRecord(op) || "owner" in op) throw Error("Invalid op; owner cannot be specified");
           const { action, scope = "branch", taskId, targets, plan = raw.plan } = op;
-          if (action !== "pin" && action !== "unpin" && action !== "once" && action !== "drop")
+          if (
+            action !== "pin" &&
+            action !== "unpin" &&
+            action !== "once" &&
+            action !== "cancel_once" &&
+            action !== "drop"
+          )
             throw Error("Invalid action");
           if (
             (scope !== "branch" && scope !== "task") ||
@@ -222,6 +234,10 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
             if (action === "unpin") {
               item.release = active.find((c) => c.action === "pin" && key(c) === key(item))?.opId;
               if (!item.release) throw Error(`No matching agent pin for ${id}`);
+            }
+            if (action === "cancel_once") {
+              item.release = active.find((c) => c.action === "once" && key(c) === key(item))?.opId;
+              if (!item.release) throw Error(`No matching agent once lease for ${id}`);
             }
             if (action === "drop" && active.some((c) => c.id === id)) throw Error(`${id} is protected`);
             items.push(item);
@@ -288,7 +304,12 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         return p.items.every(
           (i) =>
             (!i.release ||
-              active.some((c) => c.opId === i.release && c.action === "pin" && key(c) === key(i))) &&
+              active.some(
+                (c) =>
+                  c.opId === i.release &&
+                  c.action === (i.action === "cancel_once" ? "once" : "pin") &&
+                  key(c) === key(i),
+              )) &&
             !event.entries.some((d) => d.type === "context_edit" && d.targetId === i.id) &&
             version(i.id, i.action) === i.version,
         );
@@ -297,8 +318,13 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
       }
     });
     const pins = new Set(accepted.flatMap((p) => p.items.filter((i) => i.action === "pin").map(key)));
+    const onces = new Set(accepted.flatMap((p) => p.items.filter((i) => i.action === "once").map(key)));
     for (const p of accepted) {
-      const items = p.items.filter((i) => i.action !== "unpin" || !pins.has(key(i)));
+      const items = p.items.filter(
+        (i) =>
+          (i.action !== "unpin" || !pins.has(key(i))) &&
+          (i.action !== "cancel_once" || !onces.has(key(i))),
+      );
       for (const i of items) {
         if (i.action === "drop") drop.add(i.id);
         if (i.action === "pin" || i.action === "once") extended.add(i.id);
