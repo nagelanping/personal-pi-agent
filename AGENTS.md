@@ -70,9 +70,9 @@ git commit 默认使用声明式提交，说明内容保持自明性。
   时间、主题、条数、多 URL、query 聚焦齐全，Markdown 干净。
 - `context7` 进行最新代码文档搜索。
 
-## Subagents
+## Subagents（主 agent 可用）
 
-面对复杂任务时，按情况适当使用 subagents。以主代理的身份而非机主来派发任务。
+面对复杂任务时，按情况适当使用 subagents。派发任务时声明自己主 agent 的身份。
 
 - Qwen4-35B-A3B 本地模型。
   适合：简单琐碎小任务（low/high），作为请求测试 LLM（low）。
