@@ -4,8 +4,17 @@ import { toolGroups } from './groups.ts';
 import { operationState, makeOperation } from './operations.ts';
 import { previewText } from './preview.ts';
 import { projectedTokens } from './fold.ts';
-import { toolText } from './shared.ts';
+import { isRecord, toolText } from './shared.ts';
 import { claims } from './retention.ts';
+
+function itemTarget(args: unknown): string | undefined {
+  if (!isRecord(args)) return undefined;
+  const val = Object.values(args).find((v) => typeof v === 'string' && v.trim());
+  if (typeof val !== 'string') return undefined;
+  const compact = val.replace(/\s+/g, ' ').trim();
+  const chars = Array.from(compact);
+  return chars.length > 48 ? `${chars.slice(0, 48).join('')}…` : compact;
+}
 
 // A status handle is ephemeral. Queued plans retain their own immutable snapshot.
 export function inspectGroups(branch: SessionEntry[], projection: SessionProjection) {
@@ -24,17 +33,28 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
     const targets = group.items.map(item => item.id);
     const protectedItems = group.items.filter(i => i.reason).map(i => ({id:i.id,reason:i.reason}));
     let tokens = 0;
+    const items: { id: string; tool: string; target?: string; tokens: number; protected?: string }[] = [];
     for (const item of group.items) {
-      if (item.reason) continue;
-      const task = tasks.get(item.id);
-      if (task) protectedItems.push({id:item.id,reason:`task:${task}`});
       const messages = visible.get(item.id);
+      const itemTokens = projectedTokens(messages);
+      const target = itemTarget(item.call.arguments);
+      const task = tasks.get(item.id);
+      const reason = item.reason ?? (task ? `task:${task}` : undefined);
+      items.push({
+        id: item.id,
+        tool: String(item.call.name ?? ''),
+        ...(target ? { target } : {}),
+        tokens: itemTokens,
+        ...(reason ? { protected: reason } : {}),
+      });
+      if (item.reason) continue;
+      if (task) protectedItems.push({id:item.id,reason:`task:${task}`});
       versions.set(item.id, createHash('sha256').update(JSON.stringify([
         group.assistantId, targets, item.call, item.result, messages, state.owned.has(item.id),task,
       ])).digest('hex'));
-      tokens += projectedTokens(messages);
+      tokens += itemTokens;
     }
-    return { id:`g${index+1}`, assistantId:group.assistantId, targets, protected:protectedItems, tokens };
+    return { id:`g${index+1}`, assistantId:group.assistantId, targets, items, protected:protectedItems, tokens };
   }).filter(g=>g.tokens>0);
   return { id:randomUUID() as string, ancestor:branch.at(-1)?.id, boundary:branch.findLast(e=>e.type==='compaction')?.id, versions, tasks, candidates, operations:state.recent };
 }
@@ -64,7 +84,10 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
 }
 
 export function resultEdits(ids:string[], disclosure:string, name:string) {
-  return ids.map((id,i)=>({id,content:toolText(i ? `[Folded result ${id}; synopsis/${name}]` : disclosure)}));
+  return ids.map((id,i)=>({
+    id,
+    content:toolText(i ? `[Folded result ${id}; synopsis/${name}; recall_context(${JSON.stringify({ sources: [id] })})]` : disclosure),
+  }));
 }
 export function editDrafts(edits: ReturnType<typeof resultEdits>):SessionBoundaryDraft[] {
   return edits.map(({id,content})=>({type:'context_edit', targetId:id, replacement:{content}}));

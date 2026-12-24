@@ -151,6 +151,11 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
     label: "Manage Context",
     description:
       "Queue visible entry IDs or context_status group IDs with plan. Pin across this branch (default) or a named task (scope task + taskId); unpin only your matching pin. For tool results, once requests one verified use; drop requests removal of unprotected noise. Recall hidden originals first and pin the copy. Use direct calls only.",
+    promptSnippet:
+      "Pin critical originals across folding/compaction, unpin finished items, or drop obsolete tool noise",
+    promptGuidelines: [
+      "Use `manage_context` sparingly: `pin` binding user specs, contracts, or error baselines that must remain verbatim across folds or compaction (prefer `scope: \"task\"` for task-local items and `unpin` when finished), and `drop` large obsolete tool results you no longer need.",
+    ],
     parameters: {
       type: "object",
       required: ["ops"],

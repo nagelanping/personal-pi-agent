@@ -309,3 +309,33 @@ test('T1: uncertain write stays separate from agent notes in the projected resul
   assert.match(projection,/Unverified .*pending\.ts/);
   assert.doesNotMatch(projection,/Modified:/);
 });
+
+test('group items expose tool and target cues, and secondary folded stubs include direct recall calls', async () => {
+  const h = host(false);
+  const c1 = call('r1', 'read', { path: 'src/alpha.ts' });
+  const c2 = call('r2', 'grep', { pattern: 'needle' });
+  const c3 = call('r3', 'read', { path: 'src/err.ts' });
+  const turn = h.event([c1, c2, c3], [
+    result(c1, [text(data)]),
+    result(c2, [text(data)]),
+    result(c3, [text('boom')], true),
+  ]);
+  const { plan, groups } = await h.status();
+  assert.equal(groups.length, 1);
+  assert.deepEqual(
+    groups[0].items.map(({ id, tool, target, protected: reason }) => ({ id, tool, target, protected: reason })),
+    [
+      { id: turn.toolResultEntryIds[0], tool: 'read', target: 'src/alpha.ts', protected: undefined },
+      { id: turn.toolResultEntryIds[1], tool: 'grep', target: 'needle', protected: undefined },
+      { id: turn.toolResultEntryIds[2], tool: 'read', target: 'src/err.ts', protected: 'error' },
+    ],
+  );
+  const f = call('f', 'fold_context', { plan, targets: [groups[0].id], name: 'multi', core: 'checked alpha and grep' });
+  const queued = await h.invoke(f.name, f.arguments, f.id);
+  h.end(h.event([f], [{ ...result(f, queued.content), details: queued.details }])).forEach(h.add);
+  const second = h.project().entries.find((e) => e.sourceEntry.id === turn.toolResultEntryIds[1]).messages[0].content[0].text;
+  assert.equal(
+    second,
+    `[Folded result ${turn.toolResultEntryIds[1]}; synopsis/multi; recall_context({"sources":["${turn.toolResultEntryIds[1]}"]})]`,
+  );
+});

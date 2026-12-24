@@ -397,3 +397,49 @@ test("T9: a timeline does not replace unseen corrections across successive cuts"
     assert.doesNotMatch(wire, /已撤回/);
   }
 });
+
+test("recovery surfaces omitted synopses and concrete gap recall arguments", async () => {
+  const h = await host();
+  h.add("fold1", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "op1",
+      name: "auth-trace",
+      core: "inspected token refresh",
+      body: "details",
+      targetIds: ["read"],
+      turnCount: 1,
+      tokens: 500,
+    },
+  });
+  h.add("fold2", {
+    type: "custom",
+    customType: "context-manager.fold",
+    data: {
+      version: 1,
+      opId: "op2",
+      name: "already-cited",
+      core: "cited in summary",
+      body: "",
+      targetIds: ["replace_match"],
+      turnCount: 1,
+      tokens: 200,
+    },
+  });
+  // Drop original "spec" so it becomes an evidence gap.
+  h.branch.shift();
+  h.branch[0].parentId = null;
+  h.add("cut", {
+    type: "compaction",
+    summary: "## Goal\nContinue work; see synopsis/already-cited.",
+    tokensBefore: 100,
+    firstKeptEntryId: "cut",
+  });
+  const wire = JSON.stringify(convertToLlm(await h.request()));
+  assert.match(wire, /synopsis\/auth-trace/);
+  assert.match(wire, /recall_context\(\{\\"name\\":\\"\.\.\.\\"\}\)/);
+  assert.equal(wire.split("synopsis/already-cited").length, 2);
+  assert.match(wire, /recall_context\(\{\\"sources\\":\[\\"spec\\"\]\}\)/);
+});

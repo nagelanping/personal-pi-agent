@@ -149,10 +149,16 @@ export function registerRecall(pi: ExtensionAPI): void {
       "- { name } -> read notes and, for suspended tasks, later user messages without activating the task.",
       "- { query } -> literal case-insensitive search (skips prior recall_context/context_status outputs; long entries are excerpted around matches) or exact entryId lookup (returns full entry) across branch history.",
       '- { name, query: "" } -> read the full text of the turns in that synopsis (or pass a non-empty query to search them).',
+      '- { sources: ["e4"], view: "original" | "timeline" | "image" } -> read exact original entry/block/range, include later user messages (`timeline`), or retrieve saved images (`image`).',
+      '- { role: "user", reverse: true, maxHits: 5 } or { tool: "bash", query: "..." } -> filter by role/tool, optionally with `before`/`after` neighboring messages.',
       "Use `cursor` from the pagination footer to read long outputs across pages.",
     ].join("\n"),
     promptSnippet:
-      "Read folded synopses or search earlier message text and tool calls",
+      "Read folded synopses or retrieve original messages, tool outputs, and images across folded or compacted history",
+    promptGuidelines: [
+      "Treat compaction summaries and folded synopses (`Agent synopsis (not original output)`) as lossy navigation cues, not ground truth: never guess or reconstruct omitted code, exact user wording, schemas, identifiers, or error traces from a summary.",
+      "Before acting on details from folded or compacted turns, call `recall_context` (`name`, `sources`, `query`, or `{ role: \"user\", reverse: true }` for verbatim user requirements) to verify the original record—and re-read files on disk when you need current workspace state rather than a historical quote.",
+    ],
     parameters: {
       type: "object",
       properties: {

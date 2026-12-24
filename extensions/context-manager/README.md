@@ -77,7 +77,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 
 ### 当前请求内的工具组
 
-`context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups` 和最近的工作集操作 `operations`。组内列出结果 ID、受保护项及原因、可选正文的估计 token 数。分页沿用 `offset`、`limit`。每次查询生成新计划，短 ID 只适用于对应计划。
+`context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups` 和最近的工作集操作 `operations`。组内列出结果 ID、逐项工具与参数目标摘要（`items`）、受保护项及原因、可选正文的估计 token 数。分页沿用 `offset`、`limit`。每次查询生成新计划，短 ID 只适用于对应计划。
 
 `fold_context` 可用 `plan`、`targets` 替代旧回合的 `startId`、`endId`。`targets` 接受组 ID 或可选结果 ID，`except` 只排除本次选中的结果。例如：
 
@@ -85,7 +85,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 {"plan":"查询返回的计划 ID","targets":["g1"],"except":["e4"],"name":"paths","core":"已核对入口，保留配置原文供比较。"}
 ```
 
-只缩短已闭合工具组的合格结果，保留全部调用、用户和助手原文、错误、图片及未决项。首个结果标明提要由 Agent 概括，其他结果保留来源索引。部分折叠时，入队结果列出未选中的条目 ID。`Queued` 和 `opId` 表示已入队，不代表已落盘。`context-manager.workset` 记录来源和指纹，不保存正文。重新读取分支时核对 `applied`、`partial`、`rejected`；遇到部分写入，先按来源召回核查，不自动重试。
+只缩短已闭合工具组的合格结果，保留全部调用、用户和助手原文、错误、图片及未决项。首个结果标明提要由 Agent 概括，其他结果保留来源索引与 `recall_context` 召回参数。部分折叠时，入队结果列出未选中的条目 ID。`Queued` 和 `opId` 表示已入队，不代表已落盘。`context-manager.workset` 记录来源和指纹，不保存正文。重新读取分支时核对 `applied`、`partial`、`rejected`；遇到部分写入，先按来源召回核查，不自动重试。
 
 `config.ts` 的 `AUTO_PREVIEW` 仅用于受控验证。启用后，符合阈值和格式的 `find` 路径列表、本机锚点 `grep` 命中可在首次展示前缩短。日志仅接受结构明确的重复成功命中，不推断整个构建成功。`bash`、主动读取和召回不自动预览。关闭后不撤销既有记录。
 
@@ -117,12 +117,12 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
   2. 首条 `targetIds[0]` 的 `context_edit`：替换为精简折叠标记（含提要名、条目数、token 估算、`core`、最多 6 个修改文件索引与召回提示）。
   3. 其余 `targetIds[1..]` 的 `context_edit`：设为 `null`，从 LLM 投影中省略。
   4. 当前轮 `assistant`（`event.messageEntryId`）的 `context_edit`：按最后一条针对该目标的既有草案合并，保留先运行扩展的 `null` 删除决定或非数组替换，将目标 `fold_context` 调用的 `arguments.core` 缩短为 `[inline in synopsis/<name>]`、非空 `arguments.body` 缩短为 `[saved to synopsis/<name>]`，避免重复摘要与长正文残留在活跃上下文里；同一轮多次 `fold_context` 合并到单次 `context_edit` 中。
-- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 参数缩短的 `assistant` 回合，在移出最近 3 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），并在压缩提示中保留折叠标记的提要名与关键结论作为召回路标，避免仅出现在折叠回合中的文件操作或召回索引漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
+- **二次折叠、文件清单继承与无损历史**：仅包含已完成 `fold_context` 参数缩短的 `assistant` 回合，在移出最近 3 轮保护区后仍允许再次折叠。全量压缩（append 与 native）会自动合并落入本次压缩区的折叠记录所携带的 `files`（含待核查的 `unverifiedFiles`，兼容缺少 `files` 字段的旧记录，必要时从原始分支回溯提取），并在压缩提示中保留折叠标记的提要名、关键结论与待核查路径作为召回路标，避免仅出现在折叠回合中的文件操作或召回索引漏记。Pi 的 `context_edit` 不破坏原始 JSONL 记录，因此无需维护外部镜像文件，天然兼容 `/tree`、`/fork`、`/resume` 与 `/compact`。
 - **与缓存压缩的配合**：折叠提交会清除未确认的候选快照；由于投影前缀已变化，紧接其后的 `/compact -c` 会在前缀校验时安全降级为 native，待下一轮正常请求获得 HTTP 200 后自动建立新快照。全量压缩提示词也会保留折叠标记中的提要名与核心结论作为召回路标。
 
 ## 压缩后恢复与容量检查
 
-本地 append 和 native 压缩保存交接清单。[recovery.ts](recovery.ts) 在构造请求时按当前分支核对保护声明、未读结果和可见内容，只追加缺失的历史证据。预览、分页和图片数量提示不会自动展开。未决操作只提供核实提示，不重放旧调用，也不拦截新调用。
+本地 append 和 native 压缩保存交接清单。[recovery.ts](recovery.ts) 在构造请求时按当前分支核对保护声明、未读结果、未在摘要中提及的历史折叠提要和可见内容，只追加缺失的历史证据与召回提示（证据缺口直接给出待取回的 `sources` 清单）。预览、分页和图片数量提示不会自动展开。未决操作只提供核实提示，不重放旧调用，也不拦截新调用。
 
 补回的旧用户原文可能出现在请求末尾，消息先后以分支记录为准。若其后只有一条已压出窗口的短用户消息（纯文本、不超过 160 个码点、未经投影编辑），交接可同时引用这条消息。其他情况下按时序提示核对后续要求，必要时用 `recall_context` 的 `timeline` 视图查看。出现后续消息本身不代表用户改变了要求。
 

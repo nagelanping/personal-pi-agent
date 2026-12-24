@@ -116,11 +116,20 @@ export function inventory(branch: readonly SessionEntry[]) {
 export type Inventory = ReturnType<typeof inventory>;
 function reminder(plan: Inventory, gaps: string[], visible: string) {
   const lessons = plan.lessons.filter((l) => !visible.includes(l));
+  const missingSynopses = plan.synopses.filter(
+    (name) => !visible.includes(`synopsis/${name}`),
+  );
+  const gapCall =
+    gaps.length > 0
+      ? `recall_context(${JSON.stringify({ sources: gaps.slice(0, 8) })})`
+      : "";
   return [
     plan.pending.length &&
       `历史未决操作：${plan.pending.join("; ")}。若仍相关，先核实实际状态，禁止依据缺失记录重复执行。`,
     gaps.length &&
-      `证据缺口，待取回：${gaps.join(", ")}。原文未核验，不能视为满足 pin；暂停依赖操作，先用 recall_context({"sources":[...]}) 核对。`,
+      `证据缺口，待取回：${gaps.join(", ")}。原文未核验，不能视为满足 pin；暂停依赖操作，先用 ${gapCall} 核对。`,
+    missingSynopses.length &&
+      `历史折叠提要（当前摘要未列出）：${missingSynopses.map((n) => `synopsis/${n}`).join(", ")}。需要细节时用 recall_context({"name":"..."}) 查阅，勿凭摘要猜测。`,
     lessons.length && `历史经验（环境变化时复核）：${lessons.join("\n")}`,
   ]
     .filter(Boolean)
@@ -381,7 +390,7 @@ function localRecovery(
       reminder(
         plan,
         gaps,
-        plan.lessons.length
+        plan.lessons.length || plan.synopses.length
           ? base
               .map((m) =>
                 m.role === "compactionSummary" ? m.summary : messageText(m),

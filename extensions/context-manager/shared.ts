@@ -180,6 +180,7 @@ export function mergeFiles(
   prev: unknown,
   read: Iterable<string>,
   modified: Iterable<string>,
+  unverified?: Iterable<string>,
 ): Files {
   const previous = isRecord(prev) ? prev : {};
   const modifiedSet = new Set([
@@ -191,10 +192,16 @@ export function mergeFiles(
       (f) => !modifiedSet.has(f),
     ),
   );
-  return {
+  const unverifiedSet = new Set([
+    ...strings(previous.unverifiedFiles),
+    ...(unverified ?? []),
+  ]);
+  const files: Files = {
     readFiles: [...readSet].sort(),
     modifiedFiles: [...modifiedSet].sort(),
   };
+  if (unverifiedSet.size) files.unverifiedFiles = [...unverifiedSet].sort();
+  return files;
 }
 
 /** Same tags pi writes, so a later native compaction can still parse them. */

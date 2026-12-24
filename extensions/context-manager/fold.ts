@@ -433,12 +433,14 @@ export function collectCompactedFoldFiles(
 ): Files {
   const read = new Set<string>();
   const modified = new Set<string>();
+  const unverified = new Set<string>();
   for (const rec of compactedFoldRecords(branch, firstKeptEntryId)) {
     const files = rec.files ?? collectFoldFiles(branch, rec.targetIds);
     for (const f of files.readFiles) read.add(f);
     for (const f of files.modifiedFiles) modified.add(f);
+    for (const f of files.unverifiedFiles ?? []) unverified.add(f);
   }
-  return mergeFiles(undefined, read, modified);
+  return mergeFiles(undefined, read, modified, unverified);
 }
 
 /** Compatibility estimate for callers that still need JSON characters. */
@@ -604,11 +606,11 @@ export function registerFold(
     name: "context_status",
     label: "Context Status",
     description: [
-      "Inspect current context window usage, existing folded synopses, contiguous foldable spans, and older complete turns eligible for folding via fold_context.",
-      "Use `spans` to pick a contiguous `startId..endId` range directly without crossing non-foldable boundaries.",
+      "Inspect current context window usage, capacity headroom, active protections, existing folded synopses, current-request foldable tool groups (`plan` + `groups` with tool/target summaries), and older complete turns (`spans` + `candidates`) eligible for folding via fold_context or pinning/dropping via manage_context.",
+      "Use `spans` to pick a contiguous `startId..endId` range for older turns, or `plan` + `groups` to fold/pin/drop tool results within the current request.",
     ].join("\n"),
     promptSnippet:
-      "Inspect context window usage and older turns eligible for incremental folding",
+      "Inspect context window usage, capacity headroom, protections, current-request tool groups, and older foldable turns",
     parameters: {
       type: "object",
       properties: {
@@ -726,10 +728,10 @@ export function registerFold(
       `- The latest ${PROTECTED_TURNS} user turns (including the current turn) are protected. Original turns remain intact in session history.`,
     ].join("\n"),
     promptSnippet:
-      "Fold older completed turns into a compact synopsis (lossless; recoverable via recall_context)",
+      "Fold older completed turns or finished current-request tool groups into a compact synopsis (lossless; recoverable via recall_context)",
     promptGuidelines: [
-      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` only at natural milestones after finishing a tool-heavy subtask or noisy detour when context has grown noticeably, then collapse the whole finished span in one `fold_context` call.",
-      "Use `recall_context` to retrieve synopsis notes or search original message text and tool calls across folded or compacted turns.",
+      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` at natural milestones after finishing a tool-heavy subtask, noisy detour, or large exploration batch when context has grown noticeably, then collapse the finished span (`startId`..`endId`) or current-request tool groups (`plan` + `targets`) in one `fold_context` call.",
+      "Write `core` as an honest, compact retrieval index (decisions, active constraints, open items, key entities) and put exact reference details in `body`; never invent outcomes or mark uncertain writes as done.",
     ],
     executionMode: "sequential",
     parameters: {

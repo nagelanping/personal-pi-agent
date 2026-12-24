@@ -447,6 +447,7 @@ export default function contextManager(pi: ExtensionAPI): void {
               prev?.type === "compaction" ? prev.details : undefined,
               [...ops.read, ...folded.readFiles],
               [...ops.written, ...ops.edited, ...folded.modifiedFiles],
+              folded.unverifiedFiles,
             );
             pending = {
               ...stat,

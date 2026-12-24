@@ -42,3 +42,72 @@ test('native split summaries receive handoff guidance even without user focus', 
   assert.equal(compaction.summary.split(body).length, 3);
   assert.equal(compaction.summary.split('actual.ts').length, 2);
 });
+
+test('compaction preserves folded unverifiedFiles and all tools register guidance', async () => {
+  const { loadExtensions } = await import(hostModuleURL('core/extensions/loader.js'));
+  const { SessionManager } = await import(hostModuleURL('core/session-manager.js'));
+  const path = fileURLToPath(new URL('../index.ts', import.meta.url));
+  const loaded = await loadExtensions([path], process.cwd());
+  assert.deepEqual(loaded.errors, []);
+
+  const tools = loaded.extensions[0].tools;
+  for (const name of ['context_status', 'fold_context', 'recall_context', 'manage_context']) {
+    const tool = tools.get(name);
+    assert.ok(tool, `tool ${name} registered`);
+    assert.ok(typeof tool.definition.promptSnippet === 'string' && tool.definition.promptSnippet.trim(), `${name} has promptSnippet`);
+  }
+  for (const name of ['fold_context', 'recall_context', 'manage_context']) {
+    const guidelines = tools.get(name).definition.promptGuidelines;
+    assert.ok(Array.isArray(guidelines) && guidelines.length > 0, `${name} has promptGuidelines`);
+  }
+
+  const model = { provider: 'mock', id: 'chat', maxTokens: 32768, reasoning: true };
+  const prompts = [];
+  const ctx = {
+    sessionManager: SessionManager.inMemory(), model, ui: { notify() {} },
+    modelRegistry: {
+      getAvailable: () => [model],
+      streamSimple(_, context) {
+        prompts.push(context.messages.at(-1).content[0].text);
+        return { result: async () => ({ stopReason: 'stop', content: [{ type: 'text', text: '## Goal\nKeep going.' }] }) };
+      },
+    },
+  };
+  const branchEntries = [
+    { type: 'message', id: 'u1', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: 'hi', timestamp: 0 } },
+    {
+      type: 'custom',
+      id: 'f1',
+      parentId: 'u1',
+      timestamp: '2026-01-01T00:00:01Z',
+      customType: 'context-manager.fold',
+      data: {
+        version: 1,
+        opId: 'op1',
+        name: 'partial-patch',
+        core: 'attempted patch',
+        body: '',
+        targetIds: ['u1'],
+        turnCount: 1,
+        tokens: 100,
+        files: { readFiles: ['a.ts'], modifiedFiles: ['b.ts'], unverifiedFiles: ['pending.ts'] },
+      },
+    },
+    { type: 'message', id: 'tail', parentId: 'f1', timestamp: '2026-01-01T00:00:02Z', message: { role: 'user', content: 'next', timestamp: 1 } },
+  ];
+  const event = {
+    reason: 'manual', customInstructions: '-nc', branchEntries, signal: new AbortController().signal,
+    preparation: {
+      firstKeptEntryId: 'tail', tokensBefore: 5000, isSplitTurn: false,
+      messagesToSummarize: [{ role: 'user', content: 'hi', timestamp: 0 }], turnPrefixMessages: [],
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+    },
+  };
+  const [handle] = loaded.extensions[0].handlers.get('session_before_compact');
+  const { compaction } = await handle(event, ctx);
+  assert.match(prompts[0], /synopsis\/partial-patch/);
+  assert.match(prompts[0], /pending\.ts/);
+  assert.deepEqual(compaction.details.unverifiedFiles, ['pending.ts']);
+  assert.deepEqual(compaction.details.modifiedFiles, ['b.ts']);
+  assert.deepEqual(compaction.details.readFiles, ['a.ts']);
+});

@@ -48,7 +48,7 @@ const HANDOFF = `Within the material being summarized, keep only what the next a
 - Separate completed work from plans. Give the exact stopping point, blockers and next safe step if work remains.
 - Report checks actually run, their scope and outcomes, and important gaps (mock vs live, changes since testing). Never infer a cause from a successful retry.
 - For pending or interrupted operations, record known IDs, last confirmed effects and how to verify status before retrying. Missing results do not mean nothing happened.
-- Use only supplied evidence; never invent facts, identifiers or next steps. Label assumptions and unknowns. Never reconstruct missing, truncated or folded details. Keep synopsis names and supported outcomes for recall_context.`;
+- Use only supplied evidence; never invent facts, identifiers or next steps. Label assumptions and unknowns. Never reconstruct missing, truncated or folded details; keep synopsis names and exact search cues (key identifiers/error strings) so the next agent can retrieve originals via recall_context.`;
 
 const COMPACTION_PROMPT = `[COMPACTION CHECKPOINT — SYSTEM INSTRUCTION, NOT A USER TURN]
 
@@ -84,7 +84,7 @@ Start with \`## Goal\`. Use the sections below as a default structure; omit any 
 1. [Only remaining steps within the agreed scope]
 
 ## Critical Context
-- [Exact identifiers, schemas, env/runtime quirks, or references required to continue]`;
+- [Exact identifiers, schemas, env/runtime quirks, folded \`synopsis/<name>\` pointers, or \`recall_context\` search cues for omitted details]`;
 
 /** No anchor means nothing is retained verbatim, so the boundary note must not claim a retained region. */
 function boundaryBlock(anchor: string | undefined): string {
@@ -95,16 +95,44 @@ function boundaryBlock(anchor: string | undefined): string {
 >>> ${anchor}`;
 }
 
-export function fillPrompt(anchor: string | undefined, focus: string): string {
+function compactedFoldNote(
+  branchEntries: SessionBeforeCompactEvent["branchEntries"],
+  firstKeptEntryId: string | null | undefined,
+): string {
+  const compactedFolds = compactedFoldRecords(branchEntries, firstKeptEntryId);
+  const foldedFiles = collectCompactedFoldFiles(branchEntries, firstKeptEntryId);
+  const notes: string[] = [];
+  if (compactedFolds.length) {
+    notes.push(
+      `Preserve these folded context synopses (${compactedFolds.map((f) => `synopsis/${f.name}`).join(", ")}) with outcomes only where supported.`,
+    );
+  }
+  if (foldedFiles.unverifiedFiles?.length) {
+    notes.push(
+      `Unverified write paths from folded turns (must check actual state before retrying): ${foldedFiles.unverifiedFiles.join(", ")}.`,
+    );
+  }
+  return notes.join("\n");
+}
+
+export function fillPrompt(
+  anchor: string | undefined,
+  focus: string,
+  extraGuidance = "",
+): string {
+  const focusBlock = [
+    focus ? `**Additional focus requested by the user:** ${focus}` : "",
+    extraGuidance.trim(),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
   // Replacer functions: anchors are user text and may contain `$&` etc.
   return COMPACTION_PROMPT.replace(
     /{{(?:retention_boundary|focus_block)}}/g,
     (placeholder) =>
       placeholder === "{{retention_boundary}}"
         ? boundaryBlock(anchor)
-        : focus
-          ? `**Additional focus requested by the user:** ${focus}`
-          : "",
+        : focusBlock,
   );
 }
 
@@ -381,7 +409,11 @@ export async function appendSummary(
   const anchor = pickAnchor(firstRetained, proj.messages);
   // A missing boundary must not turn retained content into summarized content.
   if (firstRetained && !anchor) return "no-retention-anchor";
-  const prompt = fillPrompt(anchor, focus);
+  const prompt = fillPrompt(
+    anchor,
+    focus,
+    compactedFoldNote(event.branchEntries, event.preparation.firstKeptEntryId),
+  );
   const outputTokens = summaryBudget(
     model,
     event.preparation.tokensBefore +
@@ -515,13 +547,10 @@ export async function nativeCompact(
   stat: Stat,
   recovery: Inventory,
 ) {
-  const compactedFolds = compactedFoldRecords(
+  const foldPointerNote = compactedFoldNote(
     event.branchEntries,
     event.preparation.firstKeptEntryId,
   );
-  const foldPointerNote = compactedFolds.length
-    ? `Preserve these folded context synopses (${compactedFolds.map((f) => `synopsis/${f.name}`).join(", ")}) with outcomes only where supported.`
-    : "";
   const nativeFocus = [focus.trim(), foldPointerNote, HANDOFF]
     .filter(Boolean)
     .join("\n\n");
@@ -607,6 +636,7 @@ export async function nativeCompact(
         prev?.type === "compaction" ? prev.details : undefined,
         [...nativeFiles.readFiles, ...folded.readFiles],
         [...nativeFiles.modifiedFiles, ...folded.modifiedFiles],
+        folded.unverifiedFiles,
       );
       if (attempt.trim) stat.tag = `${stat.tag}|trimmed`;
       return {
