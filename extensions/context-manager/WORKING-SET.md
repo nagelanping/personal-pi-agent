@@ -140,7 +140,7 @@
 
 - [T9](tests/recovery.test.mjs) 核对 [recovery.ts](recovery.ts) 的连续压缩恢复、来源去重和未决操作提醒。Codex 请求采用离线样本，不验证线上检查点内容。
 - [T10](tests/replay-workset.test.mjs) 验证旧前缀拒绝回放和 native 降级。[继承测试](tests/subagent-inheritance.test.ts) 调用已安装的子代理历史提取函数，不启动远程模型。
-- [T11](tests/capacity.test.mjs) 验证 [capacity.ts](capacity.ts) 的固定、并行召回和小窗口检查。未知窗口不阻断请求，尚未返回的其他工具结果无法预估。
+- [T11](tests/capacity.test.mjs) 验证 [capacity.ts](capacity.ts) 的固定、并行召回和小窗口检查，包括本地压缩后投影外的受保护证据。未知窗口不阻断请求，尚未返回的其他工具结果无法预估。
 
 | 路径 | 首次续接前的动作 |
 | --- | --- |

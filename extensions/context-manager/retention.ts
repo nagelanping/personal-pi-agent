@@ -1,4 +1,4 @@
-import { checkCapacity } from "./capacity.ts";
+import { preflightCapacity } from "./recovery.ts";
 import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
@@ -224,7 +224,7 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         }
         const pins = items.filter(i => i.action === "pin");
         if (pins.length) {
-          const cap = checkCapacity(pi, ctx, {
+          const cap = preflightCapacity(pi, ctx, {
             messages: projection.messages,
             ids: [...active.filter(c => !items.some(i => i.release === c.opId && key(i) === key(c))), ...pins].map(c => c.id),
           });

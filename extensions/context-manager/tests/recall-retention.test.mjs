@@ -134,3 +134,42 @@ test("T8: handoff is read-only and revisions start after the suspension record",
     "once",
   );
 });
+
+import { retireResults } from "../retire.ts";
+
+test("literal hits exclude historical labels and image placeholders before maxHits", async () => {
+  const run = host(user("a", [image]), user("b", "actual instructions"));
+  for (const query of ["historical", "not", "image(s) omitted"]) {
+    assert.equal((await run({ query })).content[0].text, "[No matching entries found.]");
+  }
+  const hit = await run({ query: "instructions", maxHits: 1 });
+  assert.match(hit.content[0].text, /actual instructions/);
+  assert.deepEqual(hit.details.sources.map(s => s.entryId), ["b"]);
+});
+
+test("dropped synopsis pages can be reopened with the suggested arguments", async () => {
+  const data = {
+    version: 1, opId: "op", name: "draft", core: "goal", body: "notes",
+    targetIds: ["a"], turnCount: 1, tokens: 5,
+  };
+  const entries = [user("a", "request"),
+    { id: "s", type: "custom", customType: "context-manager.fold", data }];
+  const run = host(...entries);
+  for (const args of [{}, { name: "draft", cursor: 2, limit: 25 }]) {
+    const page = await run(args);
+    const call = { type: "toolCall", id: "c", name: "recall_context", arguments: args };
+    const branch = [...entries,
+      { type: "message", id: "m", message: { role: "assistant", stopReason: "toolUse", content: [call] } },
+      { type: "message", id: "r", message: { role: "toolResult", toolCallId: call.id, toolName: call.name, isError: false, ...page } },
+    ];
+    const contextEntries = branch.filter(e => e.message).map(sourceEntry => ({ sourceEntry, messages: [sourceEntry.message] }));
+    const sessionManager = { getBranch: () => branch, buildSessionProjection: () => ({ entries: contextEntries }) };
+    const drafts = [];
+    retireResults({ sessionManager }, { context: { contextEntries }, toolResultEntryIds: [] }, drafts,
+      { active: [], extended: new Set(), drop: ["r"] }, new Set());
+    const hint = drafts[0].replacement.content[0].text;
+    const retry = JSON.parse(hint.match(/recall_context\((.*)\)/)[1]);
+    assert.deepEqual(retry, args);
+    assert.deepEqual((await run(retry)).content, page.content);
+  }
+});

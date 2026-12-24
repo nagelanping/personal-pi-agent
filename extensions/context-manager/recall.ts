@@ -1,5 +1,5 @@
 import { claims } from "./retention.ts";
-import { checkCapacity } from "./capacity.ts";
+import { preflightCapacity } from "./recovery.ts";
 import type {
   ExtensionAPI,
   SessionEntry,
@@ -17,6 +17,7 @@ import { isRecord, toolErr, toolText } from "./shared.ts";
 
 import {
   publicRow,
+  rowText,
   formatRow,
   parseSource,
   address,
@@ -259,7 +260,7 @@ export function registerRecall(pi: ExtensionAPI): void {
         }
         const branch = ctx.sessionManager.getBranch();
         // Parallel results are persisted only after the batch has completed.
-        const guard = (extra: NonNullable<Parameters<typeof checkCapacity>[2]>["extra"], ids: string[]) => {
+        const guard = (extra: Parameters<typeof preflightCapacity>[2]["extra"], ids: string[]) => {
           if (!ctx.model?.contextWindow && !ctx.getContextUsage?.()?.contextWindow) return;
           const assistant = branch.findLast(e => e.type === "message" && e.message.role === "assistant");
           const current = assistant && JSON.stringify([ctx.sessionManager.getSessionId?.(), assistant.id]);
@@ -273,7 +274,7 @@ export function registerRecall(pi: ExtensionAPI): void {
           const page = projectedTokens([{
             role: "toolResult", toolName: "recall_context", toolCallId: _id, isError: false, content: extra,
           }]);
-          const cap = checkCapacity(pi, ctx, {
+          const cap = preflightCapacity(pi, ctx, {
             ids: [...claims(branch).map(c => c.id), ...ids],
             pendingTokens: [...reserved.values()].reduce((sum, n) => sum + n, page),
           });
@@ -493,7 +494,7 @@ function recall(
       !r.blocks.some((b) => b.tools?.includes(String(p.tool)))
     )
       continue;
-    if (literal && !literal.test(formatRow(r))) continue;
+    if (literal && !literal.test(rowText(r))) continue;
     hits.push(i);
   }
   const count = Number(p.maxHits ?? (p.reverse ? 1 : hits.length));

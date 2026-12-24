@@ -67,3 +67,12 @@ test("T3: never sample away a failed step in a build log", () => {
     expect(previewText("g", { ...grep, arguments: { pattern: "BUILD", limit: 500 } }, { ...hits, content: content(body) })).toBeUndefined();
   }
 });
+
+test("T3: rotated logs retain failures outside the sampled rows", () => {
+  const mixed = log.replace(rows[40], rows[40].replace("SUCCESS", "FAILED"));
+  for (const path of ["build.log.old", "build.log.2025-01-01", "build.LOG-20250101"]) {
+    const call = { ...grep, arguments: { pattern: "BUILD", limit: 500 } };
+    const result = { ...hits, content: content(mixed.replace("build.log", path)) };
+    expect(previewText("g", call, result)).toBeUndefined();
+  }
+});

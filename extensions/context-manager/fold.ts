@@ -1,4 +1,4 @@
-import { checkCapacity } from "./capacity.ts";
+import { preflightCapacity } from "./recovery.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -594,7 +594,7 @@ export function registerFold(
   pi.on("session_tree", clearPendingFolds);
   pi.on("model_select", ({ model }, ctx) => {
     const ids = claims(ctx.sessionManager.getBranch()).map(c => c.id);
-    const { message } = checkCapacity(pi, ctx, { model, ids });
+    const { message } = preflightCapacity(pi, ctx, { model, ids });
     if (message && message !== lastWarning && ctx.hasUI) ctx.ui.notify(message, "warning");
     lastWarning = message;
   });
@@ -662,7 +662,7 @@ export function registerFold(
             JSON.stringify(
               {
                 usage: ctx.getContextUsage() ?? null,
-                capacity: checkCapacity(pi, ctx, {messages: projection.messages, ids: claims(branch).map(c => c.id)}),
+                capacity: preflightCapacity(pi, ctx, {messages: projection.messages, ids: claims(branch).map(c => c.id)}),
                 plan: latest.id,
                 protections: claims(branch).map(({id,action,owner,scope,taskId})=>({
                   id,action,owner,scope,taskId,

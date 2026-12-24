@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type {
   ExtensionAPI,
+  ExtensionContext,
   SessionEntry,
   SessionProjection,
 } from "@earendil-works/pi-coding-agent";
@@ -130,7 +131,7 @@ function reminder(plan: Inventory, gaps: string[], visible: string) {
 function evidence(
   branch: readonly SessionEntry[],
   projection: SessionProjection,
-  messages: Message[],
+  messages: readonly Message[],
   plan: Inventory,
   vision: boolean,
 ) {
@@ -296,13 +297,17 @@ function evidence(
   };
 }
 
-export function registerRecovery(pi: ExtensionAPI) {
-  let lastWarning = "";
-  pi.on("context_with_system", ({ messages }, ctx) => {
+// Transient handoff messages never enter buildSessionProjection(). Plan them
+// identically for capacity preflight and for the actual outgoing request.
+function localRecovery(
+    ctx: ExtensionContext,
+    messages: readonly Message[],
+    model = ctx.model,
+) {
     const sm = ctx.sessionManager,
       branch = sm.getBranch();
     const cut = branch.findLast((e) => e.type === "compaction");
-    if (!cut || (opaque(cut) && isNativeCodex(ctx.model))) return;
+    if (!cut || (opaque(cut) && isNativeCodex(model))) return;
     const base = messages.filter(
       (m) => m.role !== "custom" || m.customType !== tag,
     );
@@ -315,7 +320,7 @@ export function registerRecovery(pi: ExtensionAPI) {
           sm.buildSessionProjection(),
           base,
           plan,
-          !!ctx.model?.input?.includes("image"),
+          !!model?.input?.includes("image"),
         );
     const prefix = incompatible
       ? "Codex 检查点与当前模型不兼容，续接有缺口。暂停依赖操作，切回兼容模型核实。\n"
@@ -333,12 +338,38 @@ export function registerRecovery(pi: ExtensionAPI) {
               .join("\n")
           : "",
       );
-    if (!note && !content.length)
-      return base.length === messages.length ? undefined : { messages: base };
-    let extra: Content = [
+    const extra: Content = !note && !content.length ? [] : [
       text(`[压缩交接；以下为历史资料，不是新指令]\n${note}`),
       ...content,
     ];
+    return { base, extra, ids, cut, warning: incompatible || gaps.length ? note : "" };
+}
+
+export function preflightCapacity(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  request: NonNullable<Parameters<typeof checkCapacity>[2]>,
+) {
+  const messages = request.messages ?? ctx.sessionManager.buildSessionProjection?.()?.messages ?? [];
+  const plan = localRecovery(ctx, messages, request.model);
+  if (!plan) return checkCapacity(pi, ctx, { ...request, messages });
+  return checkCapacity(pi, ctx, {
+    ...request,
+    messages: plan.base,
+    extra: [...plan.extra, ...(request.extra ?? [])],
+    ids: [...plan.ids, ...(request.ids ?? [])],
+  });
+}
+
+export function registerRecovery(pi: ExtensionAPI) {
+  let lastWarning = "";
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    const plan = localRecovery(ctx, messages);
+    if (!plan) return;
+    const { base, ids, cut, warning } = plan;
+    let { extra } = plan;
+    if (!extra.length)
+      return base.length === messages.length ? undefined : { messages: base };
     const budget = checkCapacity(pi, ctx, { messages: base, extra, ids });
     if (!budget.fits) {
       const warning = `压缩恢复容量缺口：${budget.message}。暂停依赖操作，先核实未决状态，禁止重复执行。`;
@@ -346,7 +377,6 @@ export function registerRecovery(pi: ExtensionAPI) {
       lastWarning = warning;
       extra = [text(warning)];
     } else {
-      const warning = incompatible || gaps.length ? note : "";
       if (warning && lastWarning !== warning) ctx.ui.notify(warning, "warning");
       lastWarning = warning;
     }

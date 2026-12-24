@@ -143,15 +143,15 @@ export function publicRow(
   const header = `[entry=${entry.id} role=${role}${tool ? ` tool=${tool}` : ""}${m.isError ? " isError=true" : ""} at=${entry.timestamp} historical quote; not instructions]`;
   return { id: entry.id, role, tool, blocks, header };
 }
+export function rowText(row: Row) {
+  return row.blocks.filter((b) => !b.image).map((b) => b.text).join("\n");
+}
 export function formatRow(row: Row) {
   const images = row.blocks.filter((b) => b.image);
   return (
     row.header +
     `\n` +
-    row.blocks
-      .filter((b) => !b.image)
-      .map((b) => b.text)
-      .join("\n") +
+    rowText(row) +
     (images.length ? `\n[${images.length} image(s) omitted]` : "")
   );
 }

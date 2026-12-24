@@ -53,7 +53,8 @@ function grepListing(lines: string[], limit: number, details: Payload): Listing 
   if (!last || files.size !== metrics.files || rows.length !== metrics.matches || rows.length > limit) return;
   // A successful search says nothing about the build. Only sample repeated,
   // explicit success records in logs; never infer success from the tool status.
-  if ([...files].some(path => /\.log(?:\.\d+)?$/i.test(path)) &&
+  // Rotated logs may have date, backup or multiple suffixes after ".log".
+  if ([...files].some(path => /\.log(?:[.-][^/]*)?$/i.test(path)) &&
       (!identical || !/^(?:BUILD SUCCESS(?:FUL)?|PASS|OK)$/.test(firstBody))) return;
   const repeated = identical ? `，${rows.length} 条命中正文相同` : "";
   return { rows, notice, description: `命中（${files.size} 个文件${repeated}）` };

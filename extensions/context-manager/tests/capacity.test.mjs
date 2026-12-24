@@ -55,6 +55,25 @@ test('T11: over-budget pin is not queued; recall charges the actual page',async(
   assert.equal((await invoke('recall_context',{sources:['a'],limit:8000})).isError,true);
   assert.ok((await invoke('recall_context',{sources:['a'],limit:100})).details.page);
 });
+test('T11: preflight includes protected evidence outside the local cut', async () => {
+  const {branch, ctx, hooks, invoke, notices, project} = host();
+  branch.push({
+    type:'custom', id:'pins', parentId:'a', customType:'context-manager.retention',
+    data:{version:1, opId:'p', items:targets.map(id=>({action:'pin', id, owner:'agent', scope:'branch'}))},
+  }, {
+    type:'compaction', id:'cut', parentId:'pins', firstKeptEntryId:'cut',
+    summary:'checkpoint', tokensBefore:6000,
+  });
+  assert.ok(!JSON.stringify(project().messages).includes('requirements'));
+  await hooks.model_select({model:small}, ctx);
+  assert.match(notices[0], /gap.*spec/);
+  ctx.model=small;
+  const status=JSON.parse((await invoke('context_status',{})).content[0].text);
+  assert.ok(status.capacity.gap>0);
+  assert.equal((await invoke('recall_context',{sources:['a'],limit:100})).isError,true);
+  ctx.model=large;
+  assert.ok((await invoke('recall_context',{sources:['a'],limit:100})).details.page);
+});
 test('T11: projected system and tools counted once, extra recovery images and margin budgeted',async()=>{
   const {checkCapacity}=await import('../capacity.ts');
   const {ctx,pi}=host();

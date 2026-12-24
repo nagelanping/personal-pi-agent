@@ -2,7 +2,22 @@ import type { ExtensionContext, SessionBoundaryDraft, TurnEndEvent } from "@eare
 import { toolGroups } from "./groups.ts";
 import { operationState } from "./operations.ts";
 import { expireDraft, type Claim } from "./retention.ts";
-import { toolText } from "./shared.ts";
+import { isRecord, toolText, type Payload } from "./shared.ts";
+
+function recoveryHint(id: string, call: Payload, result: Payload) {
+  const { details } = result;
+  if (call.name === "recall_context" &&
+      !(isRecord(details) && details.recallVersion === 1 &&
+        Array.isArray(details.sources) && details.sources.length)) {
+    // Synopsis pages and snippets have no addressable original copy.
+    const args = isRecord(call.arguments) ? call.arguments : {};
+    if (args.query !== undefined || args.sources || args.view || args.role || args.tool)
+      return `repeat recall_context call ${call.id}`;
+    const { name, cursor, limit } = args;
+    return `recall_context(${JSON.stringify({ name, cursor, limit })})`;
+  }
+  return `recall_context(${JSON.stringify({ sources: [id] })})`;
+}
 
 /** Retire only the addressed copy. A fresh declaration always wins this boundary. */
 export function retireResults(
@@ -30,12 +45,12 @@ export function retireResults(
   const wanted = new Set([...changes.drop,...due.keys()]);
   if (!wanted.size) return;
   const groups = toolGroups(branch,projection,new Set(),blocked,true);
-  for (const {id,reason,result} of groups.flatMap(g=>g.items)) {
+  for (const {id,reason,result,call} of groups.flatMap(g=>g.items)) {
     if (!wanted.has(id) || reason || result.isError!==false) continue;
     const leases = due.get(id);
     const label = leases ? "used once" : "dropped";
     drafts.push({type:"context_edit",targetId:id,replacement:{content:toolText(
-      `[Result ${label}; recall_context({"sources":["${id}"]})]`,
+      `[Result ${label}; ${recoveryHint(id, call, result)}]`,
     )}});
     if (leases) drafts.push(expireDraft(leases));
     wanted.delete(id);
