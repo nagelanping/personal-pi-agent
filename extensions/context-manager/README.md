@@ -97,7 +97,8 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 
 - `{"query":"摘要长度8k"}` 优先匹配条目 ID，否则查找连续原文。未命中时，在相同筛选范围内再查 `摘要`、`要长`、`长度`、`8k`。连续汉字按相邻两字滑动拆分，其他字母和数字按连续串提取，忽略单字符、原查询和重复项，取前 12 项。按同一条记录命中的不同片段数排序，同分优先近期记录。最多列出 3 个候选 ID 和各自命中的片段，不拼接原文；用 `sources` 核实。
 - `{"terms":["摘要","8k"],"match":"all","role":"user"}` 查找同时包含两词的用户消息，不要求相邻或按序。`any` 只需命中一词。`terms` 接受 1～12 个字面串，默认 `all`，不拆词、不查 ID，与 `query`、`sources` 互斥。
-- `{"session":true}` 单独使用，返回当前 JSONL 绝对路径 `sessionFile` 和分支末端 `leafId`，无路径时为 `null`。未命中不代表记录不存在。先查看已查片段，调整措辞或筛选条件。若需要核对未检索的字段，可只读解析 JSONL，从 `leafId` 沿 `parentId` 核实分支。直接搜索文件可能命中其他分支或检索请求本身。
+- `{"session":true}` 单独使用，返回当前 JSONL 绝对路径 `sessionFile` 和分支末端 `leafId`，无路径时为 `null`。未命中不代表记录不存在。先查看已查片段，调整措辞或筛选条件。
+- 如需核对未检索的字段，未命中提示中的 Python 示例会从 `leafId` 沿 `parentId` 只读回溯当前分支。自行添加过滤条件，只输出必要片段。示例和路径仅在首屏能完整显示时附上，可调大 `limit` 重试。Bash 可直接使用示例；PowerShell 下将 Python 正文保存为 UTF-8 脚本，用 `py -3` 执行。若 Pi 在 Windows 上运行而 Python 位于 WSL，先用 `wslpath -u` 转换路径。
 
 - `role`、`tool` 过滤命中；`reverse: true` 默认选择最新一项，可用 `maxHits` 指定数量。`before`、`after` 展开相邻消息，`revisions: true` 或 `view: "timeline"` 附带后续用户消息，不判断哪些是更正。结果按分支顺序展示。
 - `sources` 与 `name`、`query` 互斥。例如 `{"sources":[{"entryId":"e4","block":0,"start":1,"end":80}],"view":"original"}` 读取首块前 80 个码点。`block` 从 0 开始，选段从 1 开始且包含两端。整条读取可直接传 `{"sources":["e4"]}`。文本分页使用 `cursor` 和 `limit`，游标从 1 开始。

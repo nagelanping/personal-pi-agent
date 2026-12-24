@@ -716,15 +716,19 @@ function recall(
     }
   }
   if (!hasPart) {
-    const loc = location();
     append([
       "[No matching entries found.]",
       `Current branch and filters only; not proof of absence. ${literal ? `${eligible.length} searchable entries.` : ""}`,
       ...(literal && !terms ? [suggest(query, rows, eligible)] : []),
       "Try different wording, relax filters or browse by role. Management traffic and private metadata are not text-searched.",
+    ].join("\n"));
+    // Never splice a changing branch leaf or a runnable example across pages.
+    const loc = location();
+    const guide = [
       JSON.stringify(loc),
       loc.sessionFile && loc.leafId
-        ? `For unsearched fields, filter locally and print only short relevant excerpts. Current branch, newest first; skip the search itself.
+        ? `For unsearched fields, filter locally; print only short excerpts. Current branch newest first; skip the search itself.
+Bash example. In PowerShell, run the Python body as a UTF-8 .py file with py -3. For Windows paths in WSL Python, convert with wslpath -u first.
 python3 - <<'PY'
 import json
 leaf = ${JSON.stringify(loc.leafId)}
@@ -732,9 +736,15 @@ with open(${JSON.stringify(loc.sessionFile)}, "rb") as f:
     offsets = {}
     pos = 0
     for line in f:
-        if line.strip(): offsets[json.loads(line).get("id")] = pos
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            row = None
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            offsets[row["id"]] = pos
         pos += len(line)
     while leaf:
+        if leaf not in offsets: raise SystemExit(f"Missing or repeated branch ID: {leaf}")
         f.seek(offsets.pop(leaf))
         entry = json.loads(f.readline())
         leaf = entry["parentId"]
@@ -742,7 +752,10 @@ with open(${JSON.stringify(loc.sessionFile)}, "rb") as f:
         # Add your own filter and bounded output here.
 PY`
         : "No session file or branch leaf available.",
-    ].join("\n"));
+    ].join("\n");
+    append(cursor === 1 && total + 1 + scan(guide).total <= limit
+      ? `\n${guide}`
+      : "\nUse {session:true} for the current path and leaf, or retry with a larger limit for the JSONL guide.");
   }
   return {
     content: [...toolText(finishPage(total, page, cursor, limit)), ...images],

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
 import { registerRecall } from "../recall.ts";
 import { hostModuleURL } from "./pi-test-host.mjs";
 const { buildSessionProjection } = await import(
@@ -161,6 +162,42 @@ test("session lookup uses the live path and leaf without requiring a persisted f
   assert.ok(miss.includes(`with open(${JSON.stringify(resolve("test dir/chat.jsonl"))},`));
   assert.match(miss, /python3 - <<'PY'[\s\S]*json\.loads\(line\)[\s\S]*\nPY$/);
   assert.doesNotMatch((await run({ query: "unknown" })).content[0].text, /python3/);
+});
+
+test("short miss pages never splice moving leaf IDs or Python templates", async () => {
+  const run = host(user("a", "sample"));
+  const page = async (leaf, cursor) => (await run(
+    { query: "unknown", limit: 320, cursor },
+    { getSessionFile: () => "chat.jsonl", getLeafId: () => leaf },
+  )).content[0].text;
+  const first = await page("old-leaf", 1);
+  const second = await page("new-leaf", 321);
+  assert.match(first, /cursor=321/);
+  assert.doesNotMatch(first + second, /old-leaf|new-leaf|python3|chat\.jsonl/);
+  assert.match(first + second, /session:true/);
+});
+
+test("Python guide follows only branch ancestors across malformed lines and CRLF", async t => {
+  const run = host(user("a", "sample"));
+  const file = resolve("会话 dir/chat.jsonl");
+  const miss = (await run({ query: "unknown" }, {
+    getSessionFile: () => file, getLeafId: () => "leaf",
+  })).content[0].text;
+  const body = miss.split("python3 - <<'PY'\n")[1].split("\nPY")[0];
+  const input = `import io
+def open(path, mode):
+    assert path == ${JSON.stringify(file)} and mode == "rb"
+    return io.BytesIO(('{"id":"root","parentId":null,"text":"中文"}\\r\\n'
+                       '{\\r\\n{"id":"other","parentId":"root"}\\r\\n'
+                       '{"id":"leaf","parentId":"root"}').encode())
+${body}
+        print(entry["id"])`;
+  const win = process.platform === "win32";
+  const result = spawnSync(win ? "py" : "python3", [...(win ? ["-3"] : []), "-X", "utf8", "-"],
+    { input, encoding: "utf8" });
+  if (result.error?.code === "ENOENT") return t.skip("Python launcher unavailable");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), ["leaf", "root"]);
 });
 
 test("miss suggests filtered overlapping Han pairs and words, not source copies", async () => {
