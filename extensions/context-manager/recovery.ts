@@ -118,7 +118,7 @@ function reminder(plan: Inventory, gaps: string[], visible: string) {
   const lessons = plan.lessons.filter((l) => !visible.includes(l));
   return [
     plan.pending.length &&
-      `未决操作：${plan.pending.join("; ")}。先核实实际状态，禁止依据缺失记录重复执行。`,
+      `历史未决操作：${plan.pending.join("; ")}。若仍相关，先核实实际状态，禁止依据缺失记录重复执行。`,
     gaps.length &&
       `证据缺口，待取回：${gaps.join(", ")}。原文未核验，不能视为满足 pin；暂停依赖操作，先用 recall_context({"sources":[...]}) 核对。`,
     lessons.length && `历史经验（环境变化时复核）：${lessons.join("\n")}`,
@@ -144,6 +144,8 @@ function evidence(
   const visible = new Set<string>();
   const needed = new Set(plan.recall);
   const pieces = new Map<string, Content>();
+  const visibleUsers = new Set<string>();
+  const quotedUsers = new Set<string>();
   const gaps = new Set<string>();
   function blocks(entry: SessionEntry) {
     if (
@@ -215,7 +217,7 @@ function evidence(
           ? segment(block.text!, ref.start, ref.end)
           : block.text!,
       );
-    return { key, value, label };
+    return { key, value, label, row };
   }
   for (const { sourceEntry: e, messages: view } of projection.entries) {
     if (e.type !== "message" && e.type !== "custom_message") continue;
@@ -244,7 +246,10 @@ function evidence(
           (!vision || !b.value.data || !b.value.mimeType)
         )
           gaps.add(e.id);
-        else visible.add(b.key);
+        else {
+          visible.add(b.key);
+          if (b.row.role === "user") visibleUsers.add(b.row.id);
+        }
       }
     } catch {
       if (needed.has(e.id)) gaps.add(e.id);
@@ -275,7 +280,7 @@ function evidence(
       continue;
     }
     try {
-      for (const { key, label, value } of blocks(e)) {
+      for (const { key, label, value, row } of blocks(e)) {
         if (visible.has(key)) continue;
         if (
           value.type === "image" &&
@@ -285,13 +290,59 @@ function evidence(
           continue;
         }
         pieces.set(key, [text(label + "\n"), value]);
+        if (row.role === "user") quotedUsers.add(row.id);
       }
     } catch {
       gaps.add(id);
     }
   }
+  // Branch order, not pin order or timestamps. Start after the oldest
+  // quoted user so timeline doesn't replay a potentially large specification.
+  const content = [...pieces.values()].flat();
+  const oldest = branch.findIndex((e) => quotedUsers.has(e.id));
+  if (oldest >= 0) {
+    const later = branch.slice(oldest + 1).filter(
+      (e) => e.type === "message" && e.message.role === "user",
+    );
+    const first = later[0];
+    if (first?.type === "message" && first.message.role === "user") {
+      const { id, message } = first;
+      const label = `${branch[oldest].id} 早于后续用户消息 ${id}，以用户更正为准。`;
+      const args = JSON.stringify({ sources: [id], view: "timeline" });
+      let hint = `依赖旧要求前核对，缺失时用 recall_context(${args})`;
+      let inline = false;
+      if (later.length === 1 && !edits.has(id)) {
+        const body = messageText(message);
+        const plain = typeof message.content === "string" ||
+          message.content.every((b) => b.type === "text");
+        if (plain && body.length <= 320 && [...body].length <= 160 && body.trim()) {
+          if (messages.some((m) => isDeepStrictEqual(m, message))) hint = "";
+          else if (
+            !needed.has(id) && !quotedUsers.has(id) && !visibleUsers.has(id) &&
+            !projection.entries.some((e) => e.sourceEntry.id === id)
+          ) {
+            hint = `历史原文：${JSON.stringify(body)}`;
+            inline = true;
+          }
+        }
+      }
+      content.push(text(`\n[${label}${hint}]`));
+      // A timeline link is not evidence. A partial copy is not a whole message.
+      const covered = later.filter((e) => {
+        if (edits.has(e.id) || inline) return true;
+        if (e.type === "message" && messages.some((m) => isDeepStrictEqual(m, e.message)))
+          return true;
+        if (!quotedUsers.has(e.id) && !visibleUsers.has(e.id)) return false;
+        return blocks(e).every(({ key }) => visible.has(key) || pieces.has(key));
+      });
+      const corrections = new Set(
+        lessonFor(covered, covered.map((e) => e.id))?.split("\n"),
+      );
+      plan.lessons = plan.lessons.filter((l) => !corrections.has(l));
+    }
+  }
   return {
-    content: [...pieces.values()].flat(),
+    content,
     gaps: [...gaps],
     ids: [...needed],
   };

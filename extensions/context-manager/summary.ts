@@ -42,6 +42,14 @@ import {
 // 改提示词只改这一处。fillPrompt 填充两个占位符：`{{retention_boundary}}` 为保留区边界块，
 // 有锚点时含锚点原文，无锚点时声明全部内容都要压缩；`{{focus_block}}` 为用户侧重。
 // `## Goal` 首标题必须保留，后处理 cleanSummary 靠它截断前言。
+// Pi also applies this guidance to split-turn prefixes, which have their own format.
+const HANDOFF = `Within the material being summarized, keep only what the next agent needs:
+- Apply the latest user corrections over earlier plans or summaries. Quote binding constraints verbatim when wording matters. Record any requirement to keep originals visible and where to retrieve them; a summary is not a substitute.
+- Separate completed work from plans. Give the exact stopping point, blockers and next safe step if work remains.
+- Report checks actually run, their scope and outcomes, and important gaps (mock vs live, changes since testing). Never infer a cause from a successful retry.
+- For pending or interrupted operations, record known IDs, last confirmed effects and how to verify status before retrying. Missing results do not mean nothing happened.
+- Use only supplied evidence; never invent facts, identifiers or next steps. Label assumptions and unknowns. Never reconstruct missing, truncated or folded details. Keep synopsis names and supported outcomes for recall_context.`;
+
 const COMPACTION_PROMPT = `[COMPACTION CHECKPOINT — SYSTEM INSTRUCTION, NOT A USER TURN]
 
 Switch to compaction mode. Do not continue the conversation, answer prior questions, call tools, read files, or run commands. Output ONLY the Markdown checkpoint summary (starting directly with \`## Goal\`) and nothing else.
@@ -49,14 +57,9 @@ Switch to compaction mode. Do not continue the conversation, answer prior questi
 {{retention_boundary}}
 
 {{focus_block}}
-Write a self-contained checkpoint summary of the compaction region so your future self can resume seamlessly after compaction.
-
-Guidelines:
-- **Merge prior summaries & folded synopses**: If the compaction region already begins with an earlier checkpoint summary, fold it with subsequent progress into one unified current-state summary—preserve still-valid goals, constraints, and decisions; drop superseded details. If the region contains folded context markers (\`[Folded context: synopsis/...]\`), keep their synopsis names and key outcomes as recall pointers without inventing details that were folded away.
-- **High signal, grep-first**: Preserve exact file paths, symbol names, commands, config values, error messages, and invariants. Do not paste long code blocks or raw tool logs that can be re-read from disk; capture intent, reasoning, and state that reading code alone cannot recover.
-- **Prevent repeated mistakes**: Explicitly record ruled-out hypotheses, failed attempts (and why they failed), and what is verified vs. unverified.
-- **Fidelity**: State only facts present in the compaction region. Distinguish confirmed facts, unverified assumptions, and open questions; never invent paths, commands, or test results.
-- **Length**: Scale to information density—typically 1,000–8,000 tokens, strictly under 12,000 tokens.
+${HANDOFF}
+Merge prior checkpoints into one current state as of the compaction boundary. Later retained messages take precedence. Preserve exact paths, symbols, commands and key errors needed to resume, not raw logs or long code blocks.
+Use fewer than 8,000 tokens when possible, strictly under 12,000. There is no minimum.
 
 Start with \`## Goal\`. Use the sections below as a default structure; omit any section that has nothing substantive to report (do not write filler or "(none)"), and adjust detail where the task demands it:
 
@@ -72,13 +75,13 @@ Start with \`## Goal\`. Use the sections below as a default structure; omit any 
 - **Blocked / Open**: [Blockers, open questions, or items awaiting user decision]
 
 ## Key Decisions & Ruled-Out Paths
-- **[Decision or Failed Attempt]**: [Rationale, trade-off, or why the approach failed]
+- **[Decision or Failed Attempt]**: [Rationale, trade-off, or observed failure and known cause, if established]
 
 ## Verification
 - [Commands/tests run and exact outcomes (include key errors or minimal repro); explicitly note what remains unverified]
 
 ## Next Steps
-1. [Concrete, ordered entry points to resume work immediately]
+1. [Only remaining steps within the agreed scope]
 
 ## Critical Context
 - [Exact identifiers, schemas, env/runtime quirks, or references required to continue]`;
@@ -517,9 +520,9 @@ export async function nativeCompact(
     event.preparation.firstKeptEntryId,
   );
   const foldPointerNote = compactedFolds.length
-    ? `Preserve these folded context synopses (${compactedFolds.map((f) => `synopsis/${f.name}`).join(", ")}) and their key outcomes as recall pointers for recall_context.`
+    ? `Preserve these folded context synopses (${compactedFolds.map((f) => `synopsis/${f.name}`).join(", ")}) with outcomes only where supported.`
     : "";
-  const nativeFocus = [focus.trim(), foldPointerNote]
+  const nativeFocus = [focus.trim(), foldPointerNote, HANDOFF]
     .filter(Boolean)
     .join("\n\n");
   const attempts = [
@@ -560,7 +563,7 @@ export async function nativeCompact(
         attempt.model,
         undefined,
         undefined,
-        nativeFocus || undefined,
+        nativeFocus,
         event.signal,
         effectiveEffort,
         // Let registry resolve auth at request time; passing an OAuth token as apiKey changes its auth mode.

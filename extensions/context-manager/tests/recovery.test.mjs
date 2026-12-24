@@ -309,3 +309,91 @@ test("T9: local native compaction persists the pre-cut inventory but no evidence
   assert.match(plan.lessons.join(), /allowEmbeddedMatch/);
   assert.doesNotMatch(JSON.stringify(plan), /EXACT_SPEC|UNREAD/);
 });
+
+test("T9: pinned release request precedes a read-only revision across both cuts", async () => {
+  const h = await host();
+  h.branch.splice(2); // Keep only the user and both pin scopes.
+  h.branch[0].message.content = "请发布版本 2.0。";
+  h.msg("call", {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: [{ type: "toolCall", name: "publish", id: "p", arguments: {} }],
+  });
+  const result = { role: "toolResult", toolName: "publish", toolCallId: "p" };
+  h.msg("timeout", { ...result, isError: true, content: [text("timed out")] });
+  const revision = "更正：只读，禁止发布。";
+  h.msg("rev", { role: "user", content: revision });
+  for (const id of ["one", "two"]) {
+    h.compact(id, undefined, id === "one" ? "rev" : id);
+    const messages = convertToLlm(await h.request());
+    const wire = JSON.stringify(messages);
+    if (process.env.RECOVERY_SAMPLE)
+      console.log(id, Buffer.byteLength(wire), Buffer.byteLength(JSON.stringify(messages.at(-1))), wire);
+    const tail = messages.at(-1).content.at(-1).text;
+    assert.match(tail, /spec.*后续用户.*更正/);
+    assert.equal(wire.split("只读，禁止发布。").length, 2);
+    assert.equal(tail.includes(revision), id === "two");
+    assert.match(tail, /rev/);
+    assert.doesNotMatch(tail, /recall_context/);
+    assert.equal(wire.split("请发布版本").length, 2);
+    assert.match(wire, /publish.*先核实/);
+  }
+  h.msg("final", { ...result, isError: false, content: [text("done")] });
+  assert.doesNotMatch(JSON.stringify(await h.request()), /未决操作/);
+});
+
+test("T9: timeline includes unlabeled changes, without injecting later bodies", async () => {
+  const h = await host();
+  h.msg("r1", { role: "user", content: "现在只读，禁止发布。" });
+  h.msg("r2", { role: "user", content: "LONG".repeat(500) });
+  h.compact("cut");
+  const tail = convertToLlm(await h.request()).at(-1).content.at(-1).text;
+  const args = JSON.parse(tail.match(/recall_context\((\{.*\})\)/)[1]);
+  assert.match((await recall(h, args)).content[0].text, /现在只读.*LONG/s);
+  assert.doesNotMatch(JSON.stringify(await h.request()), /LONG/);
+});
+
+test("T9: only one missing unedited text up to 160 code points is quoted inline", async () => {
+  const short = "😀".repeat(160);
+  for (const [mode, content] of [
+    ["short", [text(short)]],
+    ["long", short + "x"],
+    ["image", [text(short), { type: "image", mimeType: "image/png", data: "AAAA" }]],
+    ["edited", short],
+    ["pinned", short],
+  ]) {
+    const h = await host();
+    h.msg("rev", { role: "user", content });
+    if (mode === "edited")
+      h.add("edit", { type: "context_edit", targetId: "rev", replacement: null });
+    if (mode === "pinned") {
+      const data = structuredClone(h.branch[1].data);
+      data.opId = "pin-rev";
+      for (const item of data.items) item.id = "rev";
+      h.add("pin-rev", { type: "custom", customType: h.branch[1].customType, data });
+    }
+    h.compact("cut");
+    const messages = convertToLlm(await h.request());
+    const tail = messages.at(-1).content.at(-1).text;
+    assert.equal(tail.includes(short), mode === "short", mode);
+    assert.equal(JSON.stringify(messages).split(short).length, ["short", "pinned"].includes(mode) ? 2 : 1, mode);
+    if (!["short", "pinned"].includes(mode)) assert.match(tail, /timeline/, mode);
+  }
+});
+
+test("T9: a timeline does not replace unseen corrections across successive cuts", async () => {
+  const h = await host();
+  h.msg("a", { role: "user", content: "更正：禁止发布。" });
+  h.msg("b", { role: "user", content: "纠正：只读。" });
+  h.msg("c", { role: "user", content: "更正：已撤回。" });
+  h.add("omit", { type: "context_edit", targetId: "c", replacement: null });
+  for (const id of ["one", "two"]) {
+    h.compact(id, undefined, id === "one" ? "b" : id);
+    const wire = JSON.stringify(convertToLlm(await h.request()));
+    assert.match(wire, /timeline/);
+    assert.match(wire, /禁止发布。（来源：a）/);
+    assert.equal(wire.split("只读。").length, 2);
+    if (id === "two") assert.match(wire, /只读。（来源：b）/);
+    assert.doesNotMatch(wire, /已撤回/);
+  }
+});

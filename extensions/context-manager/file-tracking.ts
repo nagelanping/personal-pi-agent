@@ -111,13 +111,18 @@ export function collectFoldFiles(
     const structured = isRecord(result?.structuredContent)
       ? result.structuredContent
       : {};
-    const ok = status === "ok" || result?.isError === false;
+    const unresolved = [details, structured].some(d =>
+      d.pending || d.running || d.partial || d.complete === false || d.success === false ||
+      d.error || d.isError || d.ok === false ||
+      ["pending", "queued", "running", "unfinished", "partial", "failed", "error", "aborted", "cancelled"].includes(String(d.status)),
+    );
+    const ok = !unresolved && (status === "ok" || result?.isError === false);
     const failed =
       status === "error" || result?.isError === true || structured.ok === false;
     if (name === "apply_patch") {
       patchFiles(
         args.input,
-        failed,
+        failed || unresolved,
         details,
         result ? messageText(result) : (pathOf(call.error) ?? ""),
         modified,
@@ -140,7 +145,8 @@ export function collectFoldFiles(
     )
       return;
     const path =
-      pathOf(structured.path) ?? pathOf(details.path) ?? pathOf(args.path);
+      pathOf(structured.path) ?? pathOf(details.path) ??
+      (!anchors.has(name) || name === "undo_last_change" ? pathOf(args.path) : undefined);
     const paths = anchors.has(name)
       ? anchorPaths(details, messageText(result))
       : new Set<string>();

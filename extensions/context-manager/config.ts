@@ -2,16 +2,16 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 // ───────────────────────── 用户配置 ─────────────────────────
-// 只影响原生（-nc）摘要。两项都留空时沿用当前会话的模型与档位，行为不变。
+// 只影响本地 native 摘要的首次尝试（含 append 降级）；重试沿用会话模型与档位。两项都留空时沿用当前会话的模型与档位，行为不变。
 // 启动时匹配一次；匹配不到会在界面上报错，并退回当前模型 / 当前档位。
 // 这两项是默认值：`/compact --model X` 与 `--effort Y` 优先于配置。
 
 /** 原生（-nc）摘要用哪个模型，写 `provider/id`，例如 `deepseek/deepseek-flash`。
- *  留空沿用当前模型，`/model` 切换后跟着变。原生摘要是全价无缓存请求，
- *  指向便宜模型能省掉这一次。 */
+ *  留空沿用当前模型，`/model` 切换后跟着变。本地 native 摘要请求禁用缓存写入，
+ *  可按任务需要选择成本较低的模型。 */
 export const NATIVE_SUMMARY_MODEL =
   "Local/SC117/Qwen4-35B-A3B-abliterated-Basalt:MXFP8";
-/** 原生（-nc）摘要用哪个思考档位，写 `off` / `low` / `medium` / `high` / `xhigh` / `max`。
+/** 原生（-nc）摘要用哪个思考档位，写 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`。
  *  留空沿用当前档位。 */
 export const NATIVE_SUMMARY_EFFORT = "high";
 

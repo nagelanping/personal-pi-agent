@@ -51,6 +51,7 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
     else if (plan.versions.has(target)) ids.add(target);
     else throw Error('unknown or protected target');
   }
+  const requested = [...ids];
   for (const id of except) if (!ids.delete(id)) throw Error('except must be within targets');
   const now = inspectGroups(branch,projection);
   const selected = [...ids].filter(id=>plan.versions.has(id) && plan.tasks.get(id)===suspend);
@@ -58,7 +59,7 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
     throw Error('empty or stale group selection');
   const entries = projection.entries.filter(e=>selected.includes(e.sourceEntry.id));
   if (entries.length!==selected.length) throw Error('missing projected result');
-  return { entryIds:entries.map(e=>e.sourceEntry.id),turnCount:0,chars:0,
+  return { skipped:requested.filter(id=>!selected.includes(id)), entryIds:entries.map(e=>e.sourceEntry.id),turnCount:0,chars:0,
     tokens:entries.reduce((sum,e)=>sum+projectedTokens(e.messages),0) };
 }
 

@@ -148,3 +148,13 @@ test("T1 partial move reports both paths even if persisted patch is truncated", 
     ["a.ts", "b.ts"],
   );
 });
+
+test('T1 unresolved writes and argument-only anchors are not confirmed edits', () => {
+  const a = call('a', 'write', { path: 'queued' });
+  const b = call('b', 'replace', { path: 'guess' });
+  const c = call('c', 'edit', { path: 'partial' });
+  assert.deepEqual(files([a,b,c], result(a,{details:{status:'queued'}}), result(b),
+    result(c,{details:{partial:true}})), {
+    readFiles: [], modifiedFiles: [], unverifiedFiles: ['partial','queued'],
+  });
+});

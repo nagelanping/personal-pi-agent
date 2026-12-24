@@ -177,7 +177,7 @@ test('T8: suspend A only, keep shared evidence and review revisions before re-pi
   h.end(h.event([f],[{...result(f,queued.content),details:queued.details}])).forEach(h.add);
   const record=listSynopses(h.branch)[0];
   assert.deepEqual(record.targetIds,[a]);
-  assert.ok(record.retained.includes(a));
+  assert.deepEqual(record.retained,[shared]);
   assert.equal(record.suspend,'A');
   h.msg({role:'user',content:'B changed settings. Correction: use port 8081.'});
   const visible=JSON.stringify(h.project().messages);
@@ -211,6 +211,8 @@ test('T4: result-level fold keeps paired calls, exceptions and user text',async 
   assert.equal(messages[2].content[0].text,'diagnostic');
   assert.equal(messages[3].content[0].text,'except');
   assert.match(messages[4].content[0].text,/found sources/);
+  assert.match(messages[4].content[0].text,/not original output/);
+  assert.match(messages.at(-1).content[0].text,/Not selected: e3, e2/);
   const folded=await responses(messages,ids);
   assert.ok(!folded.body.includes('src/components/module-'));
   assert.ok(folded.bytes<raw.bytes);
@@ -284,4 +286,26 @@ test('T5: external edits, mismatched results and stale plans fail closed',async(
     await h.status();
     assert.match((await h.invoke('fold_context',args)).content[0].text,/Error/);
   }
+});
+
+test('T5: persisted notes without result edits do not count as completed folds',async()=>{
+  const h=host(false), {turn,id}=await queue(h);
+  h.end(turn).slice(0,2).forEach(h.add);
+  const status=await h.status();
+  assert.equal(status.operations[0].status,'partial');
+  assert.equal(status.completedFolds,0);
+  assert.equal(status.synopses[0].status,'partial');
+  assert.equal(h.project().entries.find(e=>e.sourceEntry.id===id).messages[0].content[0].text,data);
+});
+
+test('T1: uncertain write stays separate from agent notes in the projected result',async()=>{
+  const h=host(false), c=call('w','apply_patch',{input:'*** Add File: pending.ts'});
+  h.event([c],[result(c,[text(data)])]);
+  const {plan,groups}=await h.status();
+  const f=call('f','fold_context',{plan,targets:[groups[0].id],name:'patch',core:'Attempted patch.'});
+  const queued=await h.invoke(f.name,f.arguments,f.id);
+  h.end(h.event([f],[{...result(f,queued.content),details:queued.details}])).forEach(h.add);
+  const projection=h.project().messages[2].content[0].text;
+  assert.match(projection,/Unverified .*pending\.ts/);
+  assert.doesNotMatch(projection,/Modified:/);
 });

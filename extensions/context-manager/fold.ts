@@ -60,7 +60,11 @@ export function normalizeFoldName(raw: string): string | undefined {
   return cleaned;
 }
 
-const MAX_DISCLOSURE_MODIFIED_FILES = 6;
+function boundedList(values: readonly string[]) {
+  const shown = values.slice(0, 6);
+  const rest = values.length - shown.length;
+  return shown.join(", ") + (rest ? ` (+${rest} more)` : "");
+}
 
 export function foldDisclosure(
   name: string,
@@ -69,21 +73,18 @@ export function foldDisclosure(
   tokens: number,
   hasBody = true,
   modifiedFiles?: readonly string[],
+  unverifiedFiles?: readonly string[],
 ): string {
   const recallHint = hasBody
-    ? `Recall: recall_context(name="${name}") for notes, or add query="" for turn text.`
-    : `Recall: recall_context(name="${name}", query="") for turn text.`;
+    ? `Recall: recall_context(name="${name}") for notes, or add query="" for source text.`
+    : `Recall: recall_context(name="${name}", query="") for source text.`;
   const lines = [
     `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
-    core.trim(),
+    `Agent synopsis (not original output): ${core.trim()}`,
   ];
-  if (modifiedFiles?.length) {
-    const shown = modifiedFiles.slice(0, MAX_DISCLOSURE_MODIFIED_FILES);
-    const rest = modifiedFiles.length - shown.length;
-    lines.push(
-      `Modified: ${shown.join(", ")}${rest > 0 ? ` (+${rest} more)` : ""}`,
-    );
-  }
+  if (modifiedFiles?.length) lines.push(`Modified: ${boundedList(modifiedFiles)}`);
+  if (unverifiedFiles?.length)
+    lines.push(`Unverified (check before retrying): ${boundedList(unverifiedFiles)}`);
   lines.push(recallHint);
   return lines.join("\n");
 }
@@ -641,8 +642,12 @@ export function registerFold(
         const branch = ctx.sessionManager.getBranch();
         const boundary = activeBoundaryIndex(branch);
         const activeIds = new Set(branch.slice(boundary).map((e) => e.id));
+        const projection = ctx.sessionManager.buildSessionProjection();
+        latest = inspectGroups(branch, projection);
+        const statuses = new Map(latest.operations.map(op => [op.opId, op.status]));
         const synopses = listSynopses(branch).map((s) => ({
           name: s.name,
+          status: statuses.get(s.opId),
           entryCount: s.targetIds.length,
           turnCount: s.turnCount,
           ...(s.suspend ? {suspend:s.suspend,retained:s.retained} : {}),
@@ -650,8 +655,6 @@ export function registerFold(
           active: s.targetIds.some((id) => activeIds.has(id)),
           hasNotes: Boolean(s.body),
         }));
-        const projection = ctx.sessionManager.buildSessionProjection();
-        latest = inspectGroups(branch, projection);
         const turns = foldableTurns(branch, projection);
         const spans = foldSpans(turns);
         const page = turns.slice(offset, offset + limit);
@@ -673,7 +676,7 @@ export function registerFold(
                 operations: latest.operations.slice(0,10),
                 foldingSupported: true,
                 protectedTurns: PROTECTED_TURNS,
-                completedFolds: synopses.length,
+                completedFolds: synopses.filter(s => !s.status || s.status === "applied").length,
                 synopses,
                 totalCandidates: turns.length,
                 totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
@@ -823,10 +826,13 @@ export function registerFold(
           range.tokens,
           Boolean(body),
           files.modifiedFiles,
+          files.unverifiedFiles,
         );
         const opId = randomUUID();
+        const skipped = "skipped" in range && Array.isArray(range.skipped) ? range.skipped : [];
         const content = toolText(
-          `Queued fold synopsis/${name} (${range.entryIds.length} entries, ~${range.tokens} tokens). opId=${opId}. Subject to final validation and net savings.`,
+          `Queued fold synopsis/${name} (${range.entryIds.length} entries, ~${range.tokens} tokens). opId=${opId}. Subject to final validation and net savings.` +
+          (skipped.length ? ` Not selected: ${boundedList(skipped)}.` : ""),
         );
         const call = {
           type: "toolCall", id: toolCallId, name: "fold_context",
@@ -1094,6 +1100,7 @@ export function registerFold(
           range.tokens,
           Boolean(plan.body),
           files.modifiedFiles,
+          files.unverifiedFiles,
         );
         const replacedFirst = replacementMessages(projection,plan.targetIds,disclosure,plan.name,!!plan.groups);
         const results = resultByCallId.get(plan.toolCallId);
@@ -1174,7 +1181,7 @@ export function registerFold(
           lesson: plan.lesson,
           ...(plan.suspend ? {
             suspend:plan.suspend,
-            retained:changes.active.filter(c=>c.taskId===plan.suspend).map(c=>c.id),
+            retained:changes.active.filter(c=>c.taskId===plan.suspend && !usedTargets.has(c.id)).map(c=>c.id),
           } : {}),
           body: plan.body,
           targetIds: plan.targetIds,
@@ -1233,7 +1240,7 @@ export function registerFold(
         drafts.push(editDraft);
       }
 
-      ctx.ui.notify(`folded ${committedNames.join(", ")}`, "info");
+      ctx.ui.notify(`Proposed folds: ${committedNames.join(", ")}`, "info");
       return finish();
     } finally {
       retention.clear();
