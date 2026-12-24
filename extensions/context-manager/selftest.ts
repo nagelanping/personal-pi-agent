@@ -41,6 +41,7 @@ import {
   fillPrompt,
   parseArgs,
   pickAnchor,
+  resolveModel,
   supportedEfforts,
   trimMessages,
 } from "./summary.ts";
@@ -51,6 +52,20 @@ export function runSelftest(): void {
   };
   const eq = (a: unknown, b: unknown) =>
     JSON.stringify(a) === JSON.stringify(b);
+
+  const exactId = { provider: "p", id: "abcdef" } as M;
+  const providerMatch = { provider: "abcdef", id: "x" } as M;
+  const candidates = [providerMatch, exactId];
+  assert(
+    resolveModel("abcdef", candidates) === exactId &&
+      resolveModel("abcdef/x", candidates) === providerMatch,
+    "exact IDs outrank provider substrings",
+  );
+  const tied = resolveModel("abcdef", [...candidates, { ...exactId, provider: "q" }]);
+  assert(
+    typeof tied === "string" && tied.startsWith("Ambiguous model"),
+    "duplicate exact IDs remain ambiguous",
+  );
 
   assert(
     eq(parseArgs("-c focus here"), {
@@ -232,6 +247,7 @@ export function runSelftest(): void {
   assert(
     stripFileSections(
       "S\n\n<read-files>\na\n</read-files>\n\n<modified-files>\nb\n</modified-files>",
+      { readFiles: ["a"], modifiedFiles: ["b"] },
     ) === "S",
     "strip file sections",
   );

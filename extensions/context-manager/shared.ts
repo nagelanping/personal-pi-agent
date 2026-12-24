@@ -209,11 +209,11 @@ export function fileSection({ readFiles, modifiedFiles }: Files): string {
   return sections.length ? `\n\n${sections.join("\n\n")}` : "";
 }
 
-export const stripFileSections = (text: string): string =>
-  text
-    .replace(/\n*<read-files>[\s\S]*?<\/read-files>/g, "")
-    .replace(/\n*<modified-files>[\s\S]*?<\/modified-files>/g, "")
-    .trimEnd();
+/** Remove only the suffix Pi appended from this compact() result's details. */
+export function stripFileSections(text: string, files: Files): string {
+  const suffix = fileSection(files);
+  return suffix && text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
+}
 
 export const toolText = (text: string) => [{ type: "text" as const, text }];
 

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -157,11 +158,11 @@ export function loadSnap(key: string): Snapshot | undefined {
   return readSnapFile(snapFile(key), key) ?? readSnapFile(legacySnapFile(key), key);
 }
 
-export function pruneSnaps(): void {
-  if (!existsSync(SNAP_DIR)) return;
+export function pruneSnaps(dir = SNAP_DIR): void {
+  if (!existsSync(dir)) return;
   let names: string[];
   try {
-    names = readdirSync(SNAP_DIR);
+    names = readdirSync(dir);
   } catch (error) {
     console.warn(
       `context-manager: snapshot prune skipped: ${error instanceof Error ? error.message : String(error)}`,
@@ -170,9 +171,11 @@ export function pruneSnaps(): void {
   }
   const now = Date.now();
   for (const name of names) {
-    const file = join(SNAP_DIR, name);
+    // Legacy keys have no reserved prefix; avoid deleting unrelated files.
+    if (!/^snap-[0-9a-f]{32}\.json$/.test(name)) continue;
+    const file = join(dir, name);
     try {
-      const st = statSync(file);
+      const st = lstatSync(file);
       if (st.isFile() && now - st.mtimeMs > SNAP_KEEP_MS) unlinkSync(file);
     } catch {
       // On Windows a sibling process or antivirus may temporarily lock a file; keep pruning the rest.

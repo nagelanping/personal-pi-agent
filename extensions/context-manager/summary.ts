@@ -205,8 +205,10 @@ export function resolveModel(input: string, all: M[]): M | string {
     const full = modelKey(model).toLowerCase();
     let score = 0;
     if (id === query) score = 100;
-    else if (id.includes(query) || full.includes(query))
+    else if (id.includes(query))
       score = 60 + (query.length / id.length) * 30;
+    else if (full.includes(query))
+      score = 60 + (query.length / full.length) * 30;
     else if (name.includes(query))
       score = 40 + (query.length / name.length) * 20;
     else if (
@@ -590,20 +592,24 @@ export async function nativeCompact(
         .reverse()
         .find((e) => e.type === "compaction");
       const d = isRecord(r.details) ? r.details : {};
+      const nativeFiles = {
+        readFiles: strings(d.readFiles),
+        modifiedFiles: strings(d.modifiedFiles),
+      };
       const folded = collectCompactedFoldFiles(
         event.branchEntries,
         event.preparation.firstKeptEntryId,
       );
       const files = mergeFiles(
         prev?.type === "compaction" ? prev.details : undefined,
-        [...strings(d.readFiles), ...folded.readFiles],
-        [...strings(d.modifiedFiles), ...folded.modifiedFiles],
+        [...nativeFiles.readFiles, ...folded.readFiles],
+        [...nativeFiles.modifiedFiles, ...folded.modifiedFiles],
       );
       if (attempt.trim) stat.tag = `${stat.tag}|trimmed`;
       return {
         compaction: {
           ...r,
-          summary: stripFileSections(r.summary) + fileSection(files),
+          summary: stripFileSections(r.summary, nativeFiles) + fileSection(files),
           details: { ...files, recovery },
         },
       };
