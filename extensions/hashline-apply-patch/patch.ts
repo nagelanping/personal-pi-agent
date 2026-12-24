@@ -31,6 +31,9 @@ function bytesOf(lines: Line[]): string {
 }
 
 export function parsePatch(input: string): Hunk[] {
+  // UTF-8 encoding would silently replace an isolated surrogate with U+FFFD.
+  if (/[\uD800-\uDFFF]/u.test(input))
+    throw new Error("Patch contains an unpaired Unicode surrogate.");
   let lines = input
     .trim()
     .split("\n")

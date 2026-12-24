@@ -684,6 +684,11 @@ export function runSelftest(): void {
   assert(cleanSummary("**Goal**\nx") === "**Goal**\nx", "bold goal");
 
   // ── anchors ──
+  const emojiBoundary = { content: "a".repeat(99) + "😀" };
+  assert(
+    pickAnchor(emojiBoundary, [{ content: "a".repeat(99) + "b" }, emojiBoundary]) === emojiBoundary.content,
+    "retention anchor widths never cut a surrogate pair",
+  );
   assert(
     pickAnchor(
       {

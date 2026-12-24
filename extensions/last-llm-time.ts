@@ -27,10 +27,11 @@ function findLastAssistantTimestamp(ctx: ExtensionContext): number | undefined {
     if (entry.type !== "message" || entry.message.role !== "assistant") {
       continue;
     }
-    const msgTs = entry.message.timestamp;
-    if (typeof msgTs === "number" && Number.isFinite(msgTs)) return msgTs;
+    // Pi appends the entry at message_end; the message may date from stream start.
     const entryTs = Date.parse(entry.timestamp);
     if (Number.isFinite(entryTs)) return entryTs;
+    const msgTs = entry.message.timestamp;
+    if (typeof msgTs === "number" && Number.isFinite(msgTs)) return msgTs;
   }
   return undefined;
 }

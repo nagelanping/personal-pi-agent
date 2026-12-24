@@ -1067,3 +1067,32 @@ test("cancellation during the final new-file check never publishes the temporary
   expect(await Bun.file(join(h.cwd, "cancelled.txt")).exists()).toBe(false);
   expect((await readdir(h.cwd)).filter((name) => name.startsWith(".pi-apply-patch-"))).toEqual([]);
 });
+
+test("directory syntax never silently targets a regular file", async () => {
+  const h = await harness();
+  await h.put("victim", "original\n");
+  for (const body of [
+    "*** Delete File: victim/",
+    "*** Add File: victim/.\n+replacement",
+    "*** Update File: victim\n*** Move to: destination/",
+    ...(process.platform === "win32" ? ["*** Delete File: victim\\"] : []),
+  ]) {
+    await expect(h.patch(`*** Add File: earlier\n+x\n${body}`)).rejects.toThrow(/directory syntax/);
+    expect(await h.get("victim")).toBe("original\n");
+    expect(await readdir(h.cwd)).toEqual(["victim"]);
+  }
+});
+
+unixTest("a trailing backslash is literal on POSIX", async () => {
+  const h = await harness();
+  await h.patch("*** Add File: literal\\\n+😀");
+  expect(await h.get("literal\\")).toBe("😀\n");
+});
+
+test("unpaired surrogates in paths or text fail before UTF-8 replacement", async () => {
+  const h = await harness();
+  for (const body of ["*** Add File: bad\ud800\n+x", "*** Add File: bad\n+\udfff"]) {
+    await expect(h.patch(`*** Add File: earlier\n+x\n${body}`)).rejects.toThrow(/surrogate/);
+    expect(await readdir(h.cwd)).toEqual([]);
+  }
+});

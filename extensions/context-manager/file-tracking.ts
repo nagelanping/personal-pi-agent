@@ -29,6 +29,7 @@ function patchFiles(
   modified: Set<string>,
   pending: Set<string>,
 ) {
+  text = text.replaceAll("\r\n", "\n");
   const requested = Array.from(
     (pathOf(input) ?? "").matchAll(
       /^\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$/gm,
@@ -71,9 +72,10 @@ function patchFiles(
 }
 
 function anchorPaths(details: Payload, text: string) {
+  text = text.replaceAll("\r\n", "\n");
   const paths = new Set<string>();
   // A hunk can contain literal ---/+++ lines. Only accept file headers followed by a hunk header.
-  for (const match of (pathOf(details.patch) ?? "").matchAll(
+  for (const match of (pathOf(details.patch) ?? "").replaceAll("\r\n", "\n").matchAll(
     /^--- (.+)\n\+\+\+ \1\n@@ /gm,
   ))
     paths.add(match[1]!);

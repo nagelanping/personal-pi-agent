@@ -177,11 +177,14 @@ export async function* parseSSE(
 ): AsyncIterable<StreamEventShape> {
 	const decoder = new TextDecoder();
 	let buffer = "";
+	let previousEndedWithCR = false;
 	for await (const { done, value } of readResponseBody(response, signal, idleTimeoutMs)) {
-		buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-		const trailingCarriageReturn = !done && buffer.endsWith("\r");
-		const complete = trailingCarriageReturn ? buffer.slice(0, -1) : buffer;
-		buffer = complete.replace(/\r\n/g, "\n").replace(/\r/g, "\n") + (trailingCarriageReturn ? "\r" : "");
+		let text = done ? decoder.decode() : decoder.decode(value, { stream: true });
+		if (!text) continue;
+		// CR ends a line immediately. A following LF may arrive in the next chunk.
+		if (previousEndedWithCR && text.startsWith("\n")) text = text.slice(1);
+		previousEndedWithCR = text.endsWith("\r");
+		buffer += text.replace(/\r\n?/g, "\n");
 		let idx = buffer.indexOf("\n\n");
 		while (idx !== -1) {
 			signal?.throwIfAborted();

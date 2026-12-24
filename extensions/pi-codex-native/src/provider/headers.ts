@@ -1,5 +1,5 @@
 import { DEFAULT_CODEX_BASE_URL, JWT_CLAIM_PATH, OPENAI_BETA_RESPONSES_WEBSOCKETS } from "./constants.ts";
-import { osInfo } from "./node-runtime.ts";
+import * as os from "node:os";
 export { headersToRecord } from "./header-record.ts";
 
 type ProviderHeaders = Record<string, string | null>;
@@ -35,11 +35,12 @@ export function extractAccountId(token: string): string {
 }
 
 export function resolveCodexUrl(baseUrl: string | undefined): string {
-	const raw = baseUrl && baseUrl.trim().length > 0 ? baseUrl : DEFAULT_CODEX_BASE_URL;
-	const normalized = raw.replace(/\/+$/, "");
-	if (normalized.endsWith("/codex/responses")) return normalized;
-	if (normalized.endsWith("/codex")) return `${normalized}/responses`;
-	return `${normalized}/codex/responses`;
+	const url = new URL(baseUrl?.trim() || DEFAULT_CODEX_BASE_URL);
+	url.hash = "";
+	const path = url.pathname.replace(/\/+$/, "");
+	if (path.endsWith("/codex/responses")) url.pathname = path;
+	else url.pathname = path + (path.endsWith("/codex") ? "/responses" : "/codex/responses");
+	return url.toString();
 }
 
 export function resolveCodexWebSocketUrl(baseUrl: string | undefined): string {
@@ -111,8 +112,7 @@ function buildBaseCodexHeaders(
 	headers.set("originator", originator);
 	if (routingHint) headers.set(X_CODEX_ROUTING_HINT_HEADER, routingHint);
 	else headers.delete(X_CODEX_ROUTING_HINT_HEADER);
-	const os = osInfo.current;
-	headers.set("User-Agent", os ? `pi (${os.platform()} ${os.release()}; ${os.arch()})` : "pi (browser)");
+	headers.set("User-Agent", `pi (${os.platform()} ${os.release()}; ${os.arch()})`);
 	return headers;
 }
 

@@ -1,5 +1,5 @@
 import { chmod, mkdir, open } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, win32 } from "node:path";
 import type { CodexDiagnosticsEvent } from "../provider/types.ts";
 
 export interface CodexDiagnosticsLog {
@@ -26,7 +26,9 @@ export function codexDiagnosticsLogPath(options: {
 	sessionFile?: string | undefined;
 	sessionName?: string | undefined;
 }): string {
-	const sessionFileStem = options.sessionFile ? safeFilenamePart(basename(options.sessionFile, ".jsonl")) : "";
+	const file = options.sessionFile ?? "";
+	const stem = /^(?:[a-z]:[\\/]|\\\\)/i.test(file) ? win32.basename(file, ".jsonl") : basename(file, ".jsonl");
+	const sessionFileStem = safeFilenamePart(stem);
 	const identity = sessionFileStem || safeFilenamePart(options.sessionId) || "session";
 	const name = options.sessionName ? safeFilenamePart(options.sessionName) : "";
 	// Keep the session identity intact under Linux's 255-byte filename limit.

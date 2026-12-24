@@ -433,6 +433,9 @@ test("offline HTML extraction, formatting, batch execution, and settings resolut
     "abcd\n\n[... truncated]",
   );
 
+  assert.equal(core.truncateContent("a😀b", 2), "a\n\n[... truncated]");
+  assert.equal(core.truncateContent("a😀b", 3), "a😀\n\n[... truncated]");
+
   // Batch execution helper (offline)
   const defaults = core.resolveFetchToolDefaults();
   const batchResult = await core.executeBatchFetchToolCall(
@@ -498,6 +501,10 @@ test("settings files accept a UTF-8 BOM in both scopes", async (t) => {
   );
 
   const settings = await loadPiSmartFetchSettings(projectDir, agentDir);
+  assert.equal(
+    resolvePiSmartFetchSettings({}, { smartFetchTempDir: "~\\cache\\downloads" }).tempDir,
+    join(homedir(), "cache", "downloads"),
+  );
   assert.equal(settings.verboseByDefault, true);
   assert.equal(settings.maxChars, 12000);
   assert.equal(
@@ -591,9 +598,10 @@ test("attachment downloads rename Windows device names and preserve ordinary nam
   const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-filenames-"));
   t.after(() => rmSync(tempDir, { recursive: true, force: true }));
 
-  async function checkDownload(url: string, expectedName: string, filename?: string) {
+  async function checkDownload(url: string, expectedName: string, filename?: string, disposition?: string) {
     const headers = new Headers({ "content-type": "application/pdf" });
     if (filename) headers.set("content-disposition", `attachment; filename="${filename}"`);
+    if (disposition) headers.set("content-disposition", disposition);
     const fetch = createDefuddleFetch({
       fetch: async () => Object.defineProperty(new Response("report", { headers }), "url", { value: url }),
       defuddle: async () => {
@@ -616,6 +624,10 @@ test("attachment downloads rename Windows device names and preserve ordinary nam
 
   t.mock.property(process, "platform", "win32");
   await checkDownload(reportUrl, "_CON.2026.pdf", "CON.2026.pdf");
+  await checkDownload(
+    reportUrl, "_COM2.notes.pdf", undefined,
+    "attachment; filename=fallback.pdf; filename* = UTF-8'en'COM2%2Enotes.pdf",
+  );
   await checkDownload(reportUrl, "_prn.pdf", "prn.pdf");
   await checkDownload(reportUrl, "_AuX.summary.pdf", "AuX.summary.pdf");
   await checkDownload(reportUrl, "_NUL.pdf", "NUL.pdf");

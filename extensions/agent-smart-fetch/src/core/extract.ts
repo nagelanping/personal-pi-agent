@@ -153,17 +153,15 @@ function extractContentDispositionFilename(contentDisposition: string): {
   baseName?: string;
   extension?: string;
 } {
-  const filenameStarMatch = contentDisposition.match(/filename\*=([^;]+)/i);
+  const filenameStarMatch = contentDisposition.match(/;\s*filename\*\s*=\s*([^;]+)/i);
   const filenameMatch = contentDisposition.match(
-    /filename=(?:"([^"]+)"|([^;]+))/i,
+    /;\s*filename\s*=\s*(?:"([^"]+)"|([^;]+))/i,
   );
   const rawFilename = filenameStarMatch?.[1]
     ? (() => {
-        const value = filenameStarMatch[1].trim();
-        const encoded = value.includes("''")
-          ? value.split("''").slice(1).join("''")
-          : value;
-        return decodeContentDispositionFilename(encoded.replace(/^"|"$/g, ""));
+        const value = filenameStarMatch[1].trim().replace(/^"|"$/g, "");
+        // RFC 8187: charset'language'value, with an optional language tag.
+        return decodeContentDispositionFilename(value.replace(/^[^']*'[^']*'/, ""));
       })()
     : (filenameMatch?.[1] ?? filenameMatch?.[2] ?? "").trim();
 

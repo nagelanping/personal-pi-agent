@@ -363,7 +363,7 @@ export function pickAnchor(
   if (firstNonEmpty >= 0) {
     const firstTrimmed = rawLines[firstNonEmpty].trim();
     for (const width of ANCHOR_WIDTHS) {
-      const candidate = firstTrimmed.slice(0, width);
+      const candidate = firstTrimmed.slice(0, width).replace(/[\uD800-\uDBFF]$/, "");
       if (text.includes(candidate) && occursOnce(corpus, candidate))
         return candidate;
       if (candidate.length === firstTrimmed.length) break;

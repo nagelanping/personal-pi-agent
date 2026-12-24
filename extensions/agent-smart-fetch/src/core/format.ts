@@ -259,7 +259,10 @@ export function markdownToText(markdown: string): string {
 
 export function truncateContent(content: string, maxChars: number): string {
   if (content.length <= maxChars) return content;
-  return `${content.slice(0, maxChars)}\n\n[... truncated]`;
+  // Keep the UTF-16 budget without splitting a surrogate pair.
+  const end = Math.trunc(maxChars);
+  const splitPair = (content.codePointAt(end - 1) ?? 0) > 0xffff;
+  return `${content.slice(0, splitPair ? end - 1 : end)}\n\n[... truncated]`;
 }
 
 export function buildCompactMetadataHeader(result: FetchResult): string {

@@ -145,7 +145,7 @@ function normalizePiSmartFetchSettings(input: unknown): PiSmartFetchSettings {
 function expandHomePath(value: string): string {
   if (value === "~") return homedir();
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return join(homedir(), value.slice(2));
+    return join(homedir(), value.slice(2).replaceAll("\\", "/"));
   }
   return value;
 }

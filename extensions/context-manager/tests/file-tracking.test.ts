@@ -229,3 +229,18 @@ test('background, cross-meta terminal, failed-unknown write, and error text clas
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'status: unknown' }] }), 'unresolved');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: '写入结果未知' }] }), 'unresolved');
 });
+
+test("T1 CRLF ledgers and hashline headers preserve Windows paths", () => {
+  const src = String.raw`C:\work tree\old.ts`;
+  const dest = String.raw`C:\work tree\new.ts`;
+  const p = call("p", "apply_patch", {
+    input: `*** Begin Patch\r\n*** Update File: ${src}\r\n*** Move to: ${dest}\r\n*** Delete File: later\r\n*** End Patch`,
+  });
+  const content = `error\r\nCompleted operations (not rolled back):\r\nA ${dest}\r\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\r\n${src}: stat failed\r\nInspect the affected paths before retrying.`;
+  assert.deepEqual(files([p], result(p, { isError: true, content })), {
+    readFiles: [], modifiedFiles: [dest], unverifiedFiles: [src],
+  });
+  const edit = call("e", "replace");
+  const patch = `--- ${src}\r\n+++ ${src}\r\n@@ -1 +1 @@\r\n-old\r\n+new`;
+  assert.deepEqual(files([edit], result(edit, { details: { patch } })).modifiedFiles, [src]);
+});

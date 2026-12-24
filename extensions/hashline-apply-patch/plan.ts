@@ -1,5 +1,5 @@
 import { lstat } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve, sep } from "node:path";
 import { checkWindowsPath } from "./windows-path.ts";
 import { MAX_BYTES } from "../../npm/node_modules/pi-hashline-edit-pro/src/constants.ts";
 import { ANCHOR_COUNT } from "../../npm/node_modules/pi-hashline-edit-pro/src/hashline/alphabet.ts";
@@ -19,6 +19,10 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
   const originalModes = new Map<string, number | undefined>();
   const directories = new Set<string>();
   const take = async (path: string): Promise<Snapshot> => {
+    // resolve() strips directory-only suffixes, even for Delete and Move.
+    const leaf = basename(path);
+    if (path.endsWith("/") || path.endsWith(sep) || leaf === "." || leaf === "..")
+      throw new Error(`Patch file path uses directory syntax: ${path}`);
     const logicalPath = resolve(cwd, path);
     if (process.platform === "win32") checkWindowsPath(logicalPath);
     const target = await canonical(logicalPath);
