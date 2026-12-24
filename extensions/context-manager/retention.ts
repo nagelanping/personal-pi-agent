@@ -1,3 +1,4 @@
+import { checkCapacity } from "./capacity.ts";
 import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
@@ -182,7 +183,8 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         const sm = ctx.sessionManager,
           branch = sm.getBranch(),
           active = claims(branch);
-        const version = versions(branch, sm.buildSessionProjection());
+        const projection = sm.buildSessionProjection();
+        const version = versions(branch, projection);
         const items: Item[] = [];
         for (const op of raw.ops) {
           if (!isRecord(op) || "owner" in op) throw Error("Invalid op; owner cannot be specified");
@@ -219,6 +221,14 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
             if (action === "drop" && active.some((c) => c.id === id)) throw Error(`${id} is protected`);
             items.push(item);
           }
+        }
+        const pins = items.filter(i => i.action === "pin");
+        if (pins.length) {
+          const cap = checkCapacity(pi, ctx, {
+            messages: projection.messages,
+            ids: [...active.filter(c => !items.some(i => i.release === c.opId && key(i) === key(c))), ...pins].map(c => c.id),
+          });
+          if (!cap.fits) throw Error(cap.message);
         }
         const opId = randomUUID();
         pending.push({

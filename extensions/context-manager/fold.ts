@@ -1,3 +1,4 @@
+import { checkCapacity } from "./capacity.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -583,12 +584,20 @@ export function registerFold(
     const snapshot = latest;
     return targets.flatMap(id => snapshot.candidates.find(g=>g.id===id)?.targets ?? [id]);
   });
+  let lastWarning = "";
   const clearPendingFolds = () => {
+    lastWarning = "";
     retention.clear();
     latest = undefined;
     pendingFolds.clear();
   };
   pi.on("session_tree", clearPendingFolds);
+  pi.on("model_select", ({ model }, ctx) => {
+    const ids = claims(ctx.sessionManager.getBranch()).map(c => c.id);
+    const { message } = checkCapacity(pi, ctx, { model, ids });
+    if (message && message !== lastWarning && ctx.hasUI) ctx.ui.notify(message, "warning");
+    lastWarning = message;
+  });
 
   pi.registerTool({
     name: "context_status",
@@ -653,6 +662,7 @@ export function registerFold(
             JSON.stringify(
               {
                 usage: ctx.getContextUsage() ?? null,
+                capacity: checkCapacity(pi, ctx, {messages: projection.messages, ids: claims(branch).map(c => c.id)}),
                 plan: latest.id,
                 protections: claims(branch).map(({id,action,owner,scope,taskId})=>({
                   id,action,owner,scope,taskId,

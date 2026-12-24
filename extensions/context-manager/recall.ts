@@ -1,3 +1,5 @@
+import { claims } from "./retention.ts";
+import { checkCapacity } from "./capacity.ts";
 import type {
   ExtensionAPI,
   SessionEntry,
@@ -10,7 +12,7 @@ import {
   RECALL_SNIPPET_MAX_MATCHES,
   RECALL_SNIPPET_THRESHOLD,
 } from "./config.ts";
-import { activeBoundaryIndex, collectFoldFiles, listSynopses } from "./fold.ts";
+import { projectedTokens, activeBoundaryIndex, collectFoldFiles, listSynopses } from "./fold.ts";
 import { isRecord, toolErr, toolText } from "./shared.ts";
 
 import {
@@ -134,6 +136,8 @@ export function excerptAroundMatch(
 // ───────────────────────── Recall Tool Registration ─────────────────────────
 
 export function registerRecall(pi: ExtensionAPI): void {
+  let batch: string | undefined;
+  const reserved = new Map<string, number>();
   pi.registerTool({
     name: "recall_context",
     label: "Recall Context",
@@ -254,6 +258,28 @@ export function registerRecall(pi: ExtensionAPI): void {
           throw new Error("provide a non-empty query or a synopsis name");
         }
         const branch = ctx.sessionManager.getBranch();
+        // Parallel results are persisted only after the batch has completed.
+        const guard = (extra: NonNullable<Parameters<typeof checkCapacity>[2]>["extra"], ids: string[]) => {
+          if (!ctx.model?.contextWindow && !ctx.getContextUsage?.()?.contextWindow) return;
+          const assistant = branch.findLast(e => e.type === "message" && e.message.role === "assistant");
+          const current = assistant && JSON.stringify([ctx.sessionManager.getSessionId?.(), assistant.id]);
+          if (!current || batch !== current) reserved.clear();
+          batch = current;
+          // A sibling may already be in the projection. Never charge it twice.
+          for (const e of branch.slice(assistant ? branch.indexOf(assistant) + 1 : branch.length)) {
+            if (e.type === "message" && e.message.role === "toolResult") reserved.delete(e.message.toolCallId);
+          }
+          reserved.delete(_id);
+          const page = projectedTokens([{
+            role: "toolResult", toolName: "recall_context", toolCallId: _id, isError: false, content: extra,
+          }]);
+          const cap = checkCapacity(pi, ctx, {
+            ids: [...claims(branch).map(c => c.id), ...ids],
+            pendingTokens: [...reserved.values()].reduce((sum, n) => sum + n, page),
+          });
+          if (!cap.fits) throw Error(cap.message);
+          if (current) reserved.set(_id, page);
+        };
         const synopses = listSynopses(branch);
         const selected =
           rawName === undefined
@@ -337,7 +363,7 @@ export function registerRecall(pi: ExtensionAPI): void {
             throw Error(
               "sources must be nonempty and exclusive with query/name",
             );
-          return recall(
+          const result = recall(
             branch,
             p,
             selected && new Set(selected.targetIds),
@@ -346,10 +372,13 @@ export function registerRecall(pi: ExtensionAPI): void {
             cursor,
             Math.max(1, Math.min(limit, RECALL_MAX_LIMIT)),
           );
+          guard(result.content, result.details.sources.map(s => s.entryId));
+          return result;
         }
-
+        const content = toolText(paginateText(output, cursor, limit));
+        guard(content, selected?.targetIds ?? []);
         return {
-          content: toolText(paginateText(output, cursor, limit)),
+          content,
           details: undefined,
         };
       } catch (err) {
