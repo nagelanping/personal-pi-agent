@@ -458,3 +458,37 @@ test("verbosity merges only in its API layout without replacing another hook's t
   const completions = openAIRequestAdapter({ api: "openai-completions" });
   assert.deepEqual(completions.applyVerbosity({ temperature: 1 }, "medium"), { temperature: 1, verbosity: "medium" });
 });
+
+test("compaction retains trailing query slashes in canonical history", async () => {
+  const { resolveNativeCompactionEnvironment } = await source("compaction/runtime");
+  const baseUrl = "https://codex.invalid/api//?route=/team/";
+  const { runtime } = await resolveNativeCompactionEnvironment({
+    model: { ...model, baseUrl }, modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey }) },
+  });
+  assert.equal(resolveCodexWebSocketUrl(runtime.baseUrl), resolveCodexWebSocketUrl(baseUrl));
+});
+
+test("checkpoint replay distinguishes trailing query slashes", async () => {
+  const { replayWindowCheckpoint } = await source("compaction/window-checkpoint");
+  const { createNativeCompactionDetails } = await source("compaction/types");
+  const baseUrl = "https://codex.invalid/api?route=/team";
+  const checkpoint = JSON.stringify(createNativeCompactionDetails({
+    ...model, model: model.id, baseUrl, compactedWindow: [{ type: "compaction", encrypted_content: "test" }],
+  }));
+  assert.throws(() => replayWindowCheckpoint(checkpoint, { ...model, baseUrl: `${baseUrl}/` }, []), /different provider endpoint/);
+});
+
+test("SSE DONE without completion retries even when the connection stays open", async () => {
+  let requests = 0;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  try {
+    const result = await run({ maxRetries: 1, timeoutMs: 0, signal: controller.signal,
+      fetch: async () => ++requests === 1 ? new Response(new ReadableStream({
+        start(body) { body.enqueue(new TextEncoder().encode("data: [DONE]\n\n")); },
+      })) : toResponse(completed),
+    }).result();
+    assert.equal(result.stopReason, "stop");
+    assert.equal(requests, 2);
+  } finally { clearTimeout(timer); }
+});

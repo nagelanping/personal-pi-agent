@@ -640,3 +640,14 @@ test("multi-turn fold preserves later user correction, exact unverified path mat
   assert.match(wire, /待核查写入路径.*config\.ts/);
   assert.match(wire, /历史折叠提要（当前摘要未列出）：synopsis\/auth。/);
 });
+
+test('T9: a branch without a cut discards a prior transient recovery message', async () => {
+  const h = await host();
+  h.compact('old');
+  const tail = (await h.request()).at(-1);
+  assert.equal(tail.customType, 'context-manager.recovery');
+  h.branch.length = 0;
+  h.msg('fresh', {role: 'user', content: 'other branch'});
+  const current = h.ctx.sessionManager.buildSessionProjection().messages;
+  assert.deepEqual(await h.request([...current, tail]), current);
+});

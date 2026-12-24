@@ -1,6 +1,6 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { TuiForegroundColor } from "@luan.sh/pi-libtui";
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ContextWindowPreset } from "./protocol/context-window.ts";
 
@@ -318,9 +318,7 @@ type SettingsListener = (settings: Readonly<CodexNativeSettings>) => void | Prom
 
 interface CachedGlobalSettings {
 	path: string;
-	mtimeMs: number;
-	size: number;
-	exists: boolean;
+	content: string;
 	values: CodexNativeSettings;
 }
 
@@ -400,55 +398,18 @@ export function parseCodexNativeSettingInput<K extends CodexNativeSettingKey>(
 	return { ok: false, error: `Invalid value for "${key}". Allowed: ${allowed}.` };
 }
 
-function readGlobalSettingsFromDisk(filePath: string): CachedGlobalSettings {
-	let stats: { mtimeMs: number; size: number } | undefined;
-	try {
-		const st = statSync(filePath);
-		stats = { mtimeMs: st.mtimeMs, size: st.size };
-	} catch {
-		return {
-			path: filePath,
-			mtimeMs: 0,
-			size: 0,
-			exists: false,
-			values: { ...DEFAULT_CODEX_NATIVE_SETTINGS },
-		};
-	}
-
-	if (
-		cachedGlobal &&
-		cachedGlobal.path === filePath &&
-		cachedGlobal.exists &&
-		cachedGlobal.mtimeMs === stats.mtimeMs &&
-		cachedGlobal.size === stats.size
-	) {
-		return cachedGlobal;
-	}
-
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
-		return {
-			path: filePath,
-			mtimeMs: stats.mtimeMs,
-			size: stats.size,
-			exists: true,
-			values: resolveRecord(parsed),
-		};
-	} catch {
-		return {
-			path: filePath,
-			mtimeMs: stats.mtimeMs,
-			size: stats.size,
-			exists: true,
-			values: { ...DEFAULT_CODEX_NATIVE_SETTINGS },
-		};
-	}
-}
-
 function loadGlobalSettings(agentDir?: string): CodexNativeSettings {
-	const filePath = getCodexNativeSettingsPath(agentDir);
-	cachedGlobal = readGlobalSettingsFromDisk(filePath);
-	return cachedGlobal.values;
+	const path = getCodexNativeSettingsPath(agentDir);
+	try {
+		// Same-size edits can share a timestamp on coarse-grained filesystems.
+		const content = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+		if (cachedGlobal?.path === path && cachedGlobal.content === content) return cachedGlobal.values;
+		const values = resolveRecord(JSON.parse(content));
+		cachedGlobal = { path, content, values };
+		return values;
+	} catch {
+		return { ...DEFAULT_CODEX_NATIVE_SETTINGS };
+	}
 }
 
 const WINDOWS_REPLACE_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EEXIST"]);
@@ -491,9 +452,6 @@ function writeGlobalSettings(values: CodexNativeSettings, agentDir?: string): vo
 		}
 		throw error;
 	}
-	// Timestamp granularity (notably FAT/exFAT) can make the replaced file look unchanged.
-	cachedGlobal = undefined;
-	cachedGlobal = readGlobalSettingsFromDisk(filePath);
 }
 
 async function notifyListeners(settings: Readonly<CodexNativeSettings>): Promise<void> {

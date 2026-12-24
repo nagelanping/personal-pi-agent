@@ -153,17 +153,22 @@ function extractContentDispositionFilename(contentDisposition: string): {
   baseName?: string;
   extension?: string;
 } {
-  const filenameStarMatch = contentDisposition.match(/;\s*filename\*\s*=\s*([^;]+)/i);
-  const filenameMatch = contentDisposition.match(
-    /;\s*filename\s*=\s*(?:"([^"]+)"|([^;]+))/i,
-  );
-  const rawFilename = filenameStarMatch?.[1]
-    ? (() => {
-        const value = filenameStarMatch[1].trim().replace(/^"|"$/g, "");
-        // RFC 8187: charset'language'value, with an optional language tag.
-        return decodeContentDispositionFilename(value.replace(/^[^']*'[^']*'/, ""));
-      })()
-    : (filenameMatch?.[1] ?? filenameMatch?.[2] ?? "").trim();
+  // Consume quoted strings whole: semicolons inside them are not separators.
+  const parameters = /;\s*([^;=\s]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]*))/g;
+  let rawFilename = "";
+  for (const [, key, quoted, plain] of contentDisposition.matchAll(parameters)) {
+    const value = quoted?.replace(/\\(["\\])/g, "$1") ?? plain.trim();
+    if (key.toLowerCase() === "filename*") {
+      // RFC 8187: charset'language'value, with an optional language tag.
+      const decoded = decodeContentDispositionFilename(value.replace(/^[^']*'[^']*'/, ""));
+      if (decoded) {
+        rawFilename = decoded;
+        break;
+      }
+    } else if (key.toLowerCase() === "filename" && !rawFilename) {
+      rawFilename = value;
+    }
+  }
 
   if (!rawFilename) {
     return {};
@@ -329,10 +334,14 @@ async function streamResponseToFile(
   response: FetchResponseLike,
   filePath: string,
   signal?: AbortSignal,
-): Promise<number> {
+): Promise<number | null> {
   signal?.throwIfAborted();
   // Reserve the filename before touching the single-use response body.
-  const file = await open(filePath, "wx", 0o600);
+  const file = await open(filePath, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") return null;
+    throw error;
+  });
+  if (!file) return null;
   try {
     let fileSize: number;
     try {
@@ -1099,45 +1108,33 @@ async function buildFileResult(
     contentType,
   );
   let filePath = join(tempDir, fileName);
-  let attempt = 1;
-
-  while (attempt <= 100) {
-    try {
-      const fileSize = await streamResponseToFile(response, filePath, signal);
-
-      return {
-        kind: "file",
-        url: opts.url,
-        finalUrl,
-        title: "",
-        author: "",
-        published: "",
-        site: new URL(finalUrl).hostname,
-        language: "",
-        wordCount: 0,
-        content: "",
-        browser,
-        os,
-        filePath,
-        fileSize,
-        mimeType: normalizeContentType(contentType) || undefined,
-      };
-    } catch (error) {
-      if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "EEXIST"
-      ) {
-        const nextBaseName =
-          sanitizeBaseName(splitFilenamePart(fileName).name) || randomUUID();
-        filePath = join(tempDir, `${nextBaseName}-${attempt}${extension}`);
-        attempt += 1;
-        continue;
-      }
-
-      throw error;
+  const stem = splitFilenamePart(fileName).name;
+  for (let attempt = 1; attempt <= 101; attempt++) {
+    const fileSize = await streamResponseToFile(response, filePath, signal);
+    if (fileSize === null) {
+      // Keep familiar numbered names, then avoid an unbounded linear search.
+      const suffix = attempt < 100 ? attempt : randomUUID();
+      filePath = join(tempDir, `${stem}-${suffix}${extension}`);
+      continue;
     }
+
+    return {
+      kind: "file",
+      url: opts.url,
+      finalUrl,
+      title: "",
+      author: "",
+      published: "",
+      site: new URL(finalUrl).hostname,
+      language: "",
+      wordCount: 0,
+      content: "",
+      browser,
+      os,
+      filePath,
+      fileSize,
+      mimeType: normalizeContentType(contentType) || undefined,
+    };
   }
 
   return {

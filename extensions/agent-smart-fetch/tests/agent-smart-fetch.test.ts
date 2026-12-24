@@ -549,6 +549,14 @@ test("attachment downloads preserve existing files and remove interrupted downlo
   assert.deepEqual(readFileSync(newPath), Buffer.from(bytes));
   assert.equal(readFileSync(existingPath, "utf8"), "previous report");
 
+  const sourceFailure = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(Object.assign(new Error("source failed"), { code: "EEXIST" }));
+    },
+  });
+  const sourceResult = await makeFetch(new Response(sourceFailure, { headers }))(options);
+  assert.match(String(sourceResult.error), /source failed/);
+
   const interrupted = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(bytes);
@@ -633,6 +641,8 @@ test("attachment downloads rename Windows device names and preserve ordinary nam
   await checkDownload(reportUrl, "_NUL.pdf", "NUL.pdf");
   await checkDownload(reportUrl, "_LPT1.pdf", "LPT1.pdf");
   await checkDownload("https://example.invalid/COM9.report.pdf", "_COM9.report.pdf");
+  await checkDownload(reportUrl, "actual.pdf", undefined,
+    `attachment; note="x; filename*=UTF-8''other.pdf"; filename="actual.pdf"`);
   await checkDownload(reportUrl, "CONSOLE.pdf", "CONSOLE.pdf");
   // Colons and long names must resolve identically on both path implementations.
   await checkDownload("https://example.invalid/a:b.txt", "ab.pdf");
@@ -1144,4 +1154,28 @@ test("security sanitization strips stealth hidden prompt injections, invisible u
   });
   assert.equal(core.isError(ssrfResult), false);
   assert.deepEqual(ssrfCalls, ["https://public.example.com/bounce"]);
+});
+
+test("concurrent downloads still reserve distinct files after 100 collisions", async (t) => {
+  const { createDefuddleFetch } = await loadCancellationTestCore();
+  const tempDir = mkdtempSync(join(tmpdir(), "pi-smart-fetch-concurrent-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  for (let i = 0; i < 100; i++) {
+    writeFileSync(join(tempDir, i ? `report-${i}.pdf` : "report.pdf"), "old");
+  }
+  const fetch = createDefuddleFetch({
+    fetch: async (url) => Object.defineProperty(new Response(url, {
+      headers: { "content-type": "application/pdf" },
+    }), "url", { value: url }),
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
+  });
+  const urls = [1, 2].map(i => `https://example.invalid/report.pdf?id=${i}`);
+  const results = await Promise.all(urls.map(url => fetch({ url, tempDir })));
+  for (const [i, result] of results.entries()) {
+    if ("error" in result) assert.fail(result.error);
+    assert.equal(result.kind, "file");
+    assert.equal(readFileSync(result.filePath, "utf8"), urls[i]);
+  }
+  assert.equal(readdirSync(tempDir).length, 102);
 });

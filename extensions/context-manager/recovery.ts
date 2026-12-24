@@ -524,6 +524,10 @@ function evidence(
 
 // Transient handoff messages never enter buildSessionProjection(). Plan them
 // identically for capacity preflight and for the actual outgoing request.
+function withoutRecovery(messages: readonly Message[]) {
+  return messages.filter((m) => m.role !== "custom" || m.customType !== tag);
+}
+
 function localRecovery(
     ctx: ExtensionContext,
     messages: readonly Message[],
@@ -533,9 +537,7 @@ function localRecovery(
       branch = sm.getBranch();
     const cut = branch.findLast((e) => e.type === "compaction");
     if (!cut || (opaque(cut) && isNativeCodex(model))) return;
-    const base = messages.filter(
-      (m) => m.role !== "custom" || m.customType !== tag,
-    );
+    const base = withoutRecovery(messages);
     const plan = inventory(branch);
     const incompatible = opaque(cut);
     const projection = incompatible ? undefined : sm.buildSessionProjection();
@@ -603,7 +605,10 @@ export function registerRecovery(pi: ExtensionAPI) {
   let lastWarning = "";
   pi.on("context_with_system", ({ messages }, ctx) => {
     const plan = localRecovery(ctx, messages);
-    if (!plan) return;
+    if (!plan) {
+      const base = withoutRecovery(messages);
+      return base.length === messages.length ? undefined : { messages: base };
+    }
     const { base, ids, cut, warning, plan: inv, gaps } = plan;
     let { extra } = plan;
     if (!extra.length)

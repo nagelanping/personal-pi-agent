@@ -214,7 +214,11 @@ export function applyChunks(raw: string, path: string, chunks: Chunk[]): string 
     // A trailing blank can be optional, but it cannot be the entire match.
     if (at === undefined && old.length > 1 && old.at(-1) === "") {
       old = old.slice(0, -1);
-      if (added.at(-1) === "") added = added.slice(0, -1);
+      // Drop the unmatched context at its own output position, not an insertion.
+      const context = chunk.contexts.at(-1);
+      if (context && context[0] === old.length)
+        added = added.filter((_, index) => index !== context[1]);
+      else if (added.at(-1) === "") added = added.slice(0, -1);
       at = seek(lines, old, cursor, chunk.eof);
     }
     if (at === undefined)

@@ -55,6 +55,8 @@ function patchFiles(
     "\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\n",
   )[1];
   if (unknown) {
+    // A filename may itself contain the ledger separator ": ".
+    requested.sort((a, b) => b.length - a.length);
     for (const row of unknown.split("\n")) {
       if (row.startsWith("Inspect the affected paths")) break;
       const path =

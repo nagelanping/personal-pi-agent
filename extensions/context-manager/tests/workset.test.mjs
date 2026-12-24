@@ -74,7 +74,7 @@ function host(autoPreview = true, delivered) {
     assert.doesNotMatch(response.content[0].text,/^Error/);
     end(event([c],[{...result(c,response.content),details:response.details}])).forEach(add);
   }
-  return {branch,add,msg,project,invoke,status,event,end,manage,commits:()=>commits};
+  return {ctx,branch,add,msg,project,invoke,status,event,end,manage,commits:()=>commits};
 }
 
 test('M2.1: branch and task claims survive restart and gate old ranges and groups',async()=>{
@@ -362,4 +362,14 @@ test('group target prefers semantic keys, separates suspendableTokens, and pagin
   assert.equal(paged.groups.length, 1);
   assert.equal(paged.nextOffset, 1);
   assert.equal(paged.truncated, true);
+});
+
+test('T6: abort before completed boundary prevents a queued once cancellation', async () => {
+  const h = host(false);
+  const c = call('copy', 'recall_context', {});
+  const copy = {...result(c, [text('original')]), details: {retention: 'once'}};
+  const [id] = h.event([c], [copy]).toolResultEntryIds;
+  h.ctx.signal = AbortSignal.abort();
+  await h.manage([{action: 'cancel_once', targets: [id]}]);
+  assert.ok((await h.status()).protections.some(p => p.id === id && p.action === 'once'));
 });

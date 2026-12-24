@@ -1,4 +1,5 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { normalizeBaseUrl } from "./runtime.ts";
 import { canonicalCompactionOutput } from "./remote-v2-history.ts";
 import { isNativeCompactionDetails } from "./types.ts";
 import type { ResponsesInputItem } from "./serializer.ts";
@@ -17,7 +18,7 @@ export function replayWindowCheckpoint(
 	if (
 		details.provider !== model.provider ||
 		details.api !== model.api ||
-		details.baseUrl.replace(/\/+$/, "") !== model.baseUrl.replace(/\/+$/, "")
+		normalizeBaseUrl(details.baseUrl) !== normalizeBaseUrl(model.baseUrl)
 	)
 		throw new Error("The context checkpoint belongs to a different provider endpoint");
 	// Remote-v2 retains real user requests. Window recovery reminders are regenerated for the new window.

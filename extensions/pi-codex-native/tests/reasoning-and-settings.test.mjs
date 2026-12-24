@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,4 +112,15 @@ test("the settings submenu saves one valid edit and discards invalid or cancelle
   assert.deepEqual(savedIntervals, ["5"]);
   const saved = JSON.parse(readFileSync(join(agentDir, "pi-codex-native.json"), "utf8"));
   assert.equal(saved.currentTimeReminderIntervalSeconds, "5");
+});
+
+test("settings detect same-size external edits with a coarse timestamp", async (t) => {
+  const { load, agentDir } = await loadModules(t);
+  const settings = await load("settings.ts");
+  const path = settings.getCodexNativeSettingsPath(agentDir);
+  for (const contextWindowPreset of ["smart", "large"]) {
+    writeFileSync(path, JSON.stringify({ contextWindowPreset }));
+    utimesSync(path, 1700000000, 1700000000);
+    assert.equal(settings.getCodexNativeSettings(undefined, agentDir).contextWindowPreset, contextWindowPreset);
+  }
 });

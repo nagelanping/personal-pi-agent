@@ -196,7 +196,8 @@ export async function* parseSSE(
 				.map((line) => line.slice(5).trim());
 			if (dataLines.length > 0) {
 				const data = dataLines.join("\n").trim();
-				if (data && data !== "[DONE]") {
+				if (data === "[DONE]") return;
+				if (data) {
 					const event = parseStreamEvent(data);
 					if (event) yield event;
 				}

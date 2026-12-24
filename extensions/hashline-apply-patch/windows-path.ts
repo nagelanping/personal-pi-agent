@@ -3,6 +3,8 @@ import { win32 } from "node:path";
 // Win32 aliases trailing dots/spaces and treats colons as alternate streams.
 // Reject these before canonicalization so preflight and writes agree.
 export function checkWindowsPath(path: string): void {
+  if (/^[\\/]{2}\.[\\/]/.test(path))
+    throw new Error(`Invalid Windows device path: ${path}`);
   const root = win32.parse(path).root;
   for (const part of path.slice(root.length).split(/[\\/]/)) {
     if (!part || part === "." || part === "..") continue;

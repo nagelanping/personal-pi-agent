@@ -47,9 +47,12 @@ type NativeCompactionEnvironmentResolution =
 				| "payload-model-mismatch";
 	  };
 
-function normalizeBaseUrl(baseUrl: string | undefined | null): string | undefined {
-	const normalized = baseUrl?.trim().replace(/\/+$/, "");
-	return normalized || undefined;
+export function normalizeBaseUrl(baseUrl: string | undefined | null): string | undefined {
+	const value = baseUrl?.trim().split("#", 1)[0];
+	if (!value) return undefined;
+	const query = value.indexOf("?");
+	const path = query < 0 ? value : value.slice(0, query);
+	return path.replace(/\/+$/, "") + value.slice(path.length) || undefined;
 }
 
 function isResponsesPayload(payload: unknown): payload is ResponsesCompatibleRequestPayload {

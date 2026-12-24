@@ -23,6 +23,16 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
     const leaf = basename(path);
     if (path.endsWith("/") || path.endsWith(sep) || leaf === "." || leaf === "..")
       throw new Error(`Patch file path uses directory syntax: ${path}`);
+    // POSIX resolves '..' after traversing the preceding component. A lexical
+    // collapse across a file or symlink could select a different victim.
+    if (process.platform !== "win32" && path.split("/").includes("..")) {
+      let prefix = path.startsWith("/") ? "/" : cwd;
+      for (const part of path.split("/")) {
+        if (part === ".." && !(await lstat(prefix)).isDirectory())
+          throw new Error(`Invalid patch directory traversal: ${path}`);
+        prefix = resolve(prefix, part);
+      }
+    }
     const logicalPath = resolve(cwd, path);
     if (process.platform === "win32") checkWindowsPath(logicalPath);
     const target = await canonical(logicalPath);
@@ -48,7 +58,8 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
   const ensureParents = async (target: Snapshot) => {
     for (let parent = dirname(target.path); ; parent = dirname(parent)) {
       const planned = states.get(pathKey(parent));
-      if (planned?.raw !== undefined)
+      // An original file must remain restorable by per-path undo after Delete/Move.
+      if (planned?.raw !== undefined || originalModes.get(pathKey(parent)) !== undefined)
         throw new Error(`Patch parent is a file: ${parent}`);
       if (!planned && !directories.has(pathKey(parent))) {
         try {
@@ -67,7 +78,10 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
     const source = await take(hunk.path);
     if (hunk.kind !== "add" && source.raw === undefined)
       throw new Error(`File does not exist: ${hunk.path}`);
-    if ((hunk.kind === "delete" || hunk.movePath !== undefined) && source.info)
+    if (
+      (hunk.kind === "delete" || hunk.movePath !== undefined) &&
+      originalModes.get(pathKey(source.path)) !== undefined
+    )
       await assertRemovalSource(source);
     const contents =
       hunk.kind === "delete"

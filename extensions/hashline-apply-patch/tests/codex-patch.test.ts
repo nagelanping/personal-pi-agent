@@ -1096,3 +1096,35 @@ test("unpaired surrogates in paths or text fail before UTF-8 replacement", async
     expect(await readdir(h.cwd)).toEqual([]);
   }
 });
+
+test("deleted originals cannot become directories that block undo", async () => {
+  const h = await harness();
+  await h.put("parent", "old\n");
+  await expect(h.patch("*** Add File: earlier\n+x\n*** Delete File: parent\n*** Add File: parent/child\n+y")).rejects.toThrow(/parent/);
+  expect(await readdir(h.cwd)).toEqual(["parent"]);
+  expect(await h.get("parent")).toBe("old\n");
+});
+
+unixTest("POSIX parent traversal never collapses a regular file into a directory", async () => {
+  const h = await harness();
+  await h.put("file", "old\n");
+  await expect(h.patch("*** Add File: earlier\n+x\n*** Delete File: file/../file")).rejects.toThrow();
+  expect(await readdir(h.cwd)).toEqual(["file"]);
+});
+
+test("optional missing blank context before an insertion does not invent a line", async () => {
+  const h = await harness();
+  await h.put("file", "first\r\nlast");
+  await h.patch("*** Update File: file\n@@\n last\n \n+tail\n*** End of File");
+  expect(await h.get("file")).toBe("first\r\nlast\r\ntail\r\n");
+  await h.undo("file");
+  expect(await h.get("file")).toBe("first\r\nlast");
+});
+
+unixTest("recreating an original does not bypass symlink removal preflight", async () => {
+  const h = await harness();
+  await h.put("file", "old\n");
+  await symlink("file", join(h.cwd, "alias"));
+  await expect(h.patch("*** Delete File: file\n*** Add File: file\n+new\n*** Delete File: alias")).rejects.toThrow("symlink source");
+  expect(await h.get("file")).toBe("old\n");
+});

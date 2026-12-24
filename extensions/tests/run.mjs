@@ -1,10 +1,17 @@
 // Run with `node extensions/tests/run.mjs` on Windows or Linux.
 import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+// Resolve once before changing cwd so both runtimes use the same Pi install.
+const expand = (value) => value?.trim().replace(/^~(?=[\\/]|$)/, () => homedir());
+const bunRoot = expand(process.env.BUN_INSTALL) || join(homedir(), ".bun");
+process.env.PI_TEST_HOST_ROOT = resolve(
+  expand(process.env.PI_TEST_HOST_ROOT) || join(bunRoot, "install", "global", "node_modules"),
+);
 const nodeTests = [];
 const bunTests = [];
 for (const extension of ["", "agent-smart-fetch", "context-manager", "hashline-apply-patch", "pi-codex-native"]) {

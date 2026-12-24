@@ -1020,7 +1020,7 @@ export function registerFold(
     const auto = options.autoPreview ?? AUTO_PREVIEW;
     try {
       const delivered = options.delivered?.(event,ctx) ?? new Set<string>();
-      if (event.outcome !== "completed") return;
+      if (event.outcome !== "completed" || ctx.signal?.aborted) return;
       if (event.entries.some(d=>d.type==="compaction")) return;
       const changes = retention.prepare(event,ctx);
       const protectedIds = new Set(changes.active.map(c=>c.id));
