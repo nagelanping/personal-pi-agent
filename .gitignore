@@ -17,5 +17,6 @@ extensions/**/node_modules/**
 !skills/**
 
 !AGENTS.md
+!APPEND_SYSTEM.md
 
 *.venv
