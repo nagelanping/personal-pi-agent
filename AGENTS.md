@@ -72,7 +72,7 @@ git commit 默认使用声明式提交，说明内容保持自明性。
 
 ## Subagents（主 agent 可用）
 
-面对复杂任务时，按情况适当使用 subagents。派发任务时声明自己主 agent 的身份。
+面对复杂任务时，按情况适当使用 subagents。主 agent 派发任务时显式声明自己的身份。
 
 - Qwen4-35B-A3B 本地模型。
   适合：简单琐碎小任务（low/high），作为请求测试 LLM（low）。
