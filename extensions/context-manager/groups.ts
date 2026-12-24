@@ -114,9 +114,11 @@ export function toolGroups(
       i++;
       const { id, message: result } = next;
       const call = byId.get(result.toolCallId);
-      const view = visible.get(id)?.[0];
+      const views = visible.get(id);
+      const view = views?.length === 1 ? views[0] : undefined;
       if (!call || call.name !== result.toolName || view?.role !== "toolResult" ||
-          view.toolCallId !== call.id || view.toolName !== call.name) {
+          view.toolCallId !== call.id || view.toolName !== call.name ||
+          (result as Record<string, unknown>).excludeFromContext === true) {
         valid = false;
         break;
       }

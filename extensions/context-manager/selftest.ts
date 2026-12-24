@@ -1233,6 +1233,11 @@ export function runSelftest(): void {
       cleanSummary("Preamble:\n```markdown\n## Goal\nDone.\n```\n\n\n") === "## Goal\nDone.",
       "cleanSummary strips outer fence even with multiple trailing newlines",
     );
+    const fourTickUnclosed = "````markdown\n## Goal\nVerify.\n```bash\nbun test\n```";
+    assert(
+      cleanSummary(fourTickUnclosed) === "## Goal\nVerify.\n```bash\nbun test\n```",
+      "cleanSummary does not strip inner 3-tick fence when outer fence is 4 ticks",
+    );
     const dummyModel = {
       provider: "mock",
       id: "chat-1",

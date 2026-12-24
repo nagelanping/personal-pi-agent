@@ -206,7 +206,14 @@ export function classifyToolResult(
   const hasBackground =
     Boolean(callArgs?.async || callArgs?.background) ||
     metas.some((m) => Boolean(m.background || m.async || m.mode === "background"));
-  if (hasBackground && !hasTerminalOk && !hasTerminalFail) return "unresolved";
+  if (hasBackground && !hasTerminalOk && !hasTerminalFail) {
+    if (
+      result.isError === true &&
+      NON_UNCERTAIN_ERROR_RE.test(messageText(result).trim())
+    )
+      return "failed";
+    return "unresolved";
+  }
 
   // 3. Error text fallback for uncertain execution outcomes (excluding CLI/arg validation errors).
   if (result.isError === true) {

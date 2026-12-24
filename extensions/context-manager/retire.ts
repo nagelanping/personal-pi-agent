@@ -31,7 +31,8 @@ export function retireResults(
   const projection = { ...ctx.sessionManager.buildSessionProjection(), entries:event.context.contextEntries };
   const {blocked} = operationState(branch,projection);
   for (const draft of drafts) if (draft.type==="context_edit") blocked.add(draft.targetId);
-  for (const id of [...changes.extended,...event.toolResultEntryIds]) blocked.add(id);
+  const skipExpire = new Set([...changes.extended, ...event.toolResultEntryIds]);
+  for (const id of skipExpire) blocked.add(id);
   const due = new Map<string,Claim[]>();
   for (const claim of changes.active) {
     if (claim.action!=="once" || claim.owner!=="agent" || !delivered.has(claim.id)) {
@@ -44,6 +45,7 @@ export function retireResults(
   }
   const wanted = new Set([...changes.drop,...due.keys()]);
   if (!wanted.size) return;
+  const expired = new Set<string>();
   const groups = toolGroups(branch,projection,new Set(),blocked,true);
   for (const {id,reason,result,call} of groups.flatMap(g=>g.items)) {
     if (!wanted.has(id) || reason || result.isError!==false) continue;
@@ -52,8 +54,17 @@ export function retireResults(
     drafts.push({type:"context_edit",targetId:id,replacement:{content:toolText(
       `[Result ${label}; ${recoveryHint(id, call, result)}]`,
     )}});
-    if (leases) drafts.push(expireDraft(leases));
+    if (leases) {
+      drafts.push(expireDraft(leases));
+      expired.add(id);
+    }
     wanted.delete(id);
+  }
+  // Expire delivered agent once leases even when content stays in place (e.g. pinned or image toolResult),
+  // unless extended/created in the current turn.
+  for (const [id, leases] of due) {
+    if (expired.has(id) || skipExpire.has(id)) continue;
+    drafts.push(expireDraft(leases));
   }
   const kept = changes.drop.filter(id=>wanted.has(id));
   if (kept.length) ctx.ui.notify(`context-manager: protected or unresolved results retained: ${kept.join(", ")}`,"warning");

@@ -245,9 +245,35 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         }
         const pins = items.filter(i => i.action === "pin");
         if (pins.length) {
+          const releases = items.filter(
+            (i) => i.action === "unpin" || i.action === "cancel_once",
+          );
+          const previewBranch = releases.length
+            ? [
+                ...branch,
+                {
+                  type: "custom",
+                  id: `preflight:${randomUUID()}`,
+                  parentId: branch.at(-1)?.id ?? null,
+                  timestamp: new Date().toISOString(),
+                  customType,
+                  data: { version: 1, opId: `preflight:${randomUUID()}`, items: releases },
+                } as SessionEntry,
+              ]
+            : branch;
+          const remaining = active.filter(
+            (c) =>
+              !releases.some(
+                (i) =>
+                  i.release === c.opId &&
+                  key(i) === key(c) &&
+                  c.action === (i.action === "cancel_once" ? "once" : "pin"),
+              ),
+          );
           const cap = preflightCapacity(pi, ctx, {
             messages: projection.messages,
-            ids: [...active.filter(c => !items.some(i => i.release === c.opId && key(i) === key(c))), ...pins].map(c => c.id),
+            branch: previewBranch,
+            ids: [...remaining, ...pins].map(c => c.id),
           });
           if (!cap.fits) throw Error(cap.message);
         }

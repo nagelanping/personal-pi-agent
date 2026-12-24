@@ -232,13 +232,30 @@ export function foldableTurns(
     for (const id of rec.targetIds) blocked.add(id);
     if (rec.bodyTargetId) allowedBodyTargets.add(rec.bodyTargetId);
   }
+  const ownedPreviews = operationState(branch, projection).owned;
+  const byId = new Map(branch.map((e) => [e.id, e]));
+  const lastEdits = new Map<
+    string,
+    Extract<SessionEntry, { type: "context_edit" }>
+  >();
   for (const entry of branch) {
-    if (entry.type !== "context_edit") continue;
+    if (entry.type === "context_edit") lastEdits.set(entry.targetId, entry);
+  }
+  for (const [targetId, entry] of lastEdits) {
     const isAllowedBodyEdit =
-      allowedBodyTargets.has(entry.targetId) &&
+      allowedBodyTargets.has(targetId) &&
       entry.replacement !== null &&
       Array.isArray(entry.replacement.content);
-    if (!isAllowedBodyEdit) blocked.add(entry.targetId);
+    const target = byId.get(targetId);
+    const isRetireStub =
+      target?.type === "message" &&
+      target.message.role === "toolResult" &&
+      entry.replacement !== null &&
+      /^\[Result (?:used once|dropped); /.test(messageText(entry.replacement));
+    const isOwnedPreview = ownedPreviews.has(targetId) && entry.replacement !== null;
+    if (!isAllowedBodyEdit && !isRetireStub && !isOwnedPreview) {
+      blocked.add(targetId);
+    }
   }
 
   const boundary = activeBoundaryIndex(branch);
@@ -1057,7 +1074,14 @@ export function registerFold(
       const preview = event.context?.contextEntries;
       const projection = preview ? { ...current, entries: preview } : current;
       if (!succeeded.length) {
-        drafts.push(...inbound(event,branch,projection,protectedIds));
+        try {
+          drafts.push(...inbound(event, branch, projection, protectedIds));
+        } catch (err) {
+          ctx.ui.notify(
+            `context-manager: skipped inbound preview: ${err instanceof Error ? err.message : String(err)}`,
+            "warning",
+          );
+        }
         return finish();
       }
       const visible = new Map(
@@ -1270,37 +1294,55 @@ export function registerFold(
           files,
           createdAt: new Date().toISOString(),
         };
-        const edits = plan.groups ? resultEdits(plan.targetIds,disclosure,plan.name) : undefined;
-        if (edits) drafts.push(makeOperation(branch,projection,plan.opId,"fold",edits,plan.name));
-        drafts.push({
-          type: "custom",
-          customType: FOLD_ENTRY,
-          data: record,
-        });
-        if (edits) drafts.push(...editDrafts(edits));
-        else drafts.push({
-          type: "context_edit",
-          targetId: plan.targetIds[0],
-          replacement: { content: disclosure },
-        });
-        for (let i = 1; !edits && i < plan.targetIds.length; i++) {
-          drafts.push({
-            type: "context_edit",
-            targetId: plan.targetIds[i],
-            replacement: null,
+        const planDrafts: SessionBoundaryDraft[] = [];
+        try {
+          const edits = plan.groups ? resultEdits(plan.targetIds, disclosure, plan.name) : undefined;
+          if (edits) planDrafts.push(makeOperation(branch, projection, plan.opId, "fold", edits, plan.name));
+          planDrafts.push({
+            type: "custom",
+            customType: FOLD_ENTRY,
+            data: record,
           });
+          if (edits) planDrafts.push(...editDrafts(edits));
+          else planDrafts.push({
+            type: "context_edit",
+            targetId: plan.targetIds[0],
+            replacement: { content: disclosure },
+          });
+          for (let i = 1; !edits && i < plan.targetIds.length; i++) {
+            planDrafts.push({
+              type: "context_edit",
+              targetId: plan.targetIds[i],
+              replacement: null,
+            });
+          }
+          // Keep the task manifest in the handoff. Release only after its edits.
+          if (plan.suspend) planDrafts.push({
+            type: "custom",
+            customType: "context-manager.retention",
+            data: {
+              version: 1,
+              opId: `suspend:${plan.opId}`,
+              items: plan.targetIds.map(id => ({
+                id,
+                scope: "task",
+                taskId: plan.suspend,
+                owner: "agent",
+                action: "unpin",
+                release: changes.active.find(c => c.id === id && c.taskId === plan.suspend && c.action === "pin")?.opId,
+              })),
+            },
+          });
+          drafts.push(...planDrafts);
+          committedNames.push(
+            `synopsis/${plan.name} (~${Math.max(1, Math.round(range.tokens / 1000))}k)`,
+          );
+        } catch (err) {
+          ctx.ui.notify(
+            `context-manager: skipped fold synopsis/${plan.name}: ${err instanceof Error ? err.message : String(err)}`,
+            "warning",
+          );
         }
-        // Keep the task manifest in the handoff. Release only after its edits.
-        if (plan.suspend) drafts.push({
-          type:"custom",customType:"context-manager.retention",
-          data:{version:1,opId:`suspend:${plan.opId}`,items:plan.targetIds.map(id=>({
-            id,scope:"task",taskId:plan.suspend,owner:"agent",action:"unpin",
-            release:changes.active.find(c=>c.id===id && c.taskId===plan.suspend && c.action==='pin')?.opId,
-          }))},
-        });
-        committedNames.push(
-          `synopsis/${plan.name} (~${Math.max(1, Math.round(range.tokens / 1000))}k)`,
-        );
       }
 
       if (

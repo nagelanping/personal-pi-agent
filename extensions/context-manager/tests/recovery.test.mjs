@@ -704,3 +704,14 @@ test("recovery ignores invalid unpinned visible recall image and keeps folded la
   assert.match(wire, /禁止发布/);
   assert.doesNotMatch(wire, /r-img/);
 });
+
+test("recovery drops lessons from assistant/toolResult deleted by external context_edit", async () => {
+  const h = await host();
+  h.branch.length = 0;
+  h.msg("u1", { role: "user", content: "检查参数" });
+  h.msg("a1", { role: "assistant", stopReason: "stop", content: [text("经验：不要使用旧接口。")] });
+  h.add("del-a1", { type: "context_edit", targetId: "a1", replacement: null });
+  h.add("cut", { type: "compaction", summary: "## Goal\nDone.", tokensBefore: 100, firstKeptEntryId: "cut" });
+  const wire = JSON.stringify(convertToLlm(await h.request()));
+  assert.doesNotMatch(wire, /不要使用旧接口/);
+});

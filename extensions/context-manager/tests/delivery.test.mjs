@@ -247,4 +247,13 @@ test("T6: auxiliary request in the same turn does not discard normal delivery, a
     payload: { model: "other-model", stream: true, input: [] },
   });
   assert.deepEqual(h.end(), [h.id]);
+
+  // A same-model non-normal retry (e.g. truncation: "auto") after a normal request must clear turn state.
+  const h2 = host();
+  h2.start();
+  h2.prepare();
+  h2.emit("before_provider_request", {
+    payload: { model: h2.ctx.model.id, stream: true, truncation: "auto", input: [] },
+  });
+  assert.deepEqual(h2.end(), []);
 });

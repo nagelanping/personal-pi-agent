@@ -124,8 +124,24 @@ export function inventory(branch: readonly SessionEntry[]) {
         effectiveBranch.push(e);
       }
     } else if (m.role === "assistant" || m.role === "toolResult") {
-      effectiveBranch.push(e);
-      selected.push(e.id);
+      const edit = lastEdit.get(e.id);
+      if (!edit) {
+        effectiveBranch.push(e);
+        selected.push(e.id);
+      } else if (
+        edit.replacement !== null &&
+        !/^\[(?:Folded |Result (?:used once|dropped); )/.test(
+          messageText(edit.replacement),
+        )
+      ) {
+        effectiveBranch.push({
+          ...e,
+          message: { ...m, content: edit.replacement.content as typeof m.content },
+        });
+        selected.push(e.id);
+      } else {
+        effectiveBranch.push(e);
+      }
     } else {
       effectiveBranch.push(e);
     }
@@ -430,7 +446,7 @@ function evidence(
     }
     needed.delete(e.id);
   }
-  for (const id of needed) {
+  for (const id of [...needed]) {
     const e = entries.get(id);
     if (!e) {
       gaps.add(id);
@@ -454,8 +470,10 @@ function evidence(
       continue;
     }
     try {
+      let missing = false;
       for (const { key, label, value, row, truncated } of blocks(e)) {
         if (visible.has(key)) continue;
+        missing = true;
         if (
           value.type === "image" &&
           validateImageBlock({ image: value, truncated }, vision)
@@ -466,6 +484,7 @@ function evidence(
         pieces.set(key, [text(label + "\n"), value]);
         if (row.role === "user") quotedUsers.add(row.id);
       }
+      if (!missing) needed.delete(id);
     } catch {
       gaps.add(id);
     }
@@ -532,9 +551,10 @@ function localRecovery(
     ctx: ExtensionContext,
     messages: readonly Message[],
     model = ctx.model,
+    branchOverride?: readonly SessionEntry[],
 ) {
     const sm = ctx.sessionManager,
-      branch = sm.getBranch();
+      branch = branchOverride ?? sm.getBranch();
     const cut = branch.findLast((e) => e.type === "compaction");
     if (!cut || (opaque(cut) && isNativeCodex(model))) return;
     const base = withoutRecovery(messages);
@@ -588,10 +608,12 @@ function localRecovery(
 export function preflightCapacity(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  request: NonNullable<Parameters<typeof checkCapacity>[2]>,
+  request: NonNullable<Parameters<typeof checkCapacity>[2]> & {
+    branch?: readonly SessionEntry[];
+  },
 ) {
   const messages = request.messages ?? ctx.sessionManager.buildSessionProjection?.()?.messages ?? [];
-  const plan = localRecovery(ctx, messages, request.model);
+  const plan = localRecovery(ctx, messages, request.model, request.branch);
   if (!plan) return checkCapacity(pi, ctx, { ...request, messages: withoutRecovery(messages) });
   return checkCapacity(pi, ctx, {
     ...request,
@@ -668,10 +690,42 @@ export function registerRecovery(pi: ExtensionAPI) {
     if (!branch) return;
     const cut = branch.findLast((e) => e.type === "compaction");
     if (!cut || !opaque(cut)) return;
-    const plan = inventory(branch),
-      after = new Set(branch.slice(branch.indexOf(cut) + 1).map((e) => e.id));
-    const gaps = plan.recall.filter((id) => !after.has(id));
-    const note = reminder(plan, gaps, "");
+    const cutIdx = branch.indexOf(cut);
+    const plan = inventory(branch);
+    const afterEntries = branch.slice(cutIdx + 1);
+    const afterIds = new Set(afterEntries.map((e) => e.id));
+    const afterEdits = new Set(
+      branch.filter((e) => e.type === "context_edit").map((e) => e.targetId),
+    );
+    const projection = ctx.sessionManager.buildSessionProjection?.();
+    const afterProjection = projection
+      ? {
+          ...projection,
+          entries: projection.entries.filter((e) => afterIds.has(e.sourceEntry.id)),
+        }
+      : undefined;
+    const afterMessages = afterProjection
+      ? afterProjection.entries.flatMap((e) => e.messages)
+      : [];
+    const ev = afterProjection
+      ? evidence(
+          branch,
+          afterProjection,
+          afterMessages,
+          plan,
+          !!ctx.model?.input?.includes("image"),
+        )
+      : undefined;
+    const gaps = ev
+      ? [...new Set([...ev.gaps, ...ev.ids])]
+      : plan.recall.filter((id) => !afterIds.has(id) || afterEdits.has(id));
+    const activeSynopses = activeSynopsisNames(
+      branch,
+      afterProjection,
+      afterMessages,
+    );
+    const visible = afterMessages.map((m) => messageText(m)).join("\n");
+    const note = reminder(plan, gaps, visible, "", activeSynopses);
     if (!note) return;
     const details = isRecord(cut.details) ? cut.details : {};
     const window = details.compactedWindow;

@@ -225,6 +225,13 @@ test('background, cross-meta terminal, failed-unknown write, and error text clas
   // Argument errors vs genuine uncertain error text.
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'Error: unknown option --timeout' }] }), 'failed');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'invalid timeout value' }] }), 'failed');
+  assert.equal(
+    classifyToolResult(
+      { isError: true, content: [{ type: 'text', text: 'Validation failed for tool "write": missing path' }] },
+      { background: true },
+    ),
+    'failed',
+  );
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'operation canceled' }] }), 'unresolved');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'status: unknown' }] }), 'unresolved');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: '写入结果未知' }] }), 'unresolved');

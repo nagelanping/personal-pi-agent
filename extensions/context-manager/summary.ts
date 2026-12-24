@@ -152,16 +152,23 @@ const GOAL_HEADING = /^(?:#{1,3}[ \t]*Goal\b|\*\*[ \t]*Goal[ \t]*\*\*)/im;
 export function cleanSummary(raw: string): string | undefined {
   const m = GOAL_HEADING.exec(raw);
   if (!m) return undefined;
-  let openFence: string | undefined;
+  let openFence: { char: string; len: number } | undefined;
   for (const line of raw.slice(0, m.index).split(/\r?\n/)) {
-    const fm = /^[ \t]*(`{3,}|~{3,})/.exec(line);
-    if (!fm) continue;
-    if (!openFence) openFence = fm[1][0];
-    else if (fm[1][0] === openFence) openFence = undefined;
+    if (!openFence) {
+      const fm = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+      if (fm) openFence = { char: fm[1][0], len: fm[1].length };
+    } else {
+      const closeLine = new RegExp(
+        `^[ \\t]*${openFence.char}{${openFence.len},}[ \\t]*$`,
+      );
+      if (closeLine.test(line)) openFence = undefined;
+    }
   }
   let text = raw.slice(m.index).trim();
   if (openFence) {
-    const closeRe = new RegExp(`\\r?\\n[ \\t]*${openFence}{3,}[ \\t]*$`);
+    const closeRe = new RegExp(
+      `\\r?\\n[ \\t]*${openFence.char}{${openFence.len},}[ \\t]*$`,
+    );
     text = text.replace(closeRe, "").trim();
   }
   if (!text) return undefined;

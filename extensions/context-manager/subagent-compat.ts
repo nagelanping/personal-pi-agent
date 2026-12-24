@@ -23,7 +23,7 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
       const declared =
         sourceInfo.source === PACKAGE_SOURCE ||
         sourceInfo.source.startsWith(`${PACKAGE_SOURCE}@`);
-      if (!declared && sourceInfo.source !== "cli") continue;
+      if (!sourceInfo.path) continue;
 
       const srcDir = dirname(sourceInfo.path);
       let manifest: { name?: string; version?: string };
@@ -32,12 +32,12 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
           readFileSync(join(srcDir, "..", "package.json"), "utf8"),
         );
       } catch (error) {
-        // A CLI command with the same name may not belong to an npm package.
+        // An unrelated command with the same name may not belong to an npm package.
         if (
           !declared &&
           error instanceof Error &&
           "code" in error &&
-          error.code === "ENOENT"
+          (error.code === "ENOENT" || error.code === "ENOTDIR")
         )
           continue;
         throw error;

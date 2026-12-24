@@ -143,12 +143,16 @@ export function registerDelivery(pi: ExtensionAPI, finalHandler = false) {
       clear();
       return;
     }
-    if (!normal(payload, active.model)) {
-      // Ignore auxiliary/unrelated requests (e.g. warmup or another model); only a
-      // second normal request in the same turn is ambiguous.
+    // Ignore explicit auxiliary/unrelated requests (warmup, summarization, other models);
+    // any non-normal same-model request (e.g. truncation/previous_response_id retry) clears turn state.
+    if (
+      payload.model !== active.model ||
+      isAuxiliaryRequest(payload) ||
+      /context summarization assistant/i.test(String(payload.instructions))
+    ) {
       return;
     }
-    if (active.request) {
+    if (!normal(payload, active.model) || active.request) {
       clear();
       return;
     }
