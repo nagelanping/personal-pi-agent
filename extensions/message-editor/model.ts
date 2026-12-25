@@ -4,6 +4,10 @@ import type { ContextEditEntry, ExtensionCommandContext } from "@earendil-works/
 
 type Message = UserMessage | AssistantMessage;
 export type Context = Pick<ExtensionCommandContext, "sessionManager" | "isIdle" | "hasPendingMessages">;
+export type SessionReader = Pick<
+  Context["sessionManager"],
+  "getSessionId" | "getSessionFile" | "getLeafId" | "buildSessionProjection"
+>;
 export const source = "message-editor/v1";
 
 export interface Target {
@@ -41,7 +45,11 @@ function body(message: Message) {
     if (block?.type === "text") {
       if (text !== undefined || typeof block.text !== "string") return;
       text = block.text;
-      if (Object.keys(block).some((k) => k !== "type" && k !== "text" && (block as Record<string, unknown>)[k] !== undefined))
+      if (
+        Object.keys(block).some(
+          (k) => k !== "type" && k !== "text" && (block as unknown as Record<string, unknown>)[k] !== undefined,
+        )
+      )
         reason = "正文含签名或额外元数据";
     } else if (role === "assistant" && block?.type === "thinking") {
       if (block.thinkingSignature !== undefined || block.redacted) reason = "思考内容带签名或已隐藏";
@@ -57,7 +65,7 @@ export function replace(content: Message["content"], text: string): Message["con
   return copy;
 }
 
-export function targets(ctx: Pick<Context, "sessionManager">): Target[] {
+export function targets(ctx: { sessionManager: SessionReader }): Target[] {
   const sm = ctx.sessionManager;
   const scope = { sessionId: sm.getSessionId(), sessionFile: sm.getSessionFile(), leafId: sm.getLeafId() };
   const { entries } = sm.buildSessionProjection();

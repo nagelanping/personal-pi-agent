@@ -214,7 +214,10 @@ export default function messageEditor(pi: ExtensionAPI) {
             result === "reload" ? "warning" : "info",
           );
         }
-        if (result === "same") return ctx.ui.notify("正文未变", "info");
+        if (result === "same") {
+          if (action === "draft") drafts.delete(id);
+          return ctx.ui.notify("正文未变", "info");
+        }
         if (action !== "restore") drafts.set(id, text);
         const reason = {
           conflict: "会话或修订冲突",

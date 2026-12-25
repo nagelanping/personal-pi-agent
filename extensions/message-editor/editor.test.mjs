@@ -345,6 +345,17 @@ test("TUI edit/cancel, retain draft across conflict/unknown, confirm original an
       ctx.sm = SessionManager.open(ctx.sm.getSessionFile(), dir);
       await ui.run(["d"], [enter]);
       assert.equal(targets(ctx)[0].text, "changed?draft");
+
+      // Opening a retained draft that matches current text ("same") clears the stale draft.
+      SessionManager.open(ctx.sm.getSessionFile(), dir).appendSessionInfo("ext3");
+      await ui.run([enter], ["!", enter]);
+      assert.match(ui.notices.at(-1), /冲突/);
+      ctx.sm = SessionManager.open(ctx.sm.getSessionFile(), dir);
+      assert.equal(await commit(ctx, targets(ctx)[0], "changed?draft!"), "saved");
+      await ui.run(["d"], [enter]);
+      assert.equal(ui.notices.at(-1), "正文未变");
+      await ui.run([esc]);
+      assert.doesNotMatch(ui.frames.at(-1), /打开保留稿/);
     } finally {
       ui.shutdown();
     }

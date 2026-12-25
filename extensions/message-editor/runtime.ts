@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { replace, source, targets, unchanged, unsupported, type Target } from "./model.ts";
 
@@ -33,7 +34,7 @@ interface HookSlot {
 
 const HOOK_KEY = Symbol.for("pi.message-editor.display-hook.v1");
 const REARM_REASONS = new Set(["reload", "resume", "new", "fork"]);
-const store = globalThis as Record<PropertyKey, HookSlot | undefined>;
+const store = globalThis as unknown as Record<PropertyKey, HookSlot | undefined>;
 
 // Return shallow copies for entries whose latest valid edit belongs to this
 // plugin. Foreign edits and raw SessionManager state remain untouched.
@@ -45,14 +46,21 @@ function displayEntries(sm: RuntimeSM, entries: SessionEntry[]): SessionEntry[] 
     const changed = new Map(
       targets({ sessionManager: sm })
         .filter((t) => t.revisionId && !t.readonlyReason)
-        .map((t) => [t.targetId, t.content]),
+        .map((t) => [t.targetId, t]),
     );
     if (!changed.size) return entries;
-    return entries.map((e) =>
-      e.type === "message" && changed.has(e.id)
-        ? { ...e, message: { ...e.message, content: changed.get(e.id)! } }
-        : e,
-    );
+    return entries.map((e): SessionEntry => {
+      if (e.type !== "message") return e;
+      const target = changed.get(e.id);
+      if (!target || e.message.role !== target.role) return e;
+      if (e.message.role === "user") {
+        return { ...e, message: { ...e.message, content: target.content as UserMessage["content"] } };
+      }
+      if (e.message.role === "assistant") {
+        return { ...e, message: { ...e.message, content: target.content as AssistantMessage["content"] } };
+      }
+      return e;
+    });
   } catch {
     return entries;
   }
