@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Editor, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { capability, idle, save, targets, unchanged, unsupported, type Target } from "./model.ts";
+import { idle, targets, unchanged, unsupported, type Target } from "./model.ts";
+import { bindDisplayHook, canSave, commit, unbindDisplayHook } from "./runtime.ts";
 
 const overlay = {
   overlay: true,
@@ -10,14 +11,17 @@ const overlay = {
 const role = (t: Target) => (t.role === "assistant" ? "模型" : "用户");
 const key = (t: Target) => JSON.stringify([t.sessionId, t.sessionFile, t.targetId, t.role, t.original]);
 const safe = (text: string) => text.replaceAll("\t", "    ").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "�");
+const snippet = (text: string) =>
+  safe(Array.from(text.slice(0, 320)).slice(0, 160).join("")).replace(/\s+/g, " ");
 type Choice = { target: Target; action: "edit" | "restore" | "draft" };
 
 function choose(
   ctx: ExtensionCommandContext,
   rows: Target[],
-  writable: boolean,
+  readonlyFallback: string | undefined,
   drafts: Map<string, string>,
 ) {
+  const writable = !readonlyFallback;
   return ctx.ui.custom<Choice | undefined>((tui, theme, kb, done) => {
     let index = rows.findLastIndex((t) => !t.readonlyReason);
     if (index < 0) index = rows.length - 1;
@@ -25,7 +29,7 @@ function choose(
       offset = 0,
       page = 1;
     let cached: { text: string; width: number; lines: string[] } | undefined;
-    const reason = (t: Target) => t.readonlyReason || (!writable ? "Pi 无即时保存接口" : undefined);
+    const reason = (t: Target) => t.readonlyReason || readonlyFallback;
     const changed = (t: Target) => t.revisionId && t.original !== t.text;
     return {
       invalidate() {
@@ -49,14 +53,18 @@ function choose(
           if ((matchesKey(data, "r") || matchesKey(data, "shift+r") || data === "R") && changed(target)) {
             original = !original;
             offset = 0;
-          } else if (!original && matchesKey(data, "d") && drafts.has(key(target)))
+          } else if (
+            !original &&
+            (matchesKey(data, "d") || matchesKey(data, "shift+d") || data === "D") &&
+            drafts.has(key(target))
+          )
             return done({ target, action: "draft" });
         }
         tui.requestRender();
       },
       render(width) {
-        const height = Math.max(6, tui.terminal.rows - 3);
-        const count = Math.min(7, rows.length, Math.floor(height / 3));
+        const height = Math.min(tui.terminal.rows, Math.max(5, tui.terminal.rows - 3));
+        const count = Math.max(1, Math.min(7, rows.length, Math.floor(height / 3)));
         const start = Math.max(0, Math.min(rows.length - count, index - Math.floor(count / 2)));
         const t = rows[index],
           text = original ? t.original : t.text;
@@ -77,7 +85,7 @@ function choose(
             const selected = start + i === index;
             return theme.fg(
               selected ? "accent" : "muted",
-              `${selected ? ">" : " "} ${start + i + 1} ${role(row)}${row.revisionId ? "*" : ""} ${safe(row.text.slice(0, 160)).replace(/\s+/g, " ")}`,
+              `${selected ? ">" : " "} ${start + i + 1} ${role(row)}${row.revisionId ? "*" : ""} ${snippet(row.text)}`,
             );
           }),
           theme.fg(
@@ -109,6 +117,11 @@ function edit(ctx: ExtensionCommandContext, target: Target, draft?: string) {
     editor.disableSubmit = true;
     editor.setText(draft ?? target.text);
     let error = "";
+    let inPaste = false;
+    const isBackslashNewline = () => {
+      const { line, col } = editor.getCursor();
+      return (editor.getLines()[line] ?? "").slice(0, col).endsWith("\\");
+    };
     return {
       get focused() {
         return editor.focused;
@@ -126,16 +139,32 @@ function edit(ctx: ExtensionCommandContext, target: Target, draft?: string) {
             width,
           ),
           ...editor.render(width),
-          truncateToWidth(error || "Enter 保存 · Shift+Enter 换行 · Esc 取消", width),
+          truncateToWidth(error || "Enter 保存 · Shift+Enter / Ctrl+J 换行 · Esc 取消", width),
         ];
       },
       handleInput(data) {
+        if (inPaste || data.includes("\x1b[200~")) {
+          const start = data.lastIndexOf("\x1b[200~");
+          const end = data.lastIndexOf("\x1b[201~");
+          if (start > end) inPaste = true;
+          else if (end !== -1) inPaste = false;
+          editor.handleInput(data);
+          tui.requestRender();
+          return;
+        }
         if (kb.matches(data, "tui.select.cancel")) return done(undefined);
         error = "";
-        if (kb.matches(data, "tui.input.submit")) {
-          const text = editor.getExpandedText();
-          if (text.trim() && !unsupported.test(text)) return done(text);
-          error = "不能保存空白正文或控制字符";
+        if (kb.matches(data, "tui.input.newLine") || data === "\n") {
+          editor.handleInput(data);
+        } else if (kb.matches(data, "tui.input.submit")) {
+          if (isBackslashNewline()) {
+            editor.handleInput("\x7f");
+            editor.handleInput("\n");
+          } else {
+            const text = editor.getExpandedText();
+            if (text.trim() && !unsupported.test(text)) return done(text);
+            error = "不能保存空白正文或控制字符";
+          }
         } else editor.handleInput(data);
         tui.requestRender();
       },
@@ -144,20 +173,31 @@ function edit(ctx: ExtensionCommandContext, target: Target, draft?: string) {
 }
 
 export default function messageEditor(pi: ExtensionAPI) {
+  const owner = Symbol("message-editor");
+  bindDisplayHook(owner);
+  pi.on?.("session_start", (_event, ctx) => bindDisplayHook(owner, ctx));
+  pi.on?.("session_shutdown", (event) => unbindDisplayHook(owner, event?.reason));
+
   const drafts = new Map<string, string>();
   let active = false;
   pi.registerCommand("edit", {
-    description: "预览当前分支的有效正文（保存需宿主支持）",
+    description: "查看、编辑或恢复当前分支的历史正文",
     async handler(_args, ctx) {
       if (!ctx.hasUI || ctx.mode !== "tui") return ctx.ui.notify("/edit 仅支持交互终端", "warning");
       if (active || !idle(ctx)) return ctx.ui.notify("请在会话空闲后打开 /edit", "warning");
       active = true;
       try {
-        const adapter = capability(ctx);
+        bindDisplayHook(owner, ctx);
+        const writable = canSave(ctx);
         const rows = targets(ctx);
         if (!rows.length) return ctx.ui.notify("当前上下文没有可预览的单段正文", "info");
-        const choice = await choose(ctx, rows, !!adapter, drafts);
-        if (!adapter || !choice) return;
+        const readonlyFallback = writable
+          ? undefined
+          : !ctx.sessionManager.getSessionFile()
+            ? "--no-session 仅支持预览"
+            : "当前宿主不支持即时保存";
+        const choice = await choose(ctx, rows, readonlyFallback, drafts);
+        if (!writable || !choice) return;
         const { action, target } = choice;
         if (!unchanged(ctx, target)) return ctx.ui.notify("上下文已变，请重新打开 /edit", "warning");
         const id = key(target);
@@ -166,7 +206,7 @@ export default function messageEditor(pi: ExtensionAPI) {
             ? target.original
             : await edit(ctx, target, action === "draft" ? drafts.get(id) : undefined);
         if (text === undefined) return;
-        const result = await save(ctx, adapter, target, text);
+        const result = await commit(ctx, target, text);
         if (result === "reload" || result === "saved") {
           drafts.delete(id);
           return ctx.ui.notify(
@@ -175,14 +215,15 @@ export default function messageEditor(pi: ExtensionAPI) {
           );
         }
         if (result === "same") return ctx.ui.notify("正文未变", "info");
-        drafts.set(id, text);
+        if (action !== "restore") drafts.set(id, text);
         const reason = {
           conflict: "会话或修订冲突",
-          failed: "写入失败",
           unknown: "保存结果未知，请先核实",
           invalid: "正文无效",
         }[result];
-        ctx.ui.notify(`${reason}。请在原会话重新打开 /edit 对照，按 d 查看保留稿`, "warning");
+        const suffix =
+          action === "restore" ? "。请在原会话重新打开 /edit 对照" : "。请在原会话重新打开 /edit 对照，按 d 查看保留稿";
+        ctx.ui.notify(`${reason}${suffix}`, "warning");
       } catch {
         // A replaced runtime may no longer allow notifications.
         try {

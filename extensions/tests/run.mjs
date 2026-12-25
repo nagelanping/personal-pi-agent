@@ -1,9 +1,9 @@
 // Run all suites with `node extensions/tests/run.mjs`, or append suite names.
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 // Resolve once before changing cwd so both runtimes use the same Pi install.
@@ -14,12 +14,32 @@ process.env.PI_TEST_HOST_ROOT = resolve(
 );
 const nodeTests = [];
 const bunTests = [];
-const suites = ["standalone", "agent-smart-fetch", "context-manager", "hashline-apply-patch", "pi-codex-native"];
+const suites = [
+  "standalone",
+  "agent-smart-fetch",
+  "context-manager",
+  "hashline-apply-patch",
+  "message-editor",
+  "pi-codex-native",
+];
 const selected = new Set(process.argv.slice(2));
+const extraRuns = [];
 for (const extension of selected.size ? selected : suites) {
   if (!suites.includes(extension)) {
     console.error(`Unknown suite: ${extension}. Choose from: ${suites.join(", ")}`);
     process.exit(2);
+  }
+  if (extension === "message-editor") {
+    extraRuns.push([
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(join(root, "message-editor", "resolve-pi.mjs")).href,
+        "--test",
+        join(root, "message-editor", "editor.test.mjs"),
+      ],
+    ]);
+    continue;
   }
   const dir = join(root, extension === "standalone" ? "" : extension, "tests");
   const files = readdirSync(dir).filter(name => /\.test\.(mjs|ts)$/.test(name)).sort();
@@ -30,9 +50,16 @@ for (const extension of selected.size ? selected : suites) {
   }
 }
 
-for (const [program, flag, files] of [[process.execPath, "--test", nodeTests], ["bun", "test", bunTests]]) {
-  if (!files.length) continue; // An empty file list triggers repository-wide discovery.
-  const result = spawnSync(program, [flag, ...files], { stdio: "inherit", cwd: join(root, "..") });
+const bunBin = join(bunRoot, "bin", process.platform === "win32" ? "bun.exe" : "bun");
+const bunProgram = existsSync(bunBin) ? bunBin : "bun";
+const bunNeedsShell = process.platform === "win32" && bunProgram === "bun";
+
+for (const [program, args, shell] of [
+  ...(nodeTests.length ? [[process.execPath, ["--test", ...nodeTests], false]] : []),
+  ...(bunTests.length ? [[bunProgram, ["test", ...bunTests], bunNeedsShell]] : []),
+  ...extraRuns.map(([program, args]) => [program, args, false]),
+]) {
+  const result = spawnSync(program, args, { stdio: "inherit", cwd: join(root, ".."), shell });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exitCode = result.status ?? 1;
 }

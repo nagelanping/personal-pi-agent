@@ -5,6 +5,7 @@ import type { ContextEditEntry, ExtensionCommandContext } from "@earendil-works/
 type Message = UserMessage | AssistantMessage;
 export type Context = Pick<ExtensionCommandContext, "sessionManager" | "isIdle" | "hasPendingMessages">;
 export const source = "message-editor/v1";
+
 export interface Target {
   sessionId: string;
   sessionFile: string | undefined;
@@ -17,31 +18,14 @@ export interface Target {
   content: Message["content"];
   readonlyReason?: string;
 }
-export interface Request {
-  expected: Target;
-  edit: ContextEditEntryDraft;
-}
-type ContextEditEntryDraft = Pick<ContextEditEntry, "type" | "targetId"> & {
-  source: typeof source;
-  replacement: { content: Message["content"] };
-};
-export type Result = "saved" | "reload" | "conflict" | "failed" | "unknown";
-// Local launcher contract, NOT a method on Pi 1.11.0. The host must repeat
-// validation inside its own serialized commit, including the active runtime.
-export interface Adapter {
-  protocol: "atomic-context-edit/v1";
-  commit(request: Request): Promise<Result>;
-}
-export function capability(ctx: Context): Adapter | undefined {
-  const api = (ctx as Context & { messageEditorV1?: Adapter }).messageEditorV1;
-  return api?.protocol === "atomic-context-edit/v1" && typeof api.commit === "function" ? api : undefined;
-}
+
 export function idle(ctx: Context) {
   return ctx.isIdle() && !ctx.hasPendingMessages();
 }
 
-// Editor.setText normalizes CR and tabs. Never silently change existing Markdown.
+// Editor.setText normalizes CR and tabs. Never silently alter existing Markdown.
 export const unsupported = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
+
 function body(message: Message) {
   const { role, content } = message;
   if (
@@ -57,7 +41,8 @@ function body(message: Message) {
     if (block?.type === "text") {
       if (text !== undefined || typeof block.text !== "string") return;
       text = block.text;
-      if (Object.keys(block).some((k) => k !== "type" && k !== "text")) reason = "正文含签名或额外元数据";
+      if (Object.keys(block).some((k) => k !== "type" && k !== "text" && (block as Record<string, unknown>)[k] !== undefined))
+        reason = "正文含签名或额外元数据";
     } else if (role === "assistant" && block?.type === "thinking") {
       if (block.thinkingSignature !== undefined || block.redacted) reason = "思考内容带签名或已隐藏";
     } else if (role !== "user" || block?.type !== "image") return;
@@ -72,7 +57,7 @@ export function replace(content: Message["content"], text: string): Message["con
   return copy;
 }
 
-export function targets(ctx: Context): Target[] {
+export function targets(ctx: Pick<Context, "sessionManager">): Target[] {
   const sm = ctx.sessionManager;
   const scope = { sessionId: sm.getSessionId(), sessionFile: sm.getSessionFile(), leafId: sm.getLeafId() };
   const { entries } = sm.buildSessionProjection();
@@ -122,33 +107,4 @@ export function unchanged(ctx: Context, expected: Target) {
   if (!idle(ctx) || expected.readonlyReason) return false;
   const live = targets(ctx).find((t) => t.targetId === expected.targetId);
   return isDeepStrictEqual(expected, live);
-}
-
-export async function save(
-  ctx: Context,
-  adapter: Adapter,
-  expected: Target,
-  text: string,
-): Promise<Result | "invalid" | "same"> {
-  if (!text.trim() || unsupported.test(text)) return "invalid";
-  if (text === expected.text) return "same";
-  try {
-    if (!adapter || capability(ctx) !== adapter || !unchanged(ctx, expected)) return "conflict";
-  } catch {
-    return "conflict";
-  }
-  try {
-    const result = await adapter.commit({
-      expected,
-      edit: {
-        type: "context_edit",
-        targetId: expected.targetId,
-        source,
-        replacement: { content: replace(expected.content, text) },
-      },
-    });
-    return ["saved", "reload", "conflict", "failed"].includes(result) ? result : "unknown";
-  } catch {
-    return "unknown";
-  }
 }

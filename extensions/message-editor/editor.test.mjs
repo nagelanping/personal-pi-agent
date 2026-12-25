@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { SessionManager, convertToLlm } from "@earendil-works/pi-coding-agent";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 import plugin from "./index.ts";
-import { capability, save, source, targets, unchanged } from "./model.ts";
+import { source, targets } from "./model.ts";
+import { bindDisplayHook, canSave, commit, unbindDisplayHook } from "./runtime.ts";
 
 const text = (text) => ({ type: "text", text });
 const user = (content) => ({ role: "user", content, timestamp: 1 });
@@ -23,52 +25,42 @@ const reply = (...content) => ({
 const thought = { type: "thinking", thinking: "private" };
 const image = { type: "image", data: "AA==", mimeType: "image/png" };
 
-// Only the test host owns this isolated SDK manager. Simulate the proposed
-// provenance field on projection copies, never on SDK-owned entries.
-function host(sm = SessionManager.inMemory()) {
-  const owned = new Set();
+function withTempSession(fn) {
+  const dir = mkdtempSync(join(import.meta.dirname, ".session-"));
+  const sm = SessionManager.create(dir, dir);
   const ctx = {
     sm,
     mode: "tui",
     hasUI: true,
+    stale: false,
+    cancelNav: false,
+    throwNav: false,
+    labelNav: undefined,
+    navigated: [],
     isIdle: () => true,
     hasPendingMessages: () => false,
-    calls: 0,
-    sessionManager: {
-      getSessionId: () => ctx.sm.getSessionId(),
-      getSessionFile: () => ctx.sm.getSessionFile(),
-      getLeafId: () => ctx.sm.getLeafId(),
-      buildSessionProjection() {
-        const p = structuredClone(ctx.sm.buildSessionProjection());
-        for (const { sourceEntry: e } of p.entries) if (owned.has(e.id)) e.source = source;
-        return p;
-      },
+    get sessionManager() {
+      if (ctx.stale) throw Error("stale ctx");
+      return ctx.sm;
     },
-    messageEditorV1: {
-      protocol: "atomic-context-edit/v1",
-      async commit({ expected, edit }) {
-        ctx.calls++;
-        await ctx.beforeWrite?.();
-        if (!unchanged(ctx, expected) || expected.targetId !== edit.targetId || edit.source !== source)
-          return "conflict";
-        if (ctx.fail) return "failed";
-        owned.add(ctx.sm.appendContextEdit(edit.targetId, edit.replacement));
-        if (ctx.reload) return "reload";
-        ctx.chat = ctx.sm.buildSessionProjection().messages;
-        return "saved";
-      },
+    async navigateTree(targetId) {
+      ctx.navigated.push({ from: ctx.sm.getLeafId(), to: targetId });
+      if (ctx.throwNav) throw Error("nav failed");
+      if (ctx.cancelNav) return { cancelled: true };
+      ctx.sm.branch(targetId);
+      if (ctx.labelNav) ctx.sm.appendLabelChange(targetId, ctx.labelNav);
+      ctx.chat = ctx.sm.buildSessionProjection().messages;
+      return { cancelled: false };
     },
   };
-  return ctx;
+  return Promise.resolve()
+    .then(() => fn(ctx, dir))
+    .finally(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 }
 
-const commit = (ctx, row, value) => save(ctx, capability(ctx), row, value);
-
-test("SDK session: literal edits reach mock stream, survive reopen, branch and restore", async () => {
-  const dir = mkdtempSync(`${import.meta.dirname}/.session-`);
-  try {
-    const sm = SessionManager.create(dir, dir),
-      ctx = host(sm);
+test("SDK session: literal edits reach mock stream, survive reopen, branch and restore", () =>
+  withTempSession(async (ctx, dir) => {
+    const sm = ctx.sm;
     const first = sm.appendMessage(user("same"));
     const second = sm.appendMessage(user([image, text("same"), image]));
     sm.appendMessage(reply(thought, text("before")));
@@ -122,65 +114,106 @@ test("SDK session: literal edits reach mock stream, survive reopen, branch and r
         .map((e) => e.targetId),
     );
     assert.ok(edited.has(second) && !edited.has(first));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  }));
 
-test("projection filters and latest unknown edits", async () => {
-  const ctx = host(),
-    sm = ctx.sm;
-  sm.appendMessage(user("compacted"));
-  const id = sm.appendMessage(user("shown"));
-  sm.appendCompaction("summary", id, 9);
-  sm.appendContextEdit(sm.appendMessage(user("removed")), null);
-  sm.appendMessage(user([image]));
-  sm.appendMessage(user([text("a"), text("b")]));
-  sm.appendMessage(reply(thought));
-  sm.appendMessage(reply({ type: "toolCall" }, text("tool")));
-  sm.appendMessage({ ...reply(text("partial")), stopReason: "length" });
-  sm.appendMessage({ role: "toolResult", content: [text("result")] });
-  sm.appendMessage(reply({ ...text("signed"), textSignature: "opaque" }));
-  sm.appendMessage(reply(thought, text("ok")));
-  await commit(ctx, targets(ctx)[0], "own");
-  sm.appendContextEdit(id, { content: "external" });
-  const rows = targets(ctx);
-  assert.deepEqual(
-    rows.map((t) => t.text),
-    ["external", "signed", "ok"],
-  );
-  for (const row of rows.slice(0, 2)) {
-    assert.ok(row.readonlyReason);
-    assert.equal(await commit(ctx, row, "attempt"), "conflict");
-  }
-  assert.equal(ctx.calls, 1);
-});
+test("projection filters and latest unknown edits", () =>
+  withTempSession(async (ctx) => {
+    const sm = ctx.sm;
+    sm.appendMessage(user("compacted"));
+    const id = sm.appendMessage(user("shown"));
+    sm.appendCompaction("summary", id, 9);
+    sm.appendContextEdit(sm.appendMessage(user("removed")), null);
+    sm.appendMessage(user([image]));
+    sm.appendMessage(user([text("a"), text("b")]));
+    sm.appendMessage(reply(thought));
+    sm.appendMessage(reply({ type: "toolCall" }, text("tool")));
+    sm.appendMessage({ ...reply(text("partial")), stopReason: "length" });
+    sm.appendMessage({ role: "toolResult", content: [text("result")] });
+    sm.appendMessage(reply({ ...text("signed"), textSignature: "opaque" }));
+    sm.appendMessage(reply({ ...text("undef-sig"), textSignature: undefined }));
+    sm.appendMessage(reply(thought, text("ok")));
+    assert.equal(await commit(ctx, targets(ctx)[0], "own"), "saved");
+    sm.appendContextEdit(id, { content: "external" });
+    const rows = targets(ctx);
+    assert.deepEqual(
+      rows.map((t) => t.text),
+      ["external", "signed", "undef-sig", "ok"],
+    );
+    assert.equal(rows[2].readonlyReason, undefined);
+    for (const row of rows.slice(0, 2)) {
+      assert.ok(row.readonlyReason);
+      assert.equal(await commit(ctx, row, "attempt"), "conflict");
+    }
+    assert.equal(ctx.navigated.length, 1);
+  }));
 
-test("no-op, validation, conflict before and during commit", async () => {
-  const ctx = host();
-  ctx.sm.appendMessage(user("original"));
-  const [row] = targets(ctx);
-  assert.equal(await commit(ctx, row, "  "), "invalid");
-  assert.equal(await commit(ctx, row, "original"), "same");
-  assert.equal(await commit(ctx, { ...row, revisionId: "other" }, "new"), "conflict");
-  ctx.isIdle = () => false;
-  assert.equal(await commit(ctx, row, "new"), "conflict");
-  ctx.isIdle = () => true;
-  ctx.sm.appendMessage(user("after"));
-  assert.equal(await commit(ctx, row, "new"), "conflict");
-  assert.equal(ctx.calls, 0);
-  const old = ctx.sm;
-  ctx.beforeWrite = () => {
-    ctx.sm = SessionManager.inMemory();
-  };
-  assert.equal(await commit(ctx, targets(ctx)[0], "new"), "conflict");
-  assert.equal(old.getEntries().length, 2);
-  assert.equal(ctx.sm.getEntries().length, 0);
-});
+test("commit guards: validation, no-op, disk conflict, stale ctx, nav fallback, --no-session", () =>
+  withTempSession(async (ctx, dir) => {
+    const u1 = ctx.sm.appendMessage(user("original"));
+    ctx.sm.appendMessage(reply(thought, text("world")));
+    const [row] = targets(ctx);
+    assert.equal(await commit(ctx, row, "  "), "invalid");
+    assert.equal(await commit(ctx, row, "original"), "same");
+    assert.equal(await commit(ctx, { ...row, revisionId: "other" }, "new"), "conflict");
+    ctx.isIdle = () => false;
+    assert.equal(await commit(ctx, row, "new"), "conflict");
+    ctx.isIdle = () => true;
 
-function terminal(ctx) {
+    // Normal save persists source: "message-editor/v1" and navigates from pre-edit leaf to editId.
+    const preLeaf = ctx.sm.getLeafId();
+    assert.equal(await commit(ctx, row, "edited"), "saved");
+    assert.equal(ctx.navigated[0].from, preLeaf);
+    assert.equal(ctx.navigated[0].to, ctx.sm.getLeafId());
+    const persisted = JSON.parse(readFileSync(ctx.sm.getSessionFile(), "utf8").trim().split(/\r?\n/).at(-1));
+    assert.equal(persisted.type, "context_edit");
+    assert.equal(persisted.targetId, u1);
+    assert.equal(persisted.source, source);
+    assert.deepEqual(persisted.replacement, { content: "edited" });
+
+    // CRLF session file on Windows still passes matchesDisk, and label appended by session_before_tree counts as saved.
+    const crlf = readFileSync(ctx.sm.getSessionFile(), "utf8").replace(/\r?\n/g, "\r\n");
+    writeFileSync(ctx.sm.getSessionFile(), crlf, "utf8");
+    ctx.labelNav = "tagged";
+    assert.equal(await commit(ctx, targets(ctx)[0], "edited-crlf"), "saved");
+    ctx.labelNav = undefined;
+
+    // Cancelled or throwing navigateTree restores leafId to persisted edit and returns "reload".
+    ctx.cancelNav = true;
+    assert.equal(await commit(ctx, targets(ctx)[1], "world2"), "reload");
+    assert.equal(targets(ctx)[1].text, "world2");
+    assert.equal(ctx.sm.getLeafId(), ctx.navigated.at(-1).to);
+    ctx.cancelNav = false;
+
+    ctx.throwNav = true;
+    assert.equal(await commit(ctx, targets(ctx)[1], "world3"), "reload");
+    assert.equal(targets(ctx)[1].text, "world3");
+    assert.equal(ctx.sm.getLeafId(), ctx.navigated.at(-1).to);
+    ctx.throwNav = false;
+
+    // External disk write causes conflict without writing.
+    SessionManager.open(ctx.sm.getSessionFile(), dir).appendSessionInfo("external");
+    const staleBytes = readFileSync(ctx.sm.getSessionFile());
+    assert.equal(await commit(ctx, targets(ctx)[0], "blocked"), "conflict");
+    assert.deepEqual(readFileSync(ctx.sm.getSessionFile()), staleBytes);
+
+    // Stale ctx returns conflict.
+    const snapshot = targets(ctx)[0];
+    ctx.stale = true;
+    assert.equal(await commit(ctx, snapshot, "nope"), "conflict");
+    ctx.stale = false;
+
+    // --no-session (in-memory) is read-only.
+    const memCtx = { ...ctx, sessionManager: SessionManager.inMemory() };
+    assert.equal(canSave(memCtx), false);
+  }));
+
+function terminal(ctx, size = { rows: 22, columns: 80 }) {
   let command;
+  const listeners = new Map();
   plugin({
+    on(event, handler) {
+      listeners.set(event, handler);
+    },
     registerCommand(name, options) {
       assert.equal(name, "edit");
       command = options.handler;
@@ -195,7 +228,7 @@ function terminal(ctx) {
     },
     custom(factory, options) {
       assert.ok(options.overlay);
-      const tui = { terminal: { rows: 22, columns: 80 }, requestRender() {} };
+      const tui = { terminal: size, requestRender() {} };
       let done = false,
         value;
       const view = factory(tui, { fg: (_, s) => s }, getKeybindings(), (result) => {
@@ -204,7 +237,7 @@ function terminal(ctx) {
       });
       view.focused = true;
       for (const key of scripts.shift()) {
-        frames.push(view.render(80).join("\n"));
+        frames.push(view.render(size.columns).join("\n"));
         view.handleInput(key);
         if (done) break;
       }
@@ -215,6 +248,9 @@ function terminal(ctx) {
   return {
     frames,
     notices,
+    shutdown(reason = "quit") {
+      listeners.get("session_shutdown")?.({ type: "session_shutdown", reason });
+    },
     async run(...keys) {
       scripts = keys;
       await command("", ctx);
@@ -225,52 +261,200 @@ function terminal(ctx) {
 }
 const esc = "\x1b",
   enter = "\r";
-test("TUI read-only: no editor, controls escaped, no hidden blocks", async () => {
-  const ctx = host();
-  ctx.sm.appendMessage(reply(thought, text("正文\x1b[30m")));
-  delete ctx.messageEditorV1;
+
+test("TUI read-only (--no-session): no editor, controls escaped, no hidden blocks", async () => {
+  const sm = SessionManager.inMemory();
+  sm.appendMessage(user("plain"));
+  sm.appendMessage(reply(thought, text("正文\x1b[30m")));
+  const ctx = {
+    mode: "tui",
+    hasUI: true,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    sessionManager: sm,
+  };
   const ui = terminal(ctx);
-  await ui.run([enter, "R", esc]);
-  assert.match(ui.frames[0], /只读预览/);
-  assert.doesNotMatch(ui.frames.join(""), /private|\x1b/);
-  assert.ok(ui.frames[0].split("\n").every((s) => visibleWidth(s) <= 80));
-  assert.equal(ctx.calls, 0);
-});
-test("TUI edit/cancel, retain failed draft, confirm original and warn on refresh failure", async () => {
-  const ctx = host();
-  ctx.sm.appendMessage(user("base"));
-  const ui = terminal(ctx);
-  await ui.run([enter], ["X", esc]);
-  assert.equal(ctx.calls, 0);
-  ctx.fail = true;
-  await ui.run([enter], ["X", enter]);
-  assert.match(ui.notices.at(-1), /写入失败/);
-  ctx.fail = false;
-  await ui.run(["d"], [enter]);
-  assert.equal(targets(ctx)[0].text, "baseX");
-  await ui.run(["R", esc]);
-  assert.match(ui.frames.at(-1), /首次原文/);
-  assert.equal(ctx.calls, 2);
-  ctx.reload = true;
-  await ui.run(["r", enter]);
-  assert.equal(targets(ctx)[0].text, "base");
-  assert.equal(ctx.calls, 3);
-  assert.equal(ui.notices.at(-1), "已保存，需重新加载");
+  try {
+    // Defaults to the last non-readonly target ("plain"), then arrows down to the control-char reply.
+    await ui.run([enter, "R", "\x1b[B", esc]);
+    assert.match(ui.frames[0], /只读预览/);
+    assert.match(ui.frames[0], /--no-session/);
+    assert.match(ui.frames.at(-1), /含制表符或控制字符/);
+    assert.doesNotMatch(ui.frames.join(""), /private|\x1b/);
+    assert.ok(ui.frames.every((f) => f.split("\n").every((s) => visibleWidth(s) <= 80)));
+  } finally {
+    ui.shutdown();
+  }
 });
 
-test("TUI retains conflicted edit against latest preview, never retries unknown outcomes", async () => {
-  const ctx = host();
-  ctx.sm.appendMessage(user("first"));
-  const ui = terminal(ctx);
-  ctx.beforeWrite = () => ctx.sm.appendMessage(user("tail"));
-  await ui.run([enter], ["!", enter]);
-  assert.match(ui.notices.at(-1), /冲突/);
-  assert.equal(targets(ctx)[0].text, "first");
-  ctx.beforeWrite = () => {
-    throw Error("outcome unavailable");
+test("TUI edit/cancel, retain draft across conflict/unknown, confirm original and warn on reload", () =>
+  withTempSession(async (ctx, dir) => {
+    ctx.sm.appendMessage(user("base"));
+    const ui = terminal(ctx);
+    try {
+      // Cancel does not write.
+      await ui.run([enter], ["X", esc]);
+      assert.equal(ctx.navigated.length, 0);
+
+      // Simulate unknown write failure -> draft retained and reopened via `d`.
+      const origAppend = ctx.sm._appendEntry;
+      ctx.sm._appendEntry = () => {
+        throw Error("disk error");
+      };
+      await ui.run([enter], ["X", enter]);
+      delete ctx.sm._appendEntry;
+      assert.match(ui.notices.at(-1), /结果未知/);
+      assert.equal(targets(ctx)[0].text, "base");
+
+      // Reopen draft via `d` (or `D`) and save cleanly.
+      await ui.run(["D"], [enter]);
+      assert.equal(targets(ctx)[0].text, "baseX");
+      assert.equal(ctx.navigated.length, 1);
+
+      // Preview original via `R` without restoring.
+      await ui.run(["R", esc]);
+      assert.match(ui.frames.at(-1), /首次原文/);
+      assert.equal(ctx.navigated.length, 1);
+
+      // Confirm restore when navigateTree fails -> returns "reload" warning without losing persisted edit.
+      ctx.throwNav = true;
+      await ui.run(["r", enter]);
+      ctx.throwNav = false;
+      assert.equal(targets(ctx)[0].text, "base");
+      assert.equal(ui.notices.at(-1), "已保存，需重新加载");
+
+      // External conflict retains draft against latest preview without mutating disk.
+      SessionManager.open(ctx.sm.getSessionFile(), dir).appendSessionInfo("external");
+      await ui.run([enter], ["!", enter]);
+      assert.match(ui.notices.at(-1), /冲突/);
+
+      // Failed restore must NOT overwrite the retained edit draft.
+      ctx.sm = SessionManager.open(ctx.sm.getSessionFile(), dir);
+      await commit(ctx, targets(ctx)[0], "changed");
+      await ui.run([enter], ["?", enter]); // save "changed?" -> wait, no conflict yet
+      assert.equal(targets(ctx)[0].text, "changed?");
+      // Create a conflict draft "changed?draft"
+      SessionManager.open(ctx.sm.getSessionFile(), dir).appendSessionInfo("ext2");
+      await ui.run([enter], ["draft", enter]);
+      assert.match(ui.notices.at(-1), /冲突/);
+      // Now attempt restore while still conflicted -> draft must remain "changed?draft".
+      await ui.run(["R", enter]);
+      assert.match(ui.notices.at(-1), /冲突/);
+      assert.doesNotMatch(ui.notices.at(-1), /按 d/);
+      // Re-sync session and verify `d` still opens "changed?draft".
+      ctx.sm = SessionManager.open(ctx.sm.getSessionFile(), dir);
+      await ui.run(["d"], [enter]);
+      assert.equal(targets(ctx)[0].text, "changed?draft");
+    } finally {
+      ui.shutdown();
+    }
+  }));
+
+test("TUI editor supports Ctrl+J newline, backslash+Enter, split bracketed paste, and short viewport", () =>
+  withTempSession(async (ctx) => {
+    const emoji = "a".repeat(159) + "😀" + "z";
+    ctx.sm.appendMessage(user(emoji));
+    const ui = terminal(ctx, { rows: 5, columns: 40 });
+    try {
+      // Short terminal never exceeds viewport rows, and snippet does not produce a lone surrogate.
+      await ui.run([esc]);
+      assert.ok(ui.frames[0].split("\n").length <= 5);
+      assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(ui.frames[0]));
+    } finally {
+      ui.shutdown();
+    }
+
+    ctx.sm.appendMessage(user("line1"));
+    const ui2 = terminal(ctx);
+    try {
+      // Ctrl+J (`\n`), `\` + Enter, and split bracketed paste chunks (including lone `\r` and `\x1b`)
+      // must all stay inside the editor until the final Enter submits.
+      await ui2.run(
+        [enter],
+        [
+          "\n",
+          "line2\\",
+          enter,
+          "line3",
+          "\x1b[200~",
+          "P1",
+          "\r",
+          "P2",
+          "\x1b[201~",
+          enter,
+        ],
+      );
+      assert.equal(targets(ctx)[1].text, "line1\nline2\nline3P1\nP2");
+    } finally {
+      ui2.shutdown();
+    }
+  }));
+
+test("display hook isolates non-TUI SessionManagers, resists rearm hijacking, and restores on unload", () => {
+  const originalFn = SessionManager.prototype.buildContextEntries;
+  const sm = SessionManager.inMemory();
+  const u1 = sm.appendMessage(user("raw-user"));
+  const u2 = sm.appendMessage(user("foreign-user"));
+  sm.appendContextEdit(u2, { content: "foreign-replacement" });
+  const tagEdit = (mgr, id, content) => {
+    const origAppend = mgr._appendEntry;
+    mgr._appendEntry = function (entry) {
+      if (entry.type === "context_edit") entry.source = source;
+      return origAppend.call(this, entry);
+    };
+    try {
+      mgr.appendContextEdit(id, { content });
+    } finally {
+      delete mgr._appendEntry;
+    }
   };
-  await ui.run(["\x1b[A", "d"], [enter]);
-  assert.match(ui.frames.at(-1), /first!/);
-  assert.equal(ctx.calls, 2);
-  assert.match(ui.notices.at(-1), /结果未知/);
+  tagEdit(sm, u1, "edited-user");
+
+  // Another SessionManager in the same process (e.g. a non-TUI subagent) with owned edits.
+  const subSm = SessionManager.inMemory();
+  const su1 = subSm.appendMessage(user("sub-raw"));
+  tagEdit(subSm, su1, "sub-edited");
+
+  const tuiCtx = { hasUI: true, mode: "tui", sessionManager: sm };
+  const subCtx = { hasUI: false, mode: "print", sessionManager: subSm };
+  const owner1 = Symbol("owner1");
+  const owner2 = Symbol("owner2");
+  const subOwner = Symbol("sub");
+
+  try {
+    assert.equal(sm.buildContextEntries().find((e) => e.id === u1).message.content, "raw-user");
+
+    // 1. Active TUI session transforms its own SessionManager, but NOT non-TUI subagent SessionManagers.
+    bindDisplayHook(owner1, tuiCtx);
+    const wrappedFn = SessionManager.prototype.buildContextEntries;
+    assert.notEqual(wrappedFn, originalFn);
+    assert.equal(sm.buildContextEntries().find((e) => e.id === u1).message.content, "edited-user");
+    assert.equal(sm.buildContextEntries().find((e) => e.id === u2).message.content, "foreign-user");
+    assert.equal(subSm.buildContextEntries().find((e) => e.id === su1).message.content, "sub-raw");
+    assert.equal(sm.getEntries().find((e) => e.id === u1).message.content, "raw-user");
+
+    // 2. Non-TUI subagent during rearm window (reload/resume) must NOT steal rearm from the incoming TUI session.
+    unbindDisplayHook(owner1, "reload");
+    assert.equal(SessionManager.prototype.buildContextEntries, originalFn);
+    bindDisplayHook(subOwner);
+    bindDisplayHook(subOwner, subCtx);
+    unbindDisplayHook(subOwner, "quit");
+    // Incoming TUI session still re-arms before session_start!
+    bindDisplayHook(owner2);
+    assert.equal(SessionManager.prototype.buildContextEntries, wrappedFn);
+    assert.equal(sm.buildContextEntries().find((e) => e.id === u1).message.content, "edited-user");
+    bindDisplayHook(owner2, tuiCtx);
+    assert.equal(SessionManager.prototype.buildContextEntries, wrappedFn);
+    assert.equal(subSm.buildContextEntries().find((e) => e.id === su1).message.content, "sub-raw");
+
+    // 3. Uninstall + reload restores original prototype method completely.
+    unbindDisplayHook(owner2, "reload");
+    assert.equal(SessionManager.prototype.buildContextEntries, originalFn);
+    assert.equal(sm.buildContextEntries().find((e) => e.id === u1).message.content, "raw-user");
+  } finally {
+    unbindDisplayHook(owner1, "quit");
+    unbindDisplayHook(owner2, "quit");
+    unbindDisplayHook(subOwner, "quit");
+    assert.equal(SessionManager.prototype.buildContextEntries, originalFn);
+  }
 });
