@@ -1,6 +1,5 @@
 import {
   type ExtensionAPI,
-  getAgentDir,
   getMarkdownTheme,
   keyText,
 } from "@earendil-works/pi-coding-agent";
@@ -497,7 +496,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
       onUpdate,
       ctx,
     ) {
-      const settings = await loadPiSmartFetchSettings(ctx.cwd, getAgentDir());
+      const settings = await loadPiSmartFetchSettings(ctx);
       const runtimeDefaults = resolveFetchToolDefaults(settings);
       const verbose =
         (params.verbose as boolean | undefined) ?? settings.verboseByDefault;
@@ -689,7 +688,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const settings = await loadPiSmartFetchSettings(ctx.cwd, getAgentDir());
+      const settings = await loadPiSmartFetchSettings(ctx);
       const runtimeDefaults = resolveFetchToolDefaults(settings);
       const verbose =
         (params.verbose as boolean | undefined) ?? settings.verboseByDefault;

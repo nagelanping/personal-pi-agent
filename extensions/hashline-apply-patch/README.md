@@ -1,6 +1,6 @@
 # Hashline apply_patch
 
-`extensions/hashline-apply-patch/` 是 Pi 1.9.0 多文件本地扩展。GPT 使用 Codex 原生 FREEFORM patch 格式；扩展精确提交文件，并通过当前会话的 hashline `read` 同步锚点。不将补丁转换为 `replace` 请求，因此不受其正文清洗、边界空白保护和长行展示限制。
+`extensions/hashline-apply-patch/` 是经 Pi 1.12.0 验证的多文件本地扩展。GPT 使用 Codex 原生 FREEFORM patch 格式；扩展精确提交文件，并通过当前会话的 hashline `read` 同步锚点。不将补丁转换为 `replace` 请求，因此不受其正文清洗、边界空白保护和长行展示限制。
 
 ## 目录结构
 
@@ -88,7 +88,7 @@ Windows 上，即使源文件和父目录通过访问预检，删除权限或文
 ## 保留的限制
 
 - 仅处理有效 UTF-8 普通文本。
-- Delete/Move 拒绝 symlink 源。
+- Delete/Move 拒绝 symlink 源。若同一补丁先删除或移走文件，再通过指向它的悬空符号链接重建文件，预检会拒绝整个补丁。请直接指定原文件路径。
 - 拒绝解析为同一路径的 Move，及重叠的更新 chunk。
 - 同一补丁若涉及多个 hardlink 别名且向其中一个写入，在预检阶段拒绝。单路径更新沿用 hashline 的原地写入，也会改变该文件的其他 hardlink。
 - 撤销不恢复 symlink/hardlink、所有者、ACL 或扩展属性。
@@ -107,6 +107,7 @@ Windows 上，即使源文件和父目录通过访问预检，删除权限或文
 bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/codex-patch.test.ts
 bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-integration.test.ts
 bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-failure.test.ts
+bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/windows-path.test.ts
 ```
 
 各测试文件分别运行，以隔离模块 mock 和 SQLite 环境。测试默认从用户主目录下的 `.bun/install/global/node_modules` 读取 Pi 宿主依赖；`PI_TEST_HOST_ROOT` 可指定其他 `node_modules` 路径。
@@ -118,6 +119,7 @@ $env:PI_TEST_HOST_ROOT = 'C:\path\to\node_modules'
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/codex-patch.test.ts"
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-integration.test.ts"
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-patch-failure.test.ts"
+bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/windows-path.test.ts"
 ```
 
 Linux 已运行行为、真实 Pi 嵌套工具及故障注入测试。故障注入覆盖了 Move 已写入目标但源文件删除失败的情况，不依赖实际的 Windows ACL 或文件共享设置。Windows 测试跳过 POSIX 权限和需额外权限的 symlink 用例，尚未在 Windows 实机运行。

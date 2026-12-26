@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { join, resolve } from "node:path";
+import { CONFIG_DIR_NAME, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
   FetchToolConfig,
   FingerprintOs,
@@ -196,13 +196,15 @@ async function readSettingsFile(path: string): Promise<unknown> {
 }
 
 export async function loadPiSmartFetchSettings(
-  cwd: string,
+  ctx: Pick<ExtensionContext, "cwd" | "isProjectTrusted">,
   agentDir = getAgentDir(),
 ): Promise<ResolvedPiSmartFetchSettings> {
   const [globalSettings, projectSettings] = await Promise.all([
     readSettingsFile(join(agentDir, "settings.json")),
-    readSettingsFile(join(cwd, ".pi", "settings.json")),
+    ctx.isProjectTrusted?.() ? readSettingsFile(join(ctx.cwd, CONFIG_DIR_NAME, "settings.json")) : undefined,
   ]);
 
-  return resolvePiSmartFetchSettings(globalSettings, projectSettings);
+  const settings = resolvePiSmartFetchSettings(globalSettings, projectSettings);
+  if (settings.tempDir) settings.tempDir = resolve(ctx.cwd, settings.tempDir);
+  return settings;
 }

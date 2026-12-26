@@ -69,7 +69,7 @@ function forbidNetwork(t: TestContext) {
   t.after(() => assert.equal(fetch.mock.callCount(), 0, "unexpected network request"));
 }
 
-test("Pi 1.9 loadExtensions & discoverAndLoadExtensions load agent-smart-fetch cleanly", async (t) => {
+test("Pi loadExtensions & discoverAndLoadExtensions load agent-smart-fetch cleanly", async (t) => {
   const temp = tempDirectory(t);
   const previousDir = process.env.PI_CODING_AGENT_DIR;
 
@@ -466,10 +466,16 @@ test("BOM settings honor project overrides, legacy keys and home paths", async (
   );
   writeFileSync(
     join(projectSettingsDir, "settings.json"),
-    `\uFEFF${JSON.stringify({ smartFetchDefaultMaxChars: 12000, smartFetchDefaultOs: "linux" })}`,
+    `\uFEFF${JSON.stringify({ smartFetchDefaultMaxChars: 12000, smartFetchDefaultOs: "linux", smartFetchTempDir: "缓存 files" })}`,
   );
 
-  const settings = await loadPiSmartFetchSettings(projectDir, agentDir);
+  const ctx = { cwd: projectDir, isProjectTrusted: () => false };
+  const globalOnly = await loadPiSmartFetchSettings(ctx, agentDir);
+  assert.equal(globalOnly.maxChars, 40000);
+  assert.equal(globalOnly.tempDir, join(tmpdir(), "smart-fetch-pi"));
+  ctx.isProjectTrusted = () => true;
+  const settings = await loadPiSmartFetchSettings(ctx, agentDir);
+  assert.equal(settings.tempDir, join(projectDir, "缓存 files"));
   assert.equal(
     resolvePiSmartFetchSettings({}, { smartFetchTempDir: "~\\cache\\downloads" }).tempDir,
     join(homedir(), "cache", "downloads"),

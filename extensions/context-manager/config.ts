@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // ───────────────────────── 用户配置 ─────────────────────────
 // 只影响本地 native 摘要的首次尝试（含 append 降级）；重试沿用会话模型与档位。两项都留空时沿用当前会话的模型与档位，行为不变。
@@ -36,13 +37,20 @@ export const OUTPUT_LIMIT_KEYS = [
 export const MINUTE_MS = 60_000;
 export const TTL_MARGIN_MS = 5 * MINUTE_MS;
 
+// Mirror Pi's getAgentDir without requiring the host package in standalone selftests.
 export function resolveAgentDir(raw = process.env.PI_CODING_AGENT_DIR): string {
-  const trimmed = raw?.trim();
-  if (!trimmed) return join(homedir(), ".pi", "agent");
-  if (trimmed === "~") return homedir();
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\"))
-    return join(homedir(), trimmed.slice(2));
-  return trimmed;
+  if (!raw) return join(homedir(), ".pi", "agent");
+  if (raw === "~") return homedir();
+  const windows = process.platform === "win32";
+  if (raw.startsWith("~/") || (windows && raw.startsWith("~\\")))
+    return join(homedir(), raw.slice(2));
+  if (raw.startsWith("file://")) return fileURLToPath(raw);
+  if (windows && !raw.includes("\\")) {
+    const drive = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(raw);
+    if (drive)
+      return `${drive[1]!.toUpperCase()}:\\${(drive[2] ?? "").replaceAll("/", "\\")}`;
+  }
+  return raw;
 }
 
 /** pi's config dir. `getAgentDir()` resolves it the same way, including `~`; mirroring that

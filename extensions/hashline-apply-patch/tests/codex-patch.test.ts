@@ -1074,3 +1074,13 @@ unixTest("recreating an original does not bypass symlink removal preflight", asy
   await expect(h.patch("*** Delete File: file\n*** Add File: file\n+new\n*** Delete File: alias")).rejects.toThrow("symlink source");
   expect(await h.get("file")).toBe("old\n");
 });
+
+unixTest("a planned deletion cannot leave a later Add writing through a dangling symlink", async () => {
+  const h = await harness();
+  await h.put("file", "old\n");
+  await symlink("file", join(h.cwd, "alias"));
+  await expect(h.patch("*** Delete File: file\n*** Add File: alias\n+new"))
+    .rejects.toThrow("dangling symlink");
+  expect(await h.get("file")).toBe("old\n");
+  expect(await h.get("alias")).toBe("old\n");
+});

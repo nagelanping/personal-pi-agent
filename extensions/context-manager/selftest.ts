@@ -1205,11 +1205,12 @@ export function runSelftest(): void {
 
     // ── cross-platform path & snapshot filename safety ──
     assert(
-      resolveAgentDir("  ") === join(homedir(), ".pi", "agent") &&
-        resolveAgentDir(" ~ ") === homedir() &&
+      resolveAgentDir("") === join(homedir(), ".pi", "agent") &&
+        resolveAgentDir(" ~ ") === " ~ " &&
         resolveAgentDir("~/custom-agent") === join(homedir(), "custom-agent") &&
-        resolveAgentDir("~\\custom-agent") === join(homedir(), "custom-agent"),
-      "resolveAgentDir trims whitespace and expands POSIX/Windows tilde paths",
+        resolveAgentDir("~\\custom-agent") ===
+          (process.platform === "win32" ? join(homedir(), "custom-agent") : "~\\custom-agent"),
+      "resolveAgentDir preserves whitespace and expands platform-specific tilde paths",
     );
     const snapA = snapFile("sess|provider/ModelA");
     const snapB = snapFile("sess|provider/modela");

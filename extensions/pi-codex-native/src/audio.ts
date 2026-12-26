@@ -64,7 +64,6 @@ export function registerAudio(pi: ExtensionAPI) {
 	let generation = 0;
 	let used = 0;
 	async function attach(name: string, cwd: string, question?: string, signal?: AbortSignal) {
-		name = name.replace(/^@/, "");
 		const fromHome = name.startsWith("~/") || name.startsWith(`~${sep}`);
 		const path = fromHome ? resolve(homedir(), `.${name.slice(1)}`) : resolve(cwd, name);
 		const started = generation;
@@ -108,7 +107,7 @@ export function registerAudio(pi: ExtensionAPI) {
 			try {
 				if (!supported(ctx)) throw new Error("Select openai-codex/gpt-6.3-astra first.");
 				if (!ctx.isIdle()) throw new Error("Wait for the current turn to finish.");
-				const match = /^(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:\s+([\s\S]+))?$/.exec(args.trim());
+				const match = /^(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:\s+([\s\S]+))?$/.exec(args.trim().replace(/^@/, ""));
 				if (!match) throw new Error('Usage: /audio "path to file.wav" [question]');
 				const name = match[1] ?? match[2] ?? match[3];
 				pi.sendUserMessage(await attach(name, ctx.cwd, match[4] ?? "Describe this audio."));
@@ -136,6 +135,6 @@ export function registerAudio(pi: ExtensionAPI) {
 	});
 	return async (ctx: ExtensionContext, path: string, signal?: AbortSignal) => {
 		if (!supported(ctx)) throw new Error("This model cannot receive native audio.");
-		return attach(path, ctx.cwd, undefined, signal);
+		return attach(path.replace(/^@/, ""), ctx.cwd, undefined, signal);
 	};
 }

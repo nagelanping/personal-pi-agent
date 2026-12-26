@@ -50,16 +50,17 @@ for (const extension of selected.size ? selected : suites) {
   }
 }
 
-const bunBin = join(bunRoot, "bin", process.platform === "win32" ? "bun.exe" : "bun");
-const bunProgram = existsSync(bunBin) ? bunBin : "bun";
-const bunNeedsShell = process.platform === "win32" && bunProgram === "bun";
+// Keep test paths as separate arguments even when resolving Bun via PATH.
+const bunName = process.platform === "win32" ? "bun.exe" : "bun";
+const bunBin = join(bunRoot, "bin", bunName);
+const bunProgram = existsSync(bunBin) ? bunBin : bunName;
 
-for (const [program, args, shell] of [
-  ...(nodeTests.length ? [[process.execPath, ["--test", ...nodeTests], false]] : []),
-  ...(bunTests.length ? [[bunProgram, ["test", ...bunTests], bunNeedsShell]] : []),
-  ...extraRuns.map(([program, args]) => [program, args, false]),
+for (const [program, args] of [
+  ...(nodeTests.length ? [[process.execPath, ["--test", ...nodeTests]]] : []),
+  ...(bunTests.length ? [[bunProgram, ["test", ...bunTests]]] : []),
+  ...extraRuns,
 ]) {
-  const result = spawnSync(program, args, { stdio: "inherit", cwd: join(root, ".."), shell });
+  const result = spawnSync(program, args, { stdio: "inherit", cwd: join(root, "..") });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exitCode = result.status ?? 1;
 }

@@ -47,6 +47,21 @@ test('audio is scoped to the original prompt, provider and live session', async 
   assert.equal(request(), undefined);
 });
 
+test('audio accepts Pi @ references outside quotes and preserves literal @ inside quotes', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pi-audio-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const prompts = [];
+  let command;
+  registerAudio({on() {}, registerCommand: (_, c) => command = c, sendUserMessage: text => prompts.push(text)});
+  const ctx = {cwd, model:{provider:'openai-codex', id:'gpt-6.3-astra'}, isIdle: () => true,
+    ui: {notify: message => assert.fail(message)}};
+  for (const name of ['录音 a.wav', '@录音 a.wav']) await writeFile(join(cwd, name), 'RIFF0000WAVE');
+  await command.handler('@"录音 a.wav" Listen', ctx);
+  await command.handler('"@录音 a.wav" Listen', ctx);
+  assert.match(prompts[0], /: 录音 a\.wav\]\nListen$/);
+  assert.match(prompts[1], /: @录音 a\.wav\]\nListen$/);
+});
+
 test('rejects mislabeled, empty and cancelled audio before attachment', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'pi-audio-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));

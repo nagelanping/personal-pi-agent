@@ -39,6 +39,14 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
     if (directories.has(pathKey(target)))
       throw new Error(`Patch path is a directory: ${path}`);
     const previous = states.get(pathKey(target));
+    // realpath still sees the original on disk, but after a planned removal
+    // it cannot follow a leaf symlink to the now missing target.
+    if (
+      previous && previous.raw === undefined &&
+      originalModes.get(pathKey(target)) !== undefined &&
+      (await lstat(logicalPath)).isSymbolicLink()
+    )
+      throw new Error(`Patch would use a dangling symlink: ${path}`);
     if (previous && previous.path !== target && previous.info) {
       const actual = await snapshot(target, logicalPath);
       if (

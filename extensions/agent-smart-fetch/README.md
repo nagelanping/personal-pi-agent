@@ -33,7 +33,7 @@ Pi cancellation stops active requests and response streams and removes incomplet
 
 ## Settings (`~/.pi/agent/settings.json` or `.pi/settings.json`)
 
-Project settings override global settings. Legacy `webFetch*` aliases remain supported.
+Pi loads project overrides only for trusted projects. Relative download directories resolve from the session working directory. Legacy `webFetch*` aliases remain supported.
 
 | Setting                               |                     Default | Description                                                         |
 | ------------------------------------- | --------------------------: | ------------------------------------------------------------------- |

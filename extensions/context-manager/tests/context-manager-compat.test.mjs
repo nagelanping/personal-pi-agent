@@ -11,8 +11,27 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostModuleURL } from "./pi-test-host.mjs";
+
+test("snapshot and log paths follow installed Pi's agent directory", async () => {
+  const { getAgentDir } = await import(hostModuleURL("config.js"));
+  const { resolveAgentDir } = await import("../config.ts");
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  try {
+    for (const raw of [
+      "", " ~ ", "~", "~/agent", "~\\agent", " profile ",
+      pathToFileURL(join(tmpdir(), "会话 1#")).href,
+      "/c/profile", "/mnt/d/pi agent", "/cygdrive/e/pi", "//server/share",
+    ]) {
+      process.env.PI_CODING_AGENT_DIR = raw;
+      assert.equal(resolveAgentDir(), getAgentDir(), raw);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  }
+});
 
 test("recall preserves text whitespace and marks omitted images", async () => {
   const { formatRecalledEntry } = await import("../recall.ts");
