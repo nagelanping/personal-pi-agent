@@ -119,6 +119,28 @@ test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers co
     );
     assert.equal(otherWarmDecision, undefined);
 
+    const peers = ["smart_fetch", "smart_batch_fetch", "web_search", "web_fetch", "computer_use_linux_tools"];
+    let active = [...peers, "web__run"];
+    loaded.runtime.getActiveTools = () => [...active];
+    loaded.runtime.setActiveTools = names => { active = names; };
+    loaded.runtime.setModel = async () => true;
+    loaded.runtime.getThinkingLevel = () => "medium";
+    const other = { ...baseCtx, model: { ...baseCtx.model, provider: "deepseek", api: "openai-completions" } };
+    await callHandlers("session_start", { reason: "startup" }, other);
+    assert.deepEqual(active, peers);
+
+    active.push("computer_use_linux_screenshot");
+    const astra = { ...baseCtx, model: { ...baseCtx.model, id: "gpt-6-astra" } };
+    await callHandlers("model_select", { model: astra.model }, astra);
+    await callHandlers("before_agent_start", {}, astra);
+    // change_reasoning wasn't in the selected tool set, even though Astra supports it.
+    assert.deepEqual(active, [...peers, "computer_use_linux_screenshot", "web__run"]);
+    active = [...peers, "change_reasoning"];
+    await callHandlers("model_select", { model: other.model }, other);
+    assert.deepEqual(active, peers);
+    await callHandlers("model_select", { model: astra.model }, astra);
+    assert.deepEqual(active, [...peers, "change_reasoning"]);
+
     await callHandlers("session_shutdown", { reason: "quit" }, baseCtx);
   } finally {
     globalThis.fetch = previousFetch;

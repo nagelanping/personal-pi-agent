@@ -204,6 +204,7 @@ export async function executePatch(
       }
       for (const source of originals.values()) await assertUnchanged(source);
       const finals = new Map(originals);
+      const initialUndo = new Map<string, ReturnType<typeof getUndoEntry>>();
       const mutate = async (
         expected: Snapshot,
         contents: string | undefined,
@@ -221,6 +222,8 @@ export async function executePatch(
           await access(current.path, constants.W_OK);
         const original = originals.get(current.path)!;
         const previousUndo = getUndoEntry(store, current.path);
+        if (original.raw !== undefined && !initialUndo.has(current.path))
+          initialUndo.set(current.path, previousUndo);
         saveUndo(
           store,
           original,
@@ -297,6 +300,13 @@ export async function executePatch(
             `File changed after patch commit: ${current.logicalPath}`,
           );
         finals.set(current.path, final);
+        // One path has one shared undo slot. A later hunk can cancel an
+        // earlier write; only restore the prior slot after verifying the bytes.
+        if (original.raw !== undefined && final.raw === original.raw) {
+          const prior = initialUndo.get(current.path);
+          if (prior) upsertUndo(store, current.path, prior);
+          else deleteUndo(store, current.path);
+        }
       };
       for (const change of changes) {
         const source = {

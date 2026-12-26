@@ -1,6 +1,10 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { buildParentContext } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts";
+import { renderBackgroundLaunch } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/tools/background-spawner.ts";
+import { SUBAGENT_RECORD_ENTRY } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/persisted-record.ts";
+import { toolGroups } from "../groups.ts";
+import { inventory } from "../recovery.ts";
 import { hostModuleURL } from "./pi-test-host.mjs";
 
 const { SessionManager } = await import(
@@ -16,6 +20,38 @@ function fixture() {
     inherit: () => buildParentContext({ sessionManager }),
   };
 }
+
+test("background launch stays protected and pending until its own terminal record", () => {
+  const { add, sessionManager: sm } = fixture();
+  add("delegate");
+  const launch = renderBackgroundLaunch({
+    id: "child", headline: "Agent started in background.",
+    displayName: "Worker", description: "review",
+    detailBase: { displayName: "Worker", description: "review", subagentType: "general-purpose" },
+  });
+  function dispatch(id: string, args: object) {
+    sm.appendMessage({
+      role: "assistant", stopReason: "toolUse", timestamp: 1,
+      content: [{ type: "toolCall", name: "subagent", id, arguments: args }],
+    });
+    sm.appendMessage({
+      ...launch, role: "toolResult", toolName: "subagent", toolCallId: id,
+      isError: false, timestamp: 2,
+    });
+  }
+  dispatch("spawn", {}); // Background mode may come from the agent definition.
+  const groups = toolGroups(sm.getBranch(), sm.buildSessionProjection(), new Set(), new Set());
+  assert.ok(groups[0].items[0].reason);
+  const pending = () => inventory(sm.getBranch()).pending;
+  sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "other", status: "completed" });
+  assert.match(pending().join(), /spawn/);
+  sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "child", status: "completed" });
+  assert.deepEqual(pending(), []);
+  dispatch("again", { resume: "child", run_in_background: true });
+  assert.match(pending().join(), /again/);
+  sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "child", status: "error" });
+  assert.deepEqual(pending(), []);
+});
 
 test("inheritance uses replacements, omissions and the active compaction boundary", () => {
   const { add, inherit, sessionManager } = fixture();

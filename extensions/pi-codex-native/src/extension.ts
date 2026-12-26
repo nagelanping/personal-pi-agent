@@ -13,7 +13,8 @@ import { registerCodexPromptPayloadAdapter } from "./prompt-payload-adapter.ts";
 import { registerOpenAICodexProvider } from "./provider/provider.ts";
 import type { CodexProviderRuntime } from "./provider/runtime.ts";
 import { registerTextVerbosity } from "./provider/text-verbosity.ts";
-import { createWebRunTool } from "./tools/web-run/definition.ts";
+import { createWebRunTool, supportsWebRun } from "./tools/web-run/definition.ts";
+import { modelToolAvailability } from "./tools/model-availability.ts";
 import { registerWebCitations } from "./ui/web-citations.ts";
 import { registerAudio } from "./audio.ts";
 import { Type } from "@earendil-works/pi-ai";
@@ -111,6 +112,9 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", applyModelCompatibility);
 	const diagnostics = createCodexDiagnosticsController(runtime);
 	pi.registerTool(webRunTool);
+	const refreshWebRun = modelToolAvailability(pi, webRunTool.name);
+	pi.on("session_start", (_, ctx) => refreshWebRun(supportsWebRun(ctx.model)));
+	pi.on("model_select", (_, ctx) => refreshWebRun(supportsWebRun(ctx.model)));
 	const contextWindow = registerContextWindow(pi);
 	registerNativeCompaction(pi, {
 		resetTransportAfterCompaction: (sessionId) => runtime.resetTransportAfterCompaction(sessionId),

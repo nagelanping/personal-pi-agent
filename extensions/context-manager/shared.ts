@@ -146,6 +146,14 @@ const UNCERTAIN_ERROR_RE =
 
 export type ToolOutcome = "confirmed" | "failed" | "unresolved";
 
+// pi-subagents can choose background mode from the agent definition, without
+// run_in_background in the call. This receipt confirms launch, not completion.
+export function backgroundAgentId(result: { toolName?: unknown; details?: unknown }): string | undefined {
+  const d = result.details;
+  if (result.toolName === "subagent" && isRecord(d) && d.status === "background" &&
+      typeof d.agentId === "string" && d.agentId) return d.agentId;
+}
+
 export function classifyNestedCallStatus(status: unknown): ToolOutcome {
   if (status === "ok") return "confirmed";
   if (status === "error") return "failed";
@@ -169,6 +177,7 @@ export function classifyToolResult(
   const metas = [details, structured];
 
   // 1. Explicit unresolved flags or statuses always win.
+  if (backgroundAgentId(result)) return "unresolved";
   for (const m of metas) {
     const status = typeof m.status === "string" ? m.status.toLowerCase() : "";
     if (

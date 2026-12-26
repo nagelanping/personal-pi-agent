@@ -9,9 +9,13 @@ export type { WebRunResult, WebRunToolDetails } from "./result.ts";
 
 export const WEB_RUN_TOOL_NAME = "web__run";
 
+export function supportsWebRun(model: ExtensionContext["model"]): boolean {
+	return model?.provider === "openai-codex" && model.api === "openai-codex-responses";
+}
+
 function assertCodexModel(ctx: ExtensionContext): string {
 	const model = ctx.model;
-	if (!model || model.provider !== "openai-codex" || model.api !== "openai-codex-responses") {
+	if (!model || !supportsWebRun(model)) {
 		throw new Error("web__run requires an openai-codex model with the openai-codex-responses API");
 	}
 	if (!model.id.trim()) throw new Error("The openai-codex model has no model id");

@@ -51,6 +51,7 @@ function latch() {
 async function harness(
   configure: ExtensionFactory = () => {},
   paths = extensionPaths,
+  tools = ["read", "replace", "apply_patch", "undo_last_change", "integration_latch"],
 ) {
   const cwd = await realpath(await mkdtemp(join(root, "case-")));
   const events = host.createEventBus();
@@ -124,11 +125,11 @@ async function harness(
     settingsManager: host.SettingsManager.inMemory({
       compaction: { enabled: false },
     }),
-    tools: ["read", "replace", "apply_patch", "integration_latch"],
+    tools,
   });
   sessions.push(session);
   await session.bindExtensions({});
-  session.setActiveToolsByName(["read", "replace", "apply_patch", "undo_last_change", "integration_latch"]);
+  session.setActiveToolsByName(tools);
   const ctx = session.extensionRunner!.createToolContext(parentId, undefined);
   return {
     cwd,
@@ -177,6 +178,53 @@ test("real executeTool outcome contains result; patch anchors remain usable by a
   expect(calls.every((event) => event.parentToolCallId === h.parentId)).toBe(
     true,
   );
+});
+
+test("a read-only SDK allowlist excludes patch and undo after model selection", async () => {
+  const child = await harness(undefined, extensionPaths, ["read"]);
+  await child.session.extensionRunner!.emit({
+    type: "model_select",
+    source: "set",
+    previousModel: child.session.model,
+    model: { ...child.session.model!, provider: "openai", api: "openai-responses", id: "gpt-test" },
+  });
+  expect(child.session.getActiveToolNames()).toEqual(["read"]);
+  expect(child.ctx.tools.map((tool) => tool.name)).toEqual(["read"]);
+});
+
+test("undo restores the active reader's anchors when a child revisits identical bytes", async () => {
+  const parent = await harness();
+  const child = await harness();
+  const path = join(parent.cwd, "shared.txt");
+  const initial = await parent.patch("*** Add File: shared.txt\n+original");
+  const first = /\+([a-z]{5})│original/.exec(initial.content[0]!.text)?.[1];
+  expect(first).toBeDefined();
+  for (const text of ["intermediate", "original"]) {
+    await parent.put("shared.txt", `${text}\n`);
+    expect((await child.ctx.executeTool("read", { path })).isError).toBe(false);
+  }
+  const read = await parent.ctx.executeTool("read", { path });
+  const current = /([a-z]{5})│original/.exec(JSON.stringify(read.result.content))?.[1];
+  expect(current).toBeDefined();
+  expect(current).not.toBe(first);
+  await parent.patch("*** Update File: shared.txt\n@@\n-original\n+changed");
+  const undo = await parent.ctx.executeTool("undo_last_change", { path });
+  expect(undo.isError).toBe(false);
+  expect(JSON.stringify(undo.result.content)).toContain(`+${current}│original`);
+});
+
+test("a child's net-zero patch does not consume the parent's last undo", async () => {
+  const parent = await harness();
+  const child = await harness();
+  const path = join(parent.cwd, "shared.txt");
+  await parent.put("shared.txt", "before\n");
+  await parent.patch("*** Update File: shared.txt\n@@\n-before\n+after");
+  await child.patch(
+    `*** Update File: ${path}\n@@\n-after\n+temporary\n*** Update File: ${path}\n@@\n-temporary\n+after`,
+  );
+  expect(await parent.get("shared.txt")).toBe("after\n");
+  expect((await parent.ctx.executeTool("undo_last_change", { path })).isError).toBe(false);
+  expect(await parent.get("shared.txt")).toBe("before\n");
 });
 
 test("Pi's plain read is rejected before an Add publishes a new file", async () => {

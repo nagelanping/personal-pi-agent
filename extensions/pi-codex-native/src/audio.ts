@@ -4,6 +4,7 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { modelToolAvailability } from "./tools/model-availability.ts";
 
 const formats = new Map(Object.entries({
 	".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
@@ -82,19 +83,9 @@ export function registerAudio(pi: ExtensionAPI) {
 		clips.set(text, url);
 		return text;
 	}
-	let hidden = false;
-	const refresh = (ctx: ExtensionContext) => {
-		const active = pi.getActiveTools();
-		if (!supported(ctx) && active.includes("read_audio")) {
-			hidden = true;
-			pi.setActiveTools(active.filter(name => name !== "read_audio"));
-		} else if (supported(ctx) && hidden) {
-			hidden = false;
-			if (!active.includes("read_audio")) pi.setActiveTools([...active, "read_audio"]);
-		}
-	};
-	pi.on("session_start", (_, ctx) => refresh(ctx));
-	pi.on("model_select", (_, ctx) => refresh(ctx));
+	const refresh = modelToolAvailability(pi, "read_audio");
+	pi.on("session_start", (_, ctx) => refresh(!!supported(ctx)));
+	pi.on("model_select", (_, ctx) => refresh(!!supported(ctx)));
 	pi.on("session_shutdown", () => {
 		generation++;
 		recordings.clear();

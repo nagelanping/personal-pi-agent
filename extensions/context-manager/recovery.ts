@@ -18,6 +18,7 @@ import {
   validateImageBlock,
 } from "./sources.ts";
 import {
+  backgroundAgentId,
   classifyToolResult,
   isNativeCodex,
   isNativeCodexCompaction,
@@ -45,9 +46,15 @@ export function inventory(branch: readonly SessionEntry[]) {
     string,
     { index: number; replacement: Extract<SessionEntry, { type: "context_edit" }>["replacement"] }
   >();
+  const lastAgentOutcome = new Map<string, number>();
   branch.forEach((e, index) => {
     if (e.type === "context_edit")
       lastEdit.set(e.targetId, { index, replacement: e.replacement });
+    if (e.type === "custom" && e.customType === "subagents:record" &&
+        isRecord(e.data) && typeof e.data.id === "string" &&
+        typeof e.data.status === "string" &&
+        ["completed", "error", "aborted", "stopped"].includes(e.data.status))
+      lastAgentOutcome.set(e.data.id, index);
   });
   const unread = new Set<string>();
   const pending = new Map<string, string>();
@@ -99,7 +106,9 @@ export function inventory(branch: readonly SessionEntry[]) {
         callArgs.get(m.toolCallId),
       );
       callArgs.delete(m.toolCallId);
-      if (outcome === "unresolved")
+      // A resume reuses the agent ID; an earlier record cannot settle it.
+      const agentId = backgroundAgentId(m);
+      if (outcome === "unresolved" && !(agentId && (lastAgentOutcome.get(agentId) ?? -1) > i))
         pending.set(
           m.toolCallId,
           `${m.toolName} (${m.toolCallId}, result=${e.id})`,

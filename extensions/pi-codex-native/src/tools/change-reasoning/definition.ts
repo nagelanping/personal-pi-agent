@@ -2,6 +2,7 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getCodexNativeSettings } from "../../settings.ts";
 import { reasoningPresentation } from "./presentation.ts";
+import { modelToolAvailability } from "../model-availability.ts";
 
 type Level = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 const levels: readonly Level[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -42,13 +43,8 @@ export function registerAutoReasoning(pi: ExtensionAPI): void {
 		applied = undefined;
 		if (restore !== undefined) pi.setThinkingLevel(restore);
 	};
-	const refresh = (ctx: ExtensionContext) => {
-		const active = pi.getActiveTools();
-		if (autoReasoningAvailable(ctx)) {
-			if (!active.includes("change_reasoning")) pi.setActiveTools([...active, "change_reasoning"]);
-		} else if (active.includes("change_reasoning"))
-			pi.setActiveTools(active.filter((name) => name !== "change_reasoning"));
-	};
+	const setAvailable = modelToolAvailability(pi, "change_reasoning");
+	const refresh = (ctx: ExtensionContext) => setAvailable(autoReasoningAvailable(ctx));
 	const tool: ToolDefinition<typeof parameters, ReasoningDetails> = {
 		name: "change_reasoning",
 		label: "Change reasoning",
