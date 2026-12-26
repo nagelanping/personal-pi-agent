@@ -60,7 +60,18 @@ for (const [program, args] of [
   ...(bunTests.length ? [[bunProgram, ["test", ...bunTests]]] : []),
   ...extraRuns,
 ]) {
-  const result = spawnSync(program, args, { stdio: "inherit", cwd: join(root, "..") });
+  const options = { stdio: "inherit", cwd: join(root, "..") };
+  let result = spawnSync(program, args, options);
+  // Global npm installs expose bun.cmd on PATH, not bun.exe. Avoid a shell.
+  if (process.platform === "win32" && program === "bun.exe" && result.error?.code === "ENOENT") {
+    for (const dir of process.env.PATH?.split(";") ?? []) {
+      if (!dir || !existsSync(join(dir, "bun.cmd"))) continue;
+      const exe = join(dir, "node_modules", "bun", "bin", "bun.exe");
+      if (!existsSync(exe)) continue;
+      result = spawnSync(exe, args, options);
+      break;
+    }
+  }
   if (result.error) throw result.error;
   if (result.status !== 0) process.exitCode = result.status ?? 1;
 }

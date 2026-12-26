@@ -35,6 +35,8 @@ afterEach(() => {
 });
 afterAll(async () => {
   shutdownHashStore();
+  // Finalize Bun SQLite statements before Windows removes the database.
+  if (process.platform === "win32") Bun.gc(true);
   if (previousDir === undefined) delete process.env.PI_HASHLINE_DIR;
   else process.env.PI_HASHLINE_DIR = previousDir;
   await rm(root, { recursive: true, force: true });

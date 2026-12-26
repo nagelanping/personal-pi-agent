@@ -168,7 +168,13 @@ export async function executePatch(
   const completed: string[] = [];
   const uncertain: string[] = [];
   try {
-    return await withQueues([...originals.keys()].sort(), async () => {
+    // Pi's Windows queue lowercases paths even for distinct NTFS files
+    // (e.g. K and K). Lock each queue once, in queue-key order.
+    const queues = new Map<string, string>();
+    for (const path of originals.keys())
+      queues.set(process.platform === "win32" ? path.toLowerCase() : path, path);
+    const paths = [...queues.keys()].sort().map((key) => queues.get(key)!);
+    return await withQueues(paths, async () => {
       signal?.throwIfAborted();
       if (!hasHashlineRead(ctx.tools)) throw new Error(HASHLINE_READ_REQUIRED);
       const store = await loadHashStore();

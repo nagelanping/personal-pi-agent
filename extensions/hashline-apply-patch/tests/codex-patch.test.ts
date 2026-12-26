@@ -55,6 +55,8 @@ const { shutdownHashStore } =
 
 afterAll(async () => {
   shutdownHashStore();
+  // Finalize Bun SQLite statements before Windows removes the database.
+  if (process.platform === "win32") Bun.gc(true);
   if (previousDir === undefined) delete process.env.PI_HASHLINE_DIR;
   else process.env.PI_HASHLINE_DIR = previousDir;
   await rm(root, { recursive: true, force: true });
@@ -136,6 +138,13 @@ async function harness() {
     ctx.executeTool("undo_last_change", { path }, {});
   return { cwd, ctx, tools, pi, event, put, get, patch, undo };
 }
+
+test("distinct Unicode names keep independent contents in one patch", async () => {
+  const h = await harness();
+  await h.patch("*** Add File: ა.txt\n+one\n*** Add File: Ა.txt\n+two");
+  expect(await h.get("ა.txt")).toBe("one\n");
+  expect(await h.get("Ა.txt")).toBe("two\n");
+});
 
 test("Codex activation and model switching", async () => {
   const h = await harness();
@@ -908,6 +917,8 @@ test("no-change patches preserve the previous SQLite undo across store reopen", 
   await h.patch("*** Update File: sample.txt\n@@\n-before\n+after");
   await h.patch("*** Update File: sample.txt\n@@\n after");
   shutdownHashStore();
+  // Finalize Bun SQLite statements before Windows removes the database.
+  if (process.platform === "win32") Bun.gc(true);
   expect((await h.undo("sample.txt")).isError).toBe(false);
   expect(await h.get("sample.txt")).toBe("before\n");
 });

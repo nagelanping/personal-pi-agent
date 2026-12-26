@@ -10,6 +10,9 @@ const hostRoot = expand(process.env.PI_TEST_HOST_ROOT) || join(bunRoot, "install
 const parentURL = pathToFileURL(join(hostRoot, "_placeholder.js")).href;
 registerHooks({
   resolve(specifier, context, next) {
-    return next(specifier, specifier.startsWith("@earendil-works/") ? { ...context, parentURL } : context);
+    // Let host packages resolve their own dependencies (pnpm keeps them isolated).
+    if (!specifier.startsWith("@earendil-works/") || context.parentURL?.includes("/node_modules/"))
+      return next(specifier, context);
+    return next(specifier, { ...context, parentURL });
   },
 });

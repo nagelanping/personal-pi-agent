@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { win32 } from "node:path";
 import { test } from "node:test";
-import { checkWindowsPath } from "../windows-path.ts";
+import { checkWindowsPath, windowsPathKey } from "../windows-path.ts";
+
+test("Windows virtual paths use single-unit case pairs, not Unicode string folding", () => {
+  assert.equal(windowsPathKey("C:\\À\\ΟΣ.txt"), windowsPathKey("c:\\à\\οσ.TXT"));
+  assert.equal(windowsPathKey("ᾀᾳῃῳ"), windowsPathKey("ᾈᾼῌῼ"));
+  for (const [a, b] of [["ა", "Ა"], ["ɀ", "Ɀ"], ["K", "K"], ["İ", "i\u0307"], ["ẞ", "ß"], ["𐐀", "𐐨"], ["ı", "I"]]) {
+    assert.notEqual(windowsPathKey(a), windowsPathKey(b));
+  }
+});
 
 test("Windows patch paths reject ambiguous names and streams", () => {
   assert.throws(() => checkWindowsPath("//host/share:stream/file"), /Invalid Windows path component/);

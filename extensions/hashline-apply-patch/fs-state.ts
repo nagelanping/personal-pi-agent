@@ -14,6 +14,7 @@ import { basename, dirname, resolve } from "node:path";
 import { TextDecoder } from "node:util";
 import { MAX_BYTES } from "../../npm/node_modules/pi-hashline-edit-pro/src/constants.ts";
 import type { Snapshot } from "./types.ts";
+import { windowsPathKey } from "./windows-path.ts";
 
 export function missing(error: unknown): boolean {
   return (
@@ -24,8 +25,7 @@ export function missing(error: unknown): boolean {
 }
 
 export function pathKey(path: string): string {
-  // shortcut: assumes normal case-insensitive Win32 directories; revisit for per-directory case sensitivity.
-  return process.platform === "win32" ? path.toLowerCase() : path;
+  return process.platform === "win32" ? windowsPathKey(path) : path;
 }
 
 export async function canonical(path: string): Promise<string> {
