@@ -516,7 +516,8 @@ function evidence(
     if (first?.type === "message" && first.message.role === "user") {
       const { id, message } = first;
       const label = `${branch[oldest].id} 早于后续用户消息 ${id}，以用户更正为准。`;
-      const args = JSON.stringify({ sources: [id], view: "timeline" });
+      // An explicit source would bypass message-editor revisions on the anchor.
+      const args = JSON.stringify({ query: id, view: "timeline" });
       let hint = `依赖旧要求前核对，缺失时用 recall_context(${args})`;
       let inline = false;
       if (later.length === 1 && !edits.has(id)) {

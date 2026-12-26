@@ -218,7 +218,9 @@ export function applyChunks(raw: string, path: string, chunks: Chunk[]): string 
       const context = chunk.contexts.at(-1);
       if (context && context[0] === old.length)
         added = added.filter((_, index) => index !== context[1]);
-      else if (added.at(-1) === "") added = added.slice(0, -1);
+      // Only an explicit EOF can pair missing and added blank sentinels.
+      else if (chunk.eof && added.at(-1) === "" && context?.[1] !== added.length - 1)
+        added = added.slice(0, -1);
       at = seek(lines, old, cursor, chunk.eof);
     }
     if (at === undefined)

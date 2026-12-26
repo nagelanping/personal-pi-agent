@@ -343,6 +343,33 @@ test("dropped synopsis pages can be reopened with the suggested arguments", asyn
   assert.match(termsDrafts[0].replacement.content[0].text, /repeat recall_context call c2/);
 });
 
+test("dropped mixed search hits require repeating the call; image copies reopen as images", async () => {
+  const entries = [user("a", "needle"), user("b", "needle " + "padding".repeat(500)), user("i", [image])];
+  for (const args of [{ terms: ["needle"] }, { sources: ["i"], view: "image", retention: "keep" }]) {
+    const page = await host(...entries)(args);
+    assert.equal(page.details.sources.length, 1);
+    const call = { type: "toolCall", id: "c", name: "recall_context", arguments: args };
+    const branch = [...entries,
+      { type: "message", id: "m", message: { role: "assistant", stopReason: "toolUse", content: [call] } },
+      { type: "message", id: "r", message: { role: "toolResult", toolCallId: call.id, toolName: call.name, isError: false, ...page } },
+    ];
+    const contextEntries = branch.map(sourceEntry => ({ sourceEntry, messages: [sourceEntry.message] }));
+    const sessionManager = { getBranch: () => branch, buildSessionProjection: () => ({ entries: contextEntries }) };
+    const drafts = [];
+    retireResults({ sessionManager }, { context: { contextEntries }, toolResultEntryIds: [] }, drafts,
+      { active: [], extended: new Set(), drop: ["r"] }, new Set());
+    const hint = drafts[0].replacement.content[0].text;
+    const run = host(...branch, { ...drafts[0], id: "drop" });
+    if (args.terms) {
+      assert.match(hint, /repeat recall_context call c\b/);
+      assert.match((await run(call.arguments)).content[0].text, /entry=a.*entry=b/s);
+    } else {
+      const retry = JSON.parse(hint.match(/recall_context\((.*)\)/)[1]);
+      assert.deepEqual((await run(retry)).content, page.content);
+    }
+  }
+});
+
 test("recall validates maxHits, session, blank source entryId, and ignores hidden IDs in literal search", async () => {
   const run = host(
     { id: "hidden-id", type: "custom", customType: "other", data: {} },

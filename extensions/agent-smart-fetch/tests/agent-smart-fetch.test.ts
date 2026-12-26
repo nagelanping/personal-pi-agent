@@ -697,6 +697,25 @@ function stalledBody(firstChunk?: Uint8Array) {
   return { body, reading: reading.promise, cancellations };
 }
 
+test("JSON sniffing preserves bracket-prefixed text without weakening explicit JSON parsing", async () => {
+  const url = "https://example.invalid/";
+  const run = async (text: string, mime: string, format?: "json") => {
+    const { createDefuddleFetch } = await loadCore();
+    const fetch = createDefuddleFetch({
+      fetch: async () => Object.defineProperty(new Response(text, { headers: { "content-type": mime } }), "url", { value: url }),
+      getProfiles: () => [],
+    });
+    return fetch({ url, format });
+  };
+  for (const [text, mime] of [["[Home](./)\n# Title", "text/markdown"], ["[INFO] ok", "text/plain"]] as const) {
+    const result = await run(text, mime);
+    if ("error" in result) assert.fail(result.error);
+    assert.equal(result.content, text);
+  }
+  assert.ok("error" in await run("[INFO] ok", "text/plain", "json"));
+  assert.ok("error" in await run("[broken", "application/json"));
+});
+
 test("cancellation stops text body reads after headers", { timeout: 5000 }, async () => {
   const controller = new AbortController();
   const stream = stalledBody(new TextEncoder().encode("unfinished"));

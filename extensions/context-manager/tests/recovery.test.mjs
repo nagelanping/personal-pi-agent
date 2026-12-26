@@ -370,6 +370,22 @@ test("T9: timeline includes unlabeled changes, without injecting later bodies", 
   assert.doesNotMatch(JSON.stringify(await h.request()), /LONG/);
 });
 
+test("recovery timeline starts with the edited wording of the first follow-up", async () => {
+  const h = await host();
+  h.msg("follow", { role: "user", content: "Publish now" });
+  h.add("edit", {
+    type: "context_edit", source: "message-editor/v1", targetId: "follow",
+    replacement: { content: "Read only" },
+  });
+  h.msg("later", { role: "user", content: "Report findings" });
+  h.compact("cut");
+  const tail = convertToLlm(await h.request()).at(-1).content.at(-1).text;
+  const args = JSON.parse(tail.match(/recall_context\((\{.*\})\)/)[1]);
+  const result = (await recall(h, args)).content[0].text;
+  assert.match(result, /Read only.*Report findings/s);
+  assert.doesNotMatch(result, /Publish now/);
+});
+
 test("T9: only one missing unedited text up to 160 code points is quoted inline", async () => {
   const short = "😀".repeat(160);
   for (const [mode, content] of [

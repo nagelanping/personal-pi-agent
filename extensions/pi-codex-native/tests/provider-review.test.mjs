@@ -5,6 +5,23 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { importPi, piRoot } from "./pi-host.mjs";
 
+import { buildCachedWebSocketRequestBody } from "../src/provider/websocket-continuation.ts";
+
+test("pending tool output cannot mask a revised WebSocket request", () => {
+  const user = { role: "user", content: "old" };
+  const call = { type: "function_call", call_id: "call", name: "read" };
+  const output = { type: "function_call_output", call_id: "call", output: "ok" };
+  const cached = { lastRequestBody: { input: [user] }, lastResponseItems: [call], lastResponseId: "prev" };
+  const replay = { ...call, id: "replayed" };
+  const revised = { input: [{ ...user, content: "new" }, replay, output] };
+  assert.deepEqual(buildCachedWebSocketRequestBody(cached, revised), {
+    decision: "input_prefix_mismatch", body: revised,
+  });
+  assert.deepEqual(buildCachedWebSocketRequestBody(cached, { input: [user, replay, output] }), {
+    decision: "delta", body: { previous_response_id: "prev", input: [output] },
+  });
+});
+
 const piPackages = dirname(piRoot);
 const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
 const load = createJiti(import.meta.url, {

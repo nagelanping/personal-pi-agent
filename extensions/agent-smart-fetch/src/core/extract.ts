@@ -1564,8 +1564,10 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
             progress: 1,
             phase: "json_done",
           });
+          return result;
         }
-        return result;
+        // A leading bracket is also common in Markdown links and log lines.
+        if (isJsonContentType(contentType) || !isPlainTextContentType(contentType)) return result;
       }
 
       if (isPlainTextContentType(contentType)) {

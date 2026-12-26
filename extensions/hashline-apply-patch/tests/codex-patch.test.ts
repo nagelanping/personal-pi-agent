@@ -1058,6 +1058,20 @@ unixTest("POSIX parent traversal never collapses a regular file into a directory
   expect(await h.get("file")).toBe("old\n");
 });
 
+test("a missing blank deletion preserves matched context and explicit insertions", async () => {
+  const h = await harness();
+  for (const [before, chunk, after] of [
+    ["a\n  \ntail\n", "-a\n+b\n \n-", "b\n  \ntail\n"],
+    ["a\ntail\n", "-a\n-\n+b\n+", "b\n\ntail\n"],
+  ] as const) {
+    await h.put("file", before);
+    await h.patch(`*** Update File: file\n@@\n${chunk}`);
+    expect(await h.get("file")).toBe(after);
+    await h.undo("file");
+    expect(await h.get("file")).toBe(before);
+  }
+});
+
 test("optional missing blank context before an insertion does not invent a line", async () => {
   const h = await harness();
   await h.put("file", "first\r\nlast");

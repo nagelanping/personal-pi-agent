@@ -6,11 +6,19 @@ import { isRecord, toolText, type Payload } from "./shared.ts";
 
 function recoveryHint(id: string, call: Payload, result: Payload) {
   const { details } = result;
-  if (call.name === "recall_context" &&
-      !(isRecord(details) && details.recallVersion === 1 &&
-        Array.isArray(details.sources) && details.sources.length)) {
-    // Synopsis pages and snippets have no addressable original copy.
+  if (call.name === "recall_context") {
     const args = isRecord(call.arguments) ? call.arguments : {};
+    // Only complete copies get retention. Partial pages can also have sources.
+    if (isRecord(details) && details.recallVersion === 1 &&
+        (details.retention === "once" || details.retention === "keep") &&
+        Array.isArray(details.sources) && details.sources.length) {
+      if (args.view !== "image")
+        return `recall_context(${JSON.stringify({ sources: [id] })})`;
+      // Image view filters out text neighbors, so repeat mixed calls instead.
+      if (Array.isArray(result.content) &&
+          result.content.filter(b => isRecord(b) && b.type === "image").length === details.sources.length)
+        return `recall_context(${JSON.stringify({ sources: [id], view: "image" })})`;
+    }
     if (args.query !== undefined || args.terms !== undefined || args.session !== undefined || args.sources || args.view || args.role || args.tool)
       return `repeat recall_context call ${call.id}`;
     const { name, cursor, limit } = args;

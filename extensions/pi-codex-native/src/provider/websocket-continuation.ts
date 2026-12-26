@@ -109,13 +109,17 @@ function getCachedWebSocketInputDelta(
 	}
 
 	const currentInput = body.input ?? [];
-	const baseline = [...(continuation.lastRequestBody.input ?? []), ...continuation.lastResponseItems];
-	if (currentInput.length < baseline.length) {
+	const history = continuation.lastRequestBody.input ?? [];
+	const baselineLength = history.length + continuation.lastResponseItems.length;
+	if (currentInput.length < baselineLength) {
 		return { decision: "input_shorter_than_baseline" };
 	}
 
-	const prefix = currentInput.slice(0, baseline.length);
-	if (!responseInputsEqual(prefix, baseline)) {
+	// Matching tool IDs can tolerate response replay differences, not edits to the request.
+	if (!responseInputsEqual(currentInput.slice(0, history.length), history)) {
+		return { decision: "input_prefix_mismatch" };
+	}
+	if (!responseInputsEqual(currentInput.slice(history.length, baselineLength), continuation.lastResponseItems)) {
 		const pendingToolOutputDelta = getPendingToolOutputDelta(body, continuation);
 		if (pendingToolOutputDelta) {
 			return { delta: pendingToolOutputDelta, decision: "delta" };
@@ -123,7 +127,7 @@ function getCachedWebSocketInputDelta(
 		return { decision: "input_prefix_mismatch" };
 	}
 
-	return { delta: currentInput.slice(baseline.length), decision: "delta" };
+	return { delta: currentInput.slice(baselineLength), decision: "delta" };
 }
 
 export function buildCachedWebSocketRequestBody(
