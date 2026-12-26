@@ -189,9 +189,9 @@ outputBudget = max(0, floor(min(32768, model.maxTokens, W - B - P - 4096)))
 
 请求先进入候选区，HTTP 200 后成为可回放快照。200 只代表请求被接受，不表示流已成功结束或缓存已建立。识别出的预热和 Pi 摘要请求不参与采集；同键的新请求开始或 `agent_settled` 触发时丢弃未确认的候选。
 
-快照按 `sessionId|provider/modelId` 分键。模型切换、树导航与压缩后不主动清除已接受快照；最终前缀检查拒绝不匹配的分支。候选快照在压缩与折叠提交后清除。
+快照按会话 ID、会话文件路径、提供商、模型 ID、API 和 `baseUrl` 分键。模型切换、树导航、压缩与折叠提交后清除候选快照。已接受的快照仅在采集时的分支末端条目仍属于当前分支、且请求前缀校验通过时回放。无会话文件时仅在内存中使用快照。
 
-默认落盘目录为 `~/.pi/agent/context-manager/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放 `version: 2` 的快照，避免复用可能在 payload 改写前采集的旧数据。超过 32M 字符不写，启动时清理 7 天未更新的文件。
+默认落盘目录为 `~/.pi/agent/context-manager/`，`PI_CODING_AGENT_DIR` 可覆盖 agent 目录。在 `agent_settled` 和 `session_shutdown` 时写入 `{version, leafId, at, model, thinking, payload}`，避免每次请求同步序列化大 payload。仅回放包含分支来源的 `version: 3` 快照。超过 32M 字符不写，启动时清理 7 天未更新的哈希命名快照。
 
 快照不收集请求头，但 payload 仍含对话内容。在 POSIX 上，新建快照目录使用 `0700`，快照以 `0600` 原子替换；已有目录和未重写的快照应使用同样的权限。Windows 由文件系统 ACL 控制访问，扩展不设置或检查 ACL。请将 agent 目录放在受限位置，并确认快照目录和已有快照未向其他普通用户开放。
 
@@ -224,7 +224,7 @@ native 保留两次尝试：
 1. 配置的摘要模型与档位（`config.ts` 顶部常量，`--model` / `--effort` 优先），使用 Pi 默认序列化。
 2. 当前会话模型与档位，将工具结果、bash 输出和工具调用参数中的长值按 UTF-16 代理对安全截断到 500 字符再尝试；用户消息和 assistant 正文不截断。成功时 tag 加 `|trimmed`。
 
-两次都失败则取消压缩。通过 `ctx.modelRegistry.streamSimple` 在请求时解析鉴权，不预先取 OAuth token 转交。扩展从上一条 compaction 的 details 合并本次文件操作，使用 Pi 相同的 `<read-files>` / `<modified-files>` 标签。
+每次生成均检查摘要正文和结束原因，split-turn 的两段分别检查。空白、中断或要求调用工具的响应均视为失败。两次都失败则取消压缩。通过 `ctx.modelRegistry.streamSimple` 在请求时解析鉴权，不预先取 OAuth token 转交。扩展从上一条 compaction 的 details 合并本次文件操作，使用 Pi 相同的 `<read-files>` / `<modified-files>` 标签。
 
 ## 使用与验证
 

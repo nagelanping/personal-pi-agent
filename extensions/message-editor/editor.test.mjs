@@ -396,6 +396,17 @@ test("TUI editor supports Ctrl+J newline, backslash+Enter, split bracketed paste
         ],
       );
       assert.equal(targets(ctx)[1].text, "line1\nline2\nline3P1\nP2");
+      // Existing Markdown and pasted text may themselves document Pi's paste markers.
+      const original = "示例 [paste #1] ";
+      const first = "[paste #2]" + "a".repeat(1001);
+      const second = "行\r\n".repeat(12);
+      ctx.sm.appendMessage(user(original));
+      await ui2.run([enter], [
+        `\x1b[200~${first}\x1b[201~`,
+        `\x1b[200~${second}\x1b[201~`,
+        enter,
+      ]);
+      assert.equal(targets(ctx)[2].text, original + first + second.replaceAll("\r\n", "\n"));
     } finally {
       ui2.shutdown();
     }
@@ -469,3 +480,68 @@ test("display hook isolates non-TUI SessionManagers, resists rearm hijacking, an
     assert.equal(SessionManager.prototype.buildContextEntries, originalFn);
   }
 });
+
+test("commit verifies persisted revision and restores the append hook on failure", () =>
+  withTempSession(async (ctx) => {
+    const { sm } = ctx;
+    const leaf = sm.appendMessage(user("original"));
+    const row = targets(ctx)[0];
+    const bytes = readFileSync(sm.getSessionFile());
+    sm._persist = () => { throw Error("disk full"); };
+    assert.equal(await commit(ctx, row, "failed"), "unknown");
+    assert.equal(sm.getLeafId(), leaf);
+    assert.equal(Object.hasOwn(sm, "_appendEntry"), false);
+    sm._persist = () => {};
+    assert.equal(await commit(ctx, row, "not persisted"), "unknown");
+    assert.equal(ctx.navigated.length, 0);
+    assert.deepEqual(readFileSync(sm.getSessionFile()), bytes);
+    assert.equal(await commit(ctx, targets(ctx)[0], "retry"), "conflict");
+  }));
+
+test("navigation fallback never counts as synchronization or acts on a replaced session", () =>
+  withTempSession(async (ctx) => {
+    const { sm } = ctx;
+    sm.appendMessage(user("base"));
+    ctx.navigateTree = async () => ({ cancelled: false });
+    assert.equal(await commit(ctx, targets(ctx)[0], "first"), "reload");
+    const first = sm.getLeafId();
+    assert.equal(targets(ctx)[0].text, "first");
+    ctx.navigateTree = async () => {
+      ctx.stale = true;
+      throw Error("runtime replaced");
+    };
+    assert.equal(await commit(ctx, targets(ctx)[0], "second"), "reload");
+    assert.equal(sm.getLeafId(), first);
+    assert.equal(sm.getEntries().at(-1).replacement.content, "second");
+  }));
+
+test("display ownership ends per manager and resume only covers its destination", () =>
+  withTempSession(async (ctx, dir) => {
+    const { sm } = ctx;
+    sm.appendMessage(user("raw"));
+    assert.equal(await commit(ctx, targets(ctx)[0], "edited"), "saved");
+    const other = SessionManager.open(sm.getSessionFile(), dir);
+    const content = (manager) => manager.buildContextEntries()[0].message.content;
+    const a = Symbol(), b = Symbol();
+    const original = SessionManager.prototype.buildContextEntries;
+    try {
+      bindDisplayHook(a, ctx);
+      bindDisplayHook(b, { ...ctx, sessionManager: other });
+      unbindDisplayHook(a, "quit");
+      assert.equal(content(sm), "raw");
+      assert.equal(content(other), "edited");
+      unbindDisplayHook(b, "reload");
+      bindDisplayHook(a);
+      assert.equal(content(sm), "raw");
+      assert.equal(content(other), "edited");
+      bindDisplayHook(a, ctx);
+      unbindDisplayHook(a, "resume", "different.jsonl");
+      bindDisplayHook(b);
+      assert.equal(content(sm), "raw");
+      assert.equal(content(other), "raw");
+    } finally {
+      unbindDisplayHook(a);
+      unbindDisplayHook(b);
+      assert.equal(SessionManager.prototype.buildContextEntries, original);
+    }
+  }));

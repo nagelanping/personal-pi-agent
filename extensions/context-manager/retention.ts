@@ -31,7 +31,7 @@ export function expireDraft(items: Claim[]): SessionBoundaryDraft {
     randomUUID(),
     items
       .filter((c) => c.action === "once" && c.owner === "agent")
-      .map(({ id, opId }) => ({ action: "expire", id, opId })),
+      .map(({ id, opId, scope, taskId }) => ({ action: "expire", id, opId, scope, taskId })),
   );
 }
 
@@ -67,7 +67,11 @@ function replay(entries: readonly (SessionEntry | SessionBoundaryDraft)[]) {
       const { id, owner, scope, taskId, action } = item;
       if (action === "expire") {
         for (const [k, c] of active)
-          if (c.owner === "agent" && c.action === "once" && c.id === id && c.opId === item.opId)
+          if (
+            c.owner === "agent" && c.action === "once" && c.id === id && c.opId === item.opId &&
+            // Legacy expiry records covered all leases for this ID and operation.
+            (scope === undefined ? taskId === undefined : c.scope === scope && c.taskId === taskId)
+          )
             active.delete(k);
         continue;
       }

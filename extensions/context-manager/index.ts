@@ -106,6 +106,17 @@ export {
 
 // ───────────────────────────── Extension ─────────────────────────────
 
+function snapshotKey({ sessionManager: sm, model }: ExtensionContext) {
+  return JSON.stringify([
+    sm.getSessionId(),
+    sm.getSessionFile(),
+    model?.provider,
+    model?.id,
+    model?.api,
+    model?.baseUrl,
+  ]);
+}
+
 export default function contextManager(pi: ExtensionAPI): void {
   registerSubagentPatchCheck(pi);
   const snaps = new Map<string, Snapshot>();
@@ -174,8 +185,9 @@ export default function contextManager(pi: ExtensionAPI): void {
       );
   });
 
-  // Branch and model switches need no cleanup: snapshots are keyed by model, and `replay`
-  // rejects any body that is not a prefix, so a stale snapshot can only degrade.
+  pi.on("session_tree", () => candidates.clear());
+  pi.on("model_select", () => candidates.clear());
+
   pi.on("session_shutdown", () => {
     flush();
     pending = undefined;
@@ -223,10 +235,12 @@ export default function contextManager(pi: ExtensionAPI): void {
 
   pi.on("before_provider_request", (e, ctx) => {
     if (!replayEnabled) return;
-    const key = `${ctx.sessionManager.getSessionId()}|${modelKey(ctx.model)}`;
+    const key = snapshotKey(ctx);
+    const leafId = ctx.sessionManager.getLeafId();
     // An ignored request can still have a response. Do not confirm a previous candidate.
     candidates.delete(key);
     if (
+      !leafId ||
       !isRecord(e.payload) ||
       !bodyKey(e.payload) ||
       isAuxiliaryRequest(e.payload)
@@ -235,6 +249,7 @@ export default function contextManager(pi: ExtensionAPI): void {
     // Saved by reference, and this handler must run after every other payload handler
     // (pi-cache-optimizer returns a copy instead of mutating), or the replay diverges.
     const snap: Snapshot = {
+      leafId,
       payload: e.payload,
       at: Date.now(),
       model: modelKey(ctx.model),
@@ -246,12 +261,13 @@ export default function contextManager(pi: ExtensionAPI): void {
   // A 200 makes this a replay candidate, not proof of a cache write or successful stream.
   // Rejected requests must not replace the last accepted prefix.
   pi.on("after_provider_response", (e, ctx) => {
-    const key = `${ctx.sessionManager.getSessionId()}|${modelKey(ctx.model)}`;
+    if (!replayEnabled) return;
+    const key = snapshotKey(ctx);
     const snap = candidates.get(key);
     candidates.delete(key);
     if (e.status !== 200 || !snap) return;
     snaps.set(key, snap);
-    dirty.add(key);
+    if (ctx.sessionManager.getSessionFile()) dirty.add(key);
   });
 
   pi.on("session_before_compact", async (event, ctx) => {
@@ -365,10 +381,18 @@ export default function contextManager(pi: ExtensionAPI): void {
       )
         finalEffort = undefined;
       const differs = modelKey(target) !== modelKey(cur);
-      const snapKey = `${ctx.sessionManager.getSessionId()}|${modelKey(cur)}`;
-      const snap = replayEnabled
-        ? (snaps.get(snapKey) ?? loadSnap(snapKey))
-        : undefined;
+      let snap: Snapshot | undefined;
+      if (replayEnabled) {
+        const key = snapshotKey(ctx);
+        const saved =
+          snaps.get(key) ??
+          (ctx.sessionManager.getSessionFile()
+            ? loadSnap(key, modelKey(cur))
+            : undefined);
+        // Matching body text alone cannot establish ownership of system/tool data.
+        if (saved && event.branchEntries.some((e) => e.id === saved.leafId))
+          snap = saved;
+      }
       const ttl = ttlMs(cur);
       stat.limit =
         ttl === undefined

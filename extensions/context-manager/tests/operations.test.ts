@@ -55,6 +55,16 @@ const state = (branch: SessionEntry[]) =>
   operationState(branch, project(branch));
 const plan = () => makeOperation(raw, project(raw), "p", "preview", edits);
 const applied = () => append(raw, plan(), ...edits.map(write));
+test("interrupted previews cannot claim a later matching edit across another record", () => {
+  for (const barrier of [
+    { type: "custom", customType: "unrelated" },
+    { ...write(edits[0]), targetId: "other" },
+  ]) {
+    const s = state(append(raw, plan(), write(edits[0]), barrier, write(edits[1])));
+    expect(s.owned.size).toBe(0);
+    expect(s.recent[0].status).toBe("partial");
+  }
+});
 test("T5: branch replay after each durable prefix; no body in metadata", () => {
   const branch = applied();
   expect(JSON.stringify(plan())).not.toMatch(/secret|previewa/);

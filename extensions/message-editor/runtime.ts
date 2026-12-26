@@ -1,38 +1,33 @@
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
-import type { ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionCommandContext,
+  ExtensionContext,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { replace, source, targets, unchanged, unsupported, type Target } from "./model.ts";
 
 export type SaveResult = "saved" | "reload" | "conflict" | "unknown" | "invalid" | "same";
 
-interface RuntimeSM {
-  getSessionId(): string;
-  getSessionFile(): string | undefined;
-  getLeafId(): string | null;
-  getEntry?(id: string): SessionEntry | undefined;
-  getHeader(): unknown;
-  getEntries(): SessionEntry[];
-  buildContextEntries(): SessionEntry[];
-  buildSessionProjection(): ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>;
+type RuntimeSM = ExtensionContext["sessionManager"] & {
   appendContextEdit(targetId: string, replacement: { content: Target["content"] } | null): string;
   _appendEntry(entry: Record<string, unknown>): void;
   branch(branchFromId: string): void;
-}
+};
 
 interface HookSlot {
   proto: { buildContextEntries(this: RuntimeSM): SessionEntry[] };
   original(this: RuntimeSM): SessionEntry[];
   wrapper(this: RuntimeSM): SessionEntry[];
-  owners: Set<symbol>;
+  owners: Map<symbol, RuntimeSM>;
   pendingOwners: Set<symbol>;
-  managers: WeakSet<RuntimeSM>;
-  rearm: boolean;
+  rearm?: WeakRef<RuntimeSM> | string;
   inHook: boolean;
   transform: (sm: RuntimeSM, entries: SessionEntry[]) => SessionEntry[];
 }
 
-const HOOK_KEY = Symbol.for("pi.message-editor.display-hook.v1");
+const HOOK_KEY = Symbol.for("pi.message-editor.display-hook.v2");
 const REARM_REASONS = new Set(["reload", "resume", "new", "fork"]);
 const store = globalThis as unknown as Record<PropertyKey, HookSlot | undefined>;
 
@@ -69,7 +64,8 @@ function displayEntries(sm: RuntimeSM, entries: SessionEntry[]): SessionEntry[] 
 function syncPrototype(slot: HookSlot) {
   const active = slot.owners.size > 0 || (slot.rearm && slot.pendingOwners.size > 0);
   if (active) {
-    if (slot.proto.buildContextEntries !== slot.wrapper) slot.proto.buildContextEntries = slot.wrapper;
+    // Another plugin may have wrapped us. Never overwrite its delegate.
+    if (slot.proto.buildContextEntries === slot.original) slot.proto.buildContextEntries = slot.wrapper;
   } else if (slot.proto.buildContextEntries === slot.wrapper) {
     slot.proto.buildContextEntries = slot.original;
   }
@@ -91,42 +87,45 @@ export function bindDisplayHook(
   if (!ctx.hasUI || ctx.mode !== "tui") {
     if (!slot) return;
     slot.pendingOwners.delete(owner);
-    if (slot.owners.delete(owner) && slot.owners.size === 0) slot.rearm = false;
+    slot.owners.delete(owner);
     syncPrototype(slot);
     return;
   }
-  const sm = ctx.sessionManager as unknown as RuntimeSM;
+  const sm = ctx.sessionManager as RuntimeSM;
   const proto = sm ? (Object.getPrototypeOf(sm) as HookSlot["proto"] | null) : null;
   if (!proto || proto === Object.prototype || typeof proto.buildContextEntries !== "function") return;
   if (slot && slot.proto === proto) {
-    slot.rearm = false;
+    slot.rearm = undefined;
     slot.pendingOwners.clear();
     slot.transform = displayEntries;
-    slot.owners.add(owner);
-    slot.managers.add(sm);
+    slot.owners.set(owner, sm);
     syncPrototype(slot);
     return;
   }
-  if (slot && slot.owners.size === 0 && slot.proto.buildContextEntries === slot.wrapper) {
+  // A second host class cannot share this prototype. Keep the active delegate unloadable.
+  if (slot?.owners.size) return;
+  if (slot && slot.proto.buildContextEntries === slot.wrapper) {
     slot.proto.buildContextEntries = slot.original;
   }
   const original = proto.buildContextEntries;
   const next: HookSlot = {
     proto,
     original,
-    owners: new Set([owner]),
+    owners: new Map([[owner, sm]]),
     pendingOwners: new Set(),
-    managers: new WeakSet([sm]),
-    rearm: false,
     inHook: false,
     transform: displayEntries,
     wrapper(this: RuntimeSM) {
       const raw = next.original.call(this);
       if (next.inHook) return raw;
-      const allowed =
-        (next.owners.size > 0 && next.managers.has(this)) ||
-        (next.rearm && next.pendingOwners.size > 0);
-      if (!allowed) return raw;
+      if (![...next.owners.values()].includes(this)) {
+        // Before session_start, only the outgoing runtime knows the destination.
+        if (!next.rearm || !next.pendingOwners.size) return raw;
+        if (
+          typeof next.rearm === "string" ? this.getSessionFile() !== next.rearm : next.rearm.deref() !== this
+        )
+          return raw;
+      }
       next.inHook = true;
       try {
         return next.transform(this, raw);
@@ -139,12 +138,19 @@ export function bindDisplayHook(
   syncPrototype(next);
 }
 
-export function unbindDisplayHook(owner: symbol, reason?: string) {
+export function unbindDisplayHook(owner: symbol, reason?: string, targetSessionFile?: string) {
   const slot = store[HOOK_KEY];
   if (!slot) return;
   slot.pendingOwners.delete(owner);
-  if (slot.owners.delete(owner) && slot.owners.size === 0) {
-    slot.rearm = Boolean(reason && REARM_REASONS.has(reason));
+  const sm = slot.owners.get(owner);
+  if (sm) {
+    slot.owners.delete(owner);
+    slot.rearm =
+      reason === "reload"
+        ? new WeakRef(sm)
+        : reason && REARM_REASONS.has(reason)
+          ? targetSessionFile
+          : undefined;
   }
   syncPrototype(slot);
 }
@@ -165,13 +171,13 @@ function syncedToEdit(sm: RuntimeSM, editId: string): boolean {
   const leafId = sm.getLeafId();
   if (leafId === editId) return true;
   if (!leafId) return false;
-  const leaf = sm.getEntry?.(leafId);
+  const leaf = sm.getEntry(leafId);
   return Boolean(leaf && leaf.type === "label" && leaf.parentId === editId);
 }
 
 export function canSave(ctx: ExtensionCommandContext): boolean {
   try {
-    const sm = ctx.sessionManager as unknown as RuntimeSM;
+    const sm = ctx.sessionManager as RuntimeSM;
     return (
       ctx.hasUI &&
       ctx.mode === "tui" &&
@@ -202,7 +208,7 @@ export async function commit(
   let replacement: { content: Target["content"] };
   try {
     if (!canSave(ctx) || !unchanged(ctx, expected)) return "conflict";
-    sm = ctx.sessionManager as unknown as RuntimeSM;
+    sm = ctx.sessionManager as RuntimeSM;
     const leaf = sm.getLeafId();
     if (!leaf || !matchesDisk(sm)) return "conflict";
     oldLeafId = leaf;
@@ -215,35 +221,57 @@ export async function commit(
   try {
     const orig = sm._appendEntry;
     const hadOwn = Object.prototype.hasOwnProperty.call(sm, "_appendEntry");
-    let tagged = false;
+    let taggedId: unknown;
     sm._appendEntry = function (this: RuntimeSM, entry: Record<string, unknown>) {
-      if (!tagged && entry?.type === "context_edit" && entry.targetId === expected.targetId) {
-        tagged = true;
+      if (
+        this === sm &&
+        entry?.type === "context_edit" &&
+        entry.targetId === expected.targetId &&
+        entry.parentId === oldLeafId &&
+        entry.replacement === replacement
+      ) {
+        taggedId = entry.id;
         entry.source = source;
       }
       return orig.call(this, entry);
     };
     try {
       editId = sm.appendContextEdit(expected.targetId, replacement);
-      if (!tagged) throw Error("context_edit was not tagged");
+      if (!editId || taggedId !== editId || sm.getLeafId() !== editId) return "unknown";
     } finally {
       if (hadOwn) sm._appendEntry = orig;
       else delete (sm as Partial<RuntimeSM>)._appendEntry;
     }
+    const edit = sm.getEntries().at(-1);
+    if (
+      edit?.type !== "context_edit" ||
+      edit.id !== editId ||
+      !("source" in edit) ||
+      edit.source !== source ||
+      !matchesDisk(sm)
+    )
+      return "unknown";
   } catch {
     return "unknown";
   }
 
   // Sync AgentSession finalized context and InteractiveMode chat via native tree navigation.
   try {
-    sm.branch(oldLeafId);
-    let nav: { cancelled: boolean } | undefined;
     try {
-      nav = await ctx.navigateTree(editId);
+      sm.branch(oldLeafId);
+      const nav = await ctx.navigateTree(editId);
+      if (ctx.sessionManager !== sm || nav?.cancelled !== false || !syncedToEdit(sm, editId)) return "reload";
+      return sm.getEntries().at(-1)?.id === sm.getLeafId() ? "saved" : "reload";
     } finally {
-      if (sm.getLeafId() === oldLeafId) sm.branch(editId);
+      // A fallback branch repairs the manager only, never the agent or chat.
+      if (
+        ctx.sessionManager === sm &&
+        sm.getSessionId() === expected.sessionId &&
+        sm.getSessionFile() === expected.sessionFile &&
+        sm.getLeafId() === oldLeafId
+      )
+        sm.branch(editId);
     }
-    return nav?.cancelled || !syncedToEdit(sm, editId) ? "reload" : "saved";
   } catch {
     return "reload";
   }

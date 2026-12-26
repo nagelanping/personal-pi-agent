@@ -51,6 +51,7 @@ export function inventory(branch: readonly SessionEntry[]) {
   });
   const unread = new Set<string>();
   const pending = new Map<string, string>();
+  const supersededPending: string[] = [];
   const callArgs = new Map<string, Record<string, unknown>>();
   const effectiveBranch: SessionEntry[] = [];
   const selected: string[] = [];
@@ -83,7 +84,12 @@ export function inventory(branch: readonly SessionEntry[]) {
       if (Array.isArray(m.content))
         for (const b of m.content)
           if (b.type === "toolCall") {
+            // Providers can reuse a call ID. A result for this new invocation
+            // cannot prove the outcome of the earlier one.
+            const prior = pending.get(b.id);
+            if (prior) supersededPending.push(prior);
             pending.set(b.id, `${b.name} (${b.id}, entry=${e.id})`);
+            callArgs.delete(b.id);
             if (isRecord(b.arguments)) callArgs.set(b.id, b.arguments);
           }
     }
@@ -190,7 +196,7 @@ export function inventory(branch: readonly SessionEntry[]) {
     version: 1,
     protections,
     unread: [...unread],
-    pending: [...pending.values()],
+    pending: [...supersededPending, ...pending.values()],
     lessons: [...lessons],
     recall,
     synopses: folds.map((f) => f.name),
@@ -625,6 +631,11 @@ export function preflightCapacity(
 
 export function registerRecovery(pi: ExtensionAPI) {
   let lastWarning = "";
+  const resetWarning = () => {
+    lastWarning = "";
+  };
+  pi.on("session_tree", resetWarning);
+  pi.on("session_start", resetWarning);
   pi.on("context_with_system", ({ messages }, ctx) => {
     const plan = localRecovery(ctx, messages);
     if (!plan) {

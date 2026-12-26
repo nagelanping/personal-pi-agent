@@ -627,8 +627,8 @@ export async function nativeCompact(
           m: CompactStreamFnArg<0>,
           c: CompactStreamFnArg<1>,
           o: CompactStreamFnArg<2>,
-        ) =>
-          ctx.modelRegistry.streamSimple(m, c, {
+        ) => {
+          const stream = ctx.modelRegistry.streamSimple(m, c, {
             ...o,
             maxTokens: Math.min(
               SUMMARY_OUTPUT_TOKENS,
@@ -640,7 +640,20 @@ export async function nativeCompact(
                 (await o?.onPayload?.(payload, model)) ?? payload,
                 Math.min(SUMMARY_OUTPUT_TOKENS, m.maxTokens),
               ),
-          }),
+          });
+          // Check each result before split-turn
+          // headings or appended file lists can mask an empty response.
+          const result = stream.result.bind(stream);
+          stream.result = async () => {
+            const msg = await result();
+            if (msg.stopReason === "aborted" || msg.stopReason === "toolUse")
+              throw new Error(`Incomplete summary: ${msg.stopReason}`);
+            if (msg.stopReason === "stop" && !messageText(msg).trim())
+              throw new Error("Empty summary");
+            return msg;
+          };
+          return stream;
+        },
         undefined,
         undefined,
         undefined,

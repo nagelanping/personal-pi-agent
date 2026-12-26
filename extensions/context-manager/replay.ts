@@ -63,8 +63,8 @@ export function log(fields: Record<string, unknown>): void {
   }
 }
 
-// Older snapshots may contain the payload from before other extensions rewrote it.
-const SNAPSHOT_VERSION = 2;
+// Earlier snapshots lack branch provenance.
+const SNAPSHOT_VERSION = 3;
 
 /**
  * Fixed-length hash filename avoids Windows MAX_PATH overflows, reserved device names
@@ -75,9 +75,6 @@ export const snapFile = (key: string): string =>
     SNAP_DIR,
     `snap-${createHash("sha256").update(key).digest("hex").slice(0, 32)}.json`,
   );
-
-const legacySnapFile = (key: string): string =>
-  join(SNAP_DIR, `${key.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
 
 const WINDOWS_REPLACE_CODES = new Set(["EPERM", "EACCES", "EBUSY", "EEXIST"]);
 
@@ -107,6 +104,7 @@ export function persist(key: string, snap: Snapshot): void {
   try {
     const body = JSON.stringify({
       version: SNAPSHOT_VERSION,
+      leafId: snap.leafId,
       at: snap.at,
       model: snap.model,
       thinking: snap.thinking,
@@ -131,21 +129,21 @@ export function persist(key: string, snap: Snapshot): void {
   }
 }
 
-function readSnapFile(file: string, key: string): Snapshot | undefined {
+export function loadSnap(key: string, model: string): Snapshot | undefined {
   try {
-    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<Snapshot> & {
+    const raw = JSON.parse(readFileSync(snapFile(key), "utf8")) as Partial<Snapshot> & {
       version?: number;
     };
     if (
       raw.version !== SNAPSHOT_VERSION ||
+      raw.model !== model ||
+      typeof raw.leafId !== "string" ||
       !isRecord(raw.payload) ||
       typeof raw.at !== "number"
     )
       return undefined;
-    const model = String(raw.model ?? "");
-    // Refuse a snapshot that belongs to a different model instead of replaying it.
-    if (model !== key.slice(key.indexOf("|") + 1)) return undefined;
     return {
+      leafId: raw.leafId,
       payload: raw.payload,
       at: raw.at,
       model,
@@ -156,10 +154,6 @@ function readSnapFile(file: string, key: string): Snapshot | undefined {
     // the caller falls back to native compaction.
     return undefined;
   }
-}
-
-export function loadSnap(key: string): Snapshot | undefined {
-  return readSnapFile(snapFile(key), key) ?? readSnapFile(legacySnapFile(key), key);
 }
 
 const STAGING_KEEP_MS = 3600_000;

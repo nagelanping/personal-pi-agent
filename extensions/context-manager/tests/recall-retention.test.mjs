@@ -37,6 +37,55 @@ function host(...entries) {
     });
 }
 
+const revision = (id, targetId, content) => ({
+  id, type: "context_edit", targetId, replacement: { content }, source: "message-editor/v1",
+});
+
+test("editor revisions survive compaction in search and timelines without claiming raw coordinates", async () => {
+  const run = host(
+    user("start", "request"), user("u", [image, text("obsolete")]),
+    { id: "a", type: "message", message: { role: "assistant", stopReason: "stop", content: [text("wrong")] } },
+    revision("r1", "u", [image, text("intermediate")]),
+    revision("r2", "u", [image, text("corrected")]),
+    revision("r3", "a", [text("amended")]),
+    { id: "cut", type: "compaction", firstKeptEntryId: "cut", summary: "summary", tokensBefore: 1 },
+  );
+  for (const args of [{ query: "corrected" }, { query: "u" }, { role: "user", reverse: true },
+    { sources: ["start"], view: "timeline" }]) {
+    const result = await run(args);
+    assert.match(result.content[0].text, /revision=r2[\s\S]*corrected/);
+    assert.doesNotMatch(result.content[0].text, /obsolete|intermediate/);
+    assert.ok(!result.details.sources.some(s => s.entryId === "u"));
+    assert.equal(result.details.retention, undefined);
+  }
+  assert.match((await run({ query: "amended" })).content[0].text, /revision=r3[\s\S]*amended/);
+  assert.match((await run({ query: "obsolete" })).content[0].text, /No matching/);
+  const original = await run({ sources: [{ entryId: "u", block: 1 }] });
+  assert.match(original.content[0].text, /original.*revision=r2[\s\S]*obsolete/);
+  assert.equal(original.details.retention, "once");
+  assert.deepEqual((await run({ sources: ["u"], view: "image" })).content[1], image);
+});
+
+test("explicit originals stay addressable; restores, omissions and folds do not resurrect an old revision", async () => {
+  const entries = [user("u", "initial"), revision("r", "u", "edited")];
+  const original = await host(...entries)({ query: "u", view: "original" });
+  assert.match(original.content[0].text, /original; later message-editor revision=r[\s\S]*initial/);
+  const copy = { id: "copy", type: "message", message: {
+    role: "toolResult", toolName: "recall_context", toolCallId: "c", isError: false, ...original,
+  } };
+  assert.match((await host(...entries, copy)({ query: "copy" })).content[0].text, /initial/);
+  for (const last of [
+    revision("restore", "u", "initial"),
+    { type: "context_edit", id: "omit", targetId: "u", replacement: null },
+    { type: "context_edit", id: "fold", targetId: "u", replacement: { content: "[Folded context: synopsis/x]" } },
+  ]) {
+    const result = await host(...entries, last)({ query: "u" });
+    assert.match(result.content[0].text, /initial/);
+    assert.doesNotMatch(result.content[0].text, /edited|revision=|Folded/);
+    assert.equal(result.details.retention, "once");
+  }
+});
+
 test("T6: only complete original and image copies opt into retention", async () => {
   const run = host(
     user("a", "hello"),
@@ -115,7 +164,8 @@ test("T8: handoff is read-only and revisions start after the suspension record",
     user("a", "old request"),
     user("b", "before suspension"),
     { id: "s", type: "custom", customType: "context-manager.fold", data },
-    user("c", "changed target"),
+    user("c", "superseded"),
+    revision("rev", "c", "changed target"),
   );
   const result = await run({ name: "draft.md" });
   const out = result.content[0].text;
@@ -129,7 +179,7 @@ test("T8: handoff is read-only and revisions start after the suspension record",
     /not activated/i,
   ])
     assert.match(out, pattern);
-  assert.doesNotMatch(out, /before suspension|old request/);
+  assert.doesNotMatch(out, /before suspension|old request|superseded/);
   assert.equal(result.details?.retention, undefined);
   assert.equal(
     (await run({ name: "draft", query: "" })).details.retention,

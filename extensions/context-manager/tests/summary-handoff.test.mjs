@@ -41,6 +41,18 @@ test('native split summaries receive handoff guidance even without user focus', 
   }
   assert.equal(compaction.summary.split(body).length, 3);
   assert.equal(compaction.summary.split('actual.ts').length, 2);
+  for (const [reason, partial] of [['stop', '  '], ['aborted', 'partial'], ['toolUse', 'partial']]) {
+    let calls = 0;
+    ctx.modelRegistry.streamSimple = () => {
+      const prefix = ++calls % 2 === 0;
+      return { result: async () => ({
+        stopReason: prefix ? reason : 'stop',
+        content: [{ type: 'text', text: prefix ? partial : body }],
+      }) };
+    };
+    assert.deepEqual(await handle(event, ctx), { cancel: true }, `${reason} split prefix`);
+    assert.equal(calls, 4);
+  }
 });
 
 test('compaction preserves folded unverifiedFiles and all tools register guidance', async () => {

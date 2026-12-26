@@ -162,6 +162,9 @@ test("T11: small window reports a single gap, retains protection on retry", asyn
   assert.match(h.warnings[0], /spec/);
   assert.doesNotMatch(JSON.stringify(m), /EXACT_SPEC/);
   assert.match(JSON.stringify(m), /缺口/);
+  await h.emit("session_tree", { oldLeafId: "tiny", newLeafId: "other" });
+  await h.request();
+  assert.equal(h.warnings.length, 2, "tree navigation resets warning deduplication");
   h.ctx.model.contextWindow = 128000;
   assert.match(JSON.stringify(await h.request()), /EXACT_SPEC/);
 });
@@ -340,6 +343,20 @@ test("T9: pinned release request precedes a read-only revision across both cuts"
   }
   h.msg("final", { ...result, isError: false, content: [text("done")] });
   assert.doesNotMatch(JSON.stringify(await h.request()), /未决操作/);
+});
+
+test("a new call reusing a provider ID cannot resolve an earlier missing result", async () => {
+  const h = await host();
+  h.msg("retry", {
+    role: "assistant", stopReason: "toolUse",
+    content: [{ type: "toolCall", name: "migrate", id: "migrate", arguments: {} }],
+  });
+  h.msg("retry-result", {
+    role: "toolResult", toolName: "migrate", toolCallId: "migrate",
+    isError: false, content: [text("done")],
+  });
+  h.compact("cut");
+  assert.match(JSON.stringify(await h.request()), /migrate, entry=calls/);
 });
 
 test("T9: timeline includes unlabeled changes, without injecting later bodies", async () => {

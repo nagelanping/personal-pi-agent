@@ -321,6 +321,9 @@ test("context-manager compatibility with installed Pi", async () => {
       modelRegistry: registry,
       sessionManager: {
         getSessionId: () => "mock-session",
+        getSessionFile: () => join(temp, "mock-session.jsonl"),
+        getLeafId: () => entries.at(-1).id,
+        getBranch: () => entries,
         buildSessionProjection: () => buildSessionProjection(projectionEntries),
       },
       ui: {
@@ -516,6 +519,11 @@ test("context-manager compatibility with installed Pi", async () => {
       prompt_cache_key: "from-payload-rewriter",
     });
     await call("after_provider_response", { status: 200, headers: {} }, ctx);
+    for (const boundary of ["session_tree", "model_select"]) {
+      await call("before_provider_request", { payload: initialPayload }, ctx);
+      await call(boundary, { model }, ctx);
+      await call("after_provider_response", { status: 200, headers: {} }, ctx);
+    }
     // A request that ended without a successful HTTP response must stay unconfirmed.
     await call(
       "before_provider_headers",
@@ -831,6 +839,34 @@ test("context-manager compatibility with installed Pi", async () => {
     );
     await call("session_shutdown", { reason: "quit" }, ctx);
     append = false;
+    for (const [label, other, request] of [
+      ["same ID in another session file", {
+        ...ctx, sessionManager: { ...ctx.sessionManager, getSessionFile: () => join(temp, "other.jsonl") },
+      }, event("-c")],
+      ["same model on another endpoint", {
+        ...ctx, model: { ...model, baseUrl: "https://other.invalid" },
+      }, event("-c")],
+      ["sibling with identical projected text", ctx, {
+        ...event("-c"),
+        branchEntries: [...entries.slice(0, -1), { ...entries.at(-1), id: "sibling" }],
+      }],
+    ]) {
+      await call("session_start", { reason: "resume" }, other);
+      calls.length = 0;
+      assert.ok((await call("session_before_compact", request, other))?.compaction);
+      assert.equal(calls[0].options.cacheRetention, "none", label);
+      await call("session_shutdown", { reason: "quit" }, other);
+    }
+    const ephemeral = {
+      ...ctx,
+      sessionManager: { ...ctx.sessionManager, getSessionFile: () => undefined },
+    };
+    await call("session_start", { reason: "new" }, ephemeral);
+    await call("before_provider_request", { payload: initialPayload }, ephemeral);
+    await call("after_provider_response", { status: 200 }, ephemeral);
+    await call("session_shutdown", { reason: "quit" }, ephemeral);
+    assert.deepEqual(readdirSync(snapshotDir), [snapshotName]);
+    assert.deepEqual(JSON.parse(readFileSync(snapshotPath, "utf8")), savedSnapshot);
     // Missing-directory Fork uses resume; neither path may inherit the parent's snapshot.
     for (const reason of ["fork", "resume"]) {
       const forkCtx = {
@@ -878,8 +914,8 @@ test("context-manager compatibility with installed Pi", async () => {
       "misordered sessions cannot replay",
     );
     loaded.runtime.getCommands = () => extensionCommands;
-    assert.equal(savedSnapshot.version, 2);
-    for (const version of [undefined, 1]) {
+    assert.equal(savedSnapshot.version, 3);
+    for (const version of [undefined, 1, 2]) {
       writeFileSync(
         snapshotPath,
         JSON.stringify({ ...savedSnapshot, version }),
@@ -1024,6 +1060,8 @@ test("context-manager compatibility with installed Pi", async () => {
       }),
       sessionManager: {
         getSessionId: () => "fold-session",
+        getLeafId: () => foldBranch.at(-1).id,
+        getSessionFile: () => undefined,
         getBranch: () => foldBranch,
         buildSessionProjection: () => buildSessionProjection(foldBranch),
       },

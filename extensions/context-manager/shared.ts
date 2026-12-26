@@ -27,6 +27,7 @@ export type Files = {
 };
 
 export interface Snapshot {
+  leafId: string;
   payload: Payload;
   at: number;
   model: string;

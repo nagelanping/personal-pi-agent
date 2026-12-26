@@ -113,11 +113,11 @@ function edit(ctx: ExtensionCommandContext, target: Target, draft?: string) {
         noMatch: accent,
       },
     });
-    // Pi's default submit trims Markdown. Read the expanded buffer before submission instead.
+    // Pi's default submit trims Markdown. Read the literal buffer instead.
     editor.disableSubmit = true;
     editor.setText(draft ?? target.text);
     let error = "";
-    let inPaste = false;
+    let paste: string | undefined;
     const isBackslashNewline = () => {
       const { line, col } = editor.getCursor();
       return (editor.getLines()[line] ?? "").slice(0, col).endsWith("\\");
@@ -143,14 +143,22 @@ function edit(ctx: ExtensionCommandContext, target: Target, draft?: string) {
         ];
       },
       handleInput(data) {
-        if (inPaste || data.includes("\x1b[200~")) {
-          const start = data.lastIndexOf("\x1b[200~");
-          const end = data.lastIndexOf("\x1b[201~");
-          if (start > end) inPaste = true;
-          else if (end !== -1) inPaste = false;
-          editor.handleInput(data);
+        // Prompt paste markers can collide with literal [paste #N] in Markdown.
+        // Insert each paste literally as a single undo unit instead.
+        while (paste !== undefined || data.startsWith("\x1b[200~")) {
+          paste = paste === undefined ? data.slice(6) : paste + data;
+          const end = paste.indexOf("\x1b[201~");
+          if (end < 0) return;
+          const text = paste.slice(0, end).replace(/\r\n?/g, "\n");
+          data = paste.slice(end + 6);
+          paste = undefined;
+          if (unsupported.test(text)) error = "未粘贴：含制表符或控制字符";
+          else {
+            error = "";
+            editor.insertTextAtCursor(text);
+          }
           tui.requestRender();
-          return;
+          if (!data) return;
         }
         if (kb.matches(data, "tui.select.cancel")) return done(undefined);
         error = "";
@@ -161,7 +169,7 @@ function edit(ctx: ExtensionCommandContext, target: Target, draft?: string) {
             editor.handleInput("\x7f");
             editor.handleInput("\n");
           } else {
-            const text = editor.getExpandedText();
+            const text = editor.getText();
             if (text.trim() && !unsupported.test(text)) return done(text);
             error = "不能保存空白正文或控制字符";
           }
@@ -176,7 +184,7 @@ export default function messageEditor(pi: ExtensionAPI) {
   const owner = Symbol("message-editor");
   bindDisplayHook(owner);
   pi.on?.("session_start", (_event, ctx) => bindDisplayHook(owner, ctx));
-  pi.on?.("session_shutdown", (event) => unbindDisplayHook(owner, event?.reason));
+  pi.on?.("session_shutdown", (event) => unbindDisplayHook(owner, event?.reason, event?.targetSessionFile));
 
   const drafts = new Map<string, string>();
   let active = false;

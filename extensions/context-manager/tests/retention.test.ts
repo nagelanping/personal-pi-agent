@@ -161,6 +161,13 @@ test("queued release cannot revoke a newer pin; failed, duplicate and stale resu
   expect(end().drafts).toEqual([]);
 });
 
+test("expiring one lease does not revoke a sibling scope in the same operation", async () => {
+  const h = host();
+  const { active } = await h.apply({ ...pin, action: "once" }, { ...task, action: "once" });
+  h.add(expireDraft([active[0]]));
+  expect(claims(h.branch)).toEqual([active[1]]);
+});
+
 test("once renewal resists old expiry and repeated operation records", async () => {
   const h = host(),
     once = { ...pin, action: "once" };

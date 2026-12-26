@@ -152,16 +152,16 @@ export function operationState(
       Array.isArray(targets) &&
       targets.length === ids.size;
     if (named(opId)) seen.add(opId);
-    // A boundary appends metadata followed by edits, never normal messages.
+    // Only the contiguous writes emitted by this operation can prove ownership.
     const writes = new Map<string, number>();
     let complete = kind === "preview";
     let missing = false;
     for (let j = i + 1; j < branch.length; j++) {
       const next = branch[j];
       if (next.type === "context_edit") {
-        if (ids.has(next.targetId) && !writes.has(next.targetId))
-          writes.set(next.targetId, j);
-      } else if (next.type === "custom") {
+        if (!complete || !ids.has(next.targetId) || writes.has(next.targetId)) break;
+        writes.set(next.targetId, j);
+      } else if (!complete && next.type === "custom") {
         const d = next.data;
         if (
           next.customType === "context-manager.fold" &&
@@ -172,9 +172,11 @@ export function operationState(
           typeof d.core === "string" &&
           typeof d.body === "string" &&
           Array.isArray(d.targetIds) &&
+          d.targetIds.length === ids.size &&
           [...ids].every((id) => (d.targetIds as unknown[]).includes(id))
         )
           complete = true;
+        else break;
       } else break;
     }
     const expected: Source[] = [];
