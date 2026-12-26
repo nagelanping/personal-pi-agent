@@ -75,18 +75,18 @@ export function splitDeferredTools(
 	enabled: boolean,
 ): { immediate: Tool[]; deferred: Map<string, Tool> } {
 	const messages = normalizeContext(context).messages;
-	const placement = resolveTranscriptTools(messages, enabled);
+	// Top-level declarations cannot be replaced in place. Pi folds through
+	// the last removal or redeclaration, counting only system messages.
+	const placement = resolveTranscriptTools(messages, enabled ? "additions" : "none");
+	const deferred = new Map<string, Tool>();
+	let systemIndex = 0;
+	for (const message of messages) {
+		if (message.role !== "system" || systemIndex++ < placement.foldedSystemMessages) continue;
+		for (const tool of message.toolsAdded ?? []) deferred.set(tool.name, tool);
+	}
 	return {
 		immediate: placement.requestTools,
-		deferred: new Map(
-			placement.anchorsAdditions
-				? messages
-						.slice(1)
-						.flatMap((message) =>
-							message.role === "system" ? (message.toolsAdded ?? []).map((tool) => [tool.name, tool] as const) : [],
-						)
-				: [],
-		),
+		deferred,
 	};
 }
 
@@ -263,23 +263,24 @@ export function convertResponsesMessages<TApi extends Api>(
 					)
 						itemId = undefined;
 					const canReplayNamespace = isSameModel || options?.deferredTools?.has(block.name) === true;
+					// Full replay after a WebSocket reconnect must match the server's completed calls.
+					const replayedCall = {
+						...(itemId ? { id: itemId } : {}),
+						call_id: callId,
+						status: "completed",
+						...wireFunctionName(block.name, canReplayNamespace ? block.namespace : undefined),
+					};
 					output.push(
 						customInputProperty === undefined
 							? ({
 									type: "function_call",
-									...(itemId ? { id: itemId } : {}),
-									call_id: callId,
-									...wireFunctionName(block.name, canReplayNamespace ? block.namespace : undefined),
+									...replayedCall,
 									arguments: JSON.stringify(block.arguments),
-									...(canReplayNamespace && block.namespace !== undefined ? { namespace: block.namespace } : {}),
 								} as ResponseInput[number])
 							: ({
 									type: "custom_tool_call",
-									...(itemId ? { id: itemId } : {}),
-									call_id: callId,
-									...wireFunctionName(block.name, canReplayNamespace ? block.namespace : undefined),
+									...replayedCall,
 									input: sanitizeSurrogates(getGrammarToolInput(block.name, block.arguments, customInputProperty)),
-									...(canReplayNamespace && block.namespace !== undefined ? { namespace: block.namespace } : {}),
 								} as ResponseInput[number]),
 					);
 				}
@@ -314,7 +315,7 @@ export function convertResponsesMessages<TApi extends Api>(
 									audio_url: `data:${block.mimeType};base64,${block.data}`,
 								})),
 						]
-					: sanitizeSurrogates(hasText ? textResult : "(see attached image)");
+					: sanitizeSurrogates(hasText ? textResult : "(no tool output)");
 			messages.push({
 				type:
 					options?.grammarToolInputProperties?.has(msg.toolName) || itemId?.startsWith("ctc_")

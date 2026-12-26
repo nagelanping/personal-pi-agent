@@ -43,6 +43,7 @@ const { canonicalCompactionRequestBody } = await source("provider/session-contin
 const { acquireWebSocket, closeOpenAICodexWebSocketSessions } = await source("provider/websocket-session-cache");
 const { parseSSE } = await source("provider/sse");
 const { openAIRequestAdapter } = await source("openai-request-adapter");
+const { buildRequestBody } = await source("provider/request-body");
 
 const model = {
   api: "openai-codex-responses", provider: "openai-codex", id: "gpt-5.4", name: "Codex test",
@@ -53,6 +54,44 @@ const apiKey = `test.${Buffer.from(JSON.stringify({
   "https://api.openai.com/auth": { chatgpt_account_id: "test-account" },
 })).toString("base64url")}.test`;
 const defaults = { apiKey, transport: "sse", maxRetries: 0 };
+
+test("dynamic tool declarations survive transcript replay without reviving removed tools", () => {
+  const tool = name => ({ name, description: name, parameters: { type: "object", properties: {} } });
+  const loader = tool("computer_use_linux_tools");
+  const screenshot = tool("computer_use_linux_screenshot");
+  const context = { messages: [
+    { role: "system", content: "", toolsAdded: [loader] },
+    { role: "user", content: "inspect" },
+    { role: "system", content: "", toolsAdded: [tool("subagent")] },
+    { role: "system", content: "", toolsRemoved: [{ name: "subagent" }] },
+    { role: "system", content: "", toolsAdded: [screenshot] },
+  ] };
+  for (const [capability, type] of [
+    ["supportsAdditionalTools", "additional_tools"], ["supportsToolSearch", "tool_search_output"], [undefined, undefined],
+  ]) {
+    const compat = { supportsMidConvoSystemMessages: true, ...(capability && { [capability]: true }) };
+    const { tools, input } = buildRequestBody({ ...model, compat }, context);
+    assert.deepEqual(tools.map(t => t.name), type ? [loader.name] : [loader.name, screenshot.name]);
+    assert.deepEqual(input.filter(item => item.tools).map(item => [item.type, item.tools.map(t => t.name)]),
+      type ? [[type, [screenshot.name]]] : []);
+  }
+});
+
+test("full replay preserves completed calls and distinguishes empty results from images", () => {
+  const calls = [
+    { type: "toolCall", name: "subagent", id: "a|fc_a", arguments: {} },
+    { type: "toolCall", name: "apply_patch", id: "b|ctc_b", arguments: { input: "patch" } },
+  ];
+  const messages = [
+    { role: "assistant", provider: model.provider, api: model.api, model: model.id, stopReason: "toolUse", content: calls },
+    ...calls.map(call => ({ role: "toolResult", toolName: call.name, toolCallId: call.id, content: [] })),
+  ];
+  const { input } = buildRequestBody(model, { messages });
+  assert.deepEqual(input.map(item => [item.type, item.status ?? item.output]), [
+    ["function_call", "completed"], ["custom_tool_call", "completed"],
+    ["function_call_output", "(no tool output)"], ["custom_tool_call_output", "(no tool output)"],
+  ]);
+});
 const completed = { type: "response.done", response: { status: "completed", id: "resp_test" } };
 const encode = (event) => `data: ${JSON.stringify(event)}\n\n`;
 const toResponse = (...events) => new Response(events.map(encode).join(""));

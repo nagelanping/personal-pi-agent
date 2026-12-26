@@ -86,7 +86,9 @@ async function readAnchors(
     if (
       !isRecord(read) ||
       read.kind !== "read" ||
-      read.hadUtf8DecodeErrors ||
+      // Hashline flags even literal U+FFFD. snapshot() decodes strictly,
+      // and assertUnchanged below rechecks the bytes after the nested read.
+      (read.hadUtf8DecodeErrors && !source.raw?.includes("\uFFFD")) ||
       !Array.isArray(read.lines)
     )
       throw new Error(

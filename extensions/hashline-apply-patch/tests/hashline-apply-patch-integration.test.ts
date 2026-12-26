@@ -180,6 +180,22 @@ test("real executeTool outcome contains result; patch anchors remain usable by a
   );
 });
 
+test("literal U+FFFD survives hashline reads before and after a patch, but invalid UTF-8 blocks writes", async () => {
+  const h = await harness();
+  const path = "unicode.txt";
+  const added = await h.patch(`*** Add File: ${path}\n+literal \uFFFD`);
+  expect(added.content[0]!.text).toMatch(/\+[a-z]{5}│literal \uFFFD/);
+  await h.patch(`*** Update File: ${path}\n@@\n-literal \uFFFD\n+after`);
+  expect((await h.ctx.executeTool("undo_last_change", { path })).isError).toBe(false);
+  expect(await h.get(path)).toBe("literal \uFFFD\n");
+
+  const invalid = join(h.cwd, "invalid.txt");
+  await writeFile(invalid, Buffer.from([0xff]));
+  await expect(h.patch(`*** Delete File: ${path}\n*** Delete File: invalid.txt`)).rejects.toThrow();
+  expect(await h.get(path)).toBe("literal \uFFFD\n");
+  expect(await readFile(invalid)).toEqual(Buffer.from([0xff]));
+});
+
 test("a read-only SDK allowlist excludes patch and undo after model selection", async () => {
   const child = await harness(undefined, extensionPaths, ["read"]);
   await child.session.extensionRunner!.emit({
