@@ -20,6 +20,7 @@ const suites = [
   "context-manager",
   "deepseek-search",
   "hashline-apply-patch",
+  "image-input",
   "message-editor",
   "pi-codex-native",
 ];

@@ -1,0 +1,234 @@
+import { randomBytes } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { CustomEditor, resizeImage, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getImageDimensions, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+  detectImageMimeType, ImagePreviewMessage, PasteBuffer, readClipboardImage,
+  type ImageAttachment, type LoadedImage,
+} from "../../npm/node_modules/pi-image-paste/dist/index.js";
+import { imagePaths } from "./paths.ts";
+
+const marker = /\[(小图|原图)#([a-f0-9]{12})\]/g;
+const maxBytes = 24 * 1024 * 1024;
+const previewKey = "image-input-preview";
+const small = { maxWidth: 1024, maxHeight: 1024, maxBytes: 1024 * 1024, jpegQuality: 80 };
+
+function load(path: string): LoadedImage {
+  const stat = statSync(path);
+  if (!stat.isFile() || stat.size > maxBytes) throw new Error();
+  const bytes = readFileSync(path);
+  const mimeType = detectImageMimeType(bytes);
+  if (!mimeType || bytes.length > maxBytes) throw new Error();
+  return { data: bytes.toString("base64"), mimeType, originalPath: "文件" };
+}
+
+// Keep the original bytes immutable until input. pi-image-paste's path editor
+// also scans prose and asynchronously replaces the bytes with its own resize.
+export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resize = resizeImage) {
+  let editor: ImageEditor | undefined;
+  let factory: ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
+  const drafts = new Map<string, ImageAttachment>();
+  const previews = new Map<string, ImageAttachment[]>();
+  let generation = 0;
+
+  class ImageEditor extends CustomEditor {
+    private paste = new PasteBuffer();
+    private shown?: string;
+    ui!: ExtensionContext["ui"];
+    cwd!: string;
+    keys!: ConstructorParameters<typeof CustomEditor>[2];
+
+    private attach(sources: string[] | LoadedImage[], prefix?: string) {
+      try {
+        if (sources.length > 12) throw new Error();
+        const text = this.getExpandedText();
+        const current = [...text.matchAll(marker)];
+        const mode = current[0]?.[1] ?? "小图";
+        let total = current.reduce((sum, m) => sum + (drafts.get(m[2])?.data.length ?? 0), 0);
+        const batch = sources.map((source, id) => {
+          const image = typeof source === "string" ? load(source) : source;
+          const dimensions = getImageDimensions(image.data, image.mimeType);
+          total += image.data.length;
+          if (total > 64 * 1024 * 1024 || !dimensions?.widthPx || !dimensions.heightPx ||
+            dimensions.widthPx * dimensions.heightPx > 40_000_000) throw new Error();
+          const key = randomBytes(6).toString("hex");
+          const placeholder = `[${mode}#${key}]`;
+          return { key, attachment: { ...image, dimensions, id, placeholder, optimized: false, createdAt: Date.now() } };
+        });
+        // Deleted attachments need not survive the next drop. Never reuse ids.
+        const keep = new Set(current.map(m => m[2]));
+        for (const key of drafts.keys()) if (!keep.has(key)) drafts.delete(key);
+        for (const { key, attachment } of batch) drafts.set(key, attachment);
+        const tokens = batch.map(item => item.attachment.placeholder).join(" ");
+        if (prefix === undefined) this.insertTextAtCursor(tokens);
+        else this.setText(prefix + tokens);
+        this.preview();
+      } catch {
+        this.ui.notify("未附图：请检查文件、格式及大小（单图 ≤24 MiB、4000 万像素，每次 ≤12 张）。", "warning");
+      }
+    }
+
+    convert() {
+      const text = this.getExpandedText().trimEnd();
+      const start = text.lastIndexOf("\n") + 1;
+      const paths = imagePaths(text.slice(start), this.cwd, true);
+      if (!paths || text.startsWith("!")) this.ui.notify("请将图片路径单独放在末行，含空格时加引号，再按 F8。", "warning");
+      else this.attach(paths, text.slice(0, start));
+    }
+
+    toggle() {
+      const text = this.getExpandedText();
+      const first = [...text.matchAll(marker)][0];
+      if (!first) return this.ui.notify("先粘贴或拖入图片，若只出现路径请按 F8。", "info");
+      const mode = first[1] === "小图" ? "原图" : "小图";
+      this.setText(text.replace(marker, `[${mode}#$2]`));
+      if (mode === "原图") this.ui.notify("原图按附件字节预检（剪贴板可能已转码）；后续换模、扩展或服务端仍可能处理。", "info");
+    }
+
+    private preview() {
+      const { line, col } = this.getCursor();
+      const hit = [...this.getLines()[line].matchAll(marker)].find(m => m.index <= col && col <= m.index + m[0].length);
+      const image = hit && drafts.get(hit[2]);
+      const token = image && hit?.[0];
+      if (this.shown === token) return;
+      this.shown = token;
+      this.ui.setWidget(previewKey, image && token ? (_tui, theme) => new ImagePreviewMessage(
+        [{ ...image, placeholder: token }], { fallbackColor: s => theme.fg("accent", s) },
+      ) : undefined);
+    }
+
+    override setText(text: string) {
+      super.setText(text);
+      this.preview();
+    }
+
+    override handleInput(data: string) {
+      const parsed = this.paste.feed(data);
+      if (parsed) {
+        const paths = !this.getText().trimStart().startsWith("!") && imagePaths(parsed.content, this.cwd);
+        if (paths) this.attach(paths);
+        else super.handleInput(PasteBuffer.PASTE_START + parsed.content + PasteBuffer.PASTE_END);
+        if (parsed.remaining) this.handleInput(parsed.remaining);
+      } else if (!this.paste.isPending()) {
+        // At the end of a draft, undo an attachment in one Backspace. Elsewhere
+        // leave cursor placement and all editing operations to Pi.
+        if (this.shown && this.keys.matches(data, "tui.editor.deleteCharBackward")) {
+          const cursor = this.getCursor();
+          const lines = this.getLines();
+          if (cursor.line === lines.length - 1 && cursor.col === lines[cursor.line].length &&
+            lines[cursor.line].endsWith(this.shown)) {
+            this.setText(this.getExpandedText().slice(0, -this.shown.length));
+            return;
+          }
+        }
+        // Let Pi's own onPasteImage handle text/files if no bitmap was found.
+        const clip = this.keys.matches(data, "app.clipboard.pasteImage") && clipboard(maxBytes);
+        if (clip && clip.ok) this.attach([{ ...clip.image, originalPath: "剪贴板" }]);
+        else if (clip && clip.reason === "too-large") this.ui.notify("剪贴板图片超过 24 MiB。", "warning");
+        else super.handleInput(data);
+      }
+      this.preview();
+    }
+
+    protected override renderBottomBorder(width: number, hidden: number) {
+      const tags = [...this.getText().matchAll(marker)];
+      if (!tags.length || hidden) return super.renderBottomBorder(width, hidden);
+      const mode = tags.some(m => !drafts.has(m[2])) ? "附件失效" : tags[0][1];
+      return this.borderColor(truncateToWidth(`─ ${mode} × ${tags.length} · F7 切换全部 · F8 末行路径转图片 ` + "─".repeat(width), width, ""));
+    }
+  }
+
+  function reset() {
+    generation++;
+    drafts.clear();
+    previews.clear();
+    editor?.ui.setWidget(previewKey, undefined);
+  }
+  pi.on("session_tree", reset);
+  pi.on("session_shutdown", (_event, ctx) => {
+    reset();
+    if (factory && ctx.ui.getEditorComponent() === factory) ctx.ui.setEditorComponent(undefined);
+    editor = factory = undefined;
+  });
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    if (ctx.ui.getEditorComponent()) return ctx.ui.notify("已有自定义编辑器，图片输入未启用。", "warning");
+    factory = (tui, theme, kb) => {
+      editor = new ImageEditor(tui, theme, kb, { embedWorkingStatus: true });
+      editor.ui = ctx.ui;
+      editor.cwd = ctx.cwd;
+      editor.keys = kb;
+      return editor;
+    };
+    ctx.ui.setEditorComponent(factory);
+  });
+  for (const [key, description, method] of [
+    ["f7", "切换本条消息全部附件：小图 / 原图", "toggle"],
+    ["f8", "将末行图片路径转为附件", "convert"],
+  ] as const) pi.registerShortcut(key, { description, handler: async ctx => {
+    if (!editor || ctx.ui.getEditorComponent() !== factory) return ctx.ui.notify("图片编辑器未启用。", "warning");
+    editor[method]();
+  } });
+
+  pi.on("input", async (event, ctx) => {
+    if (ctx.mode !== "tui" || event.source !== "interactive") return { action: "continue" };
+    const tags = [...event.text.matchAll(marker)];
+    if (!tags.length) return { action: "continue" };
+    const epoch = generation;
+    const stop = (reason: string) => {
+      if (epoch === generation) {
+        ctx.ui.notify(`未发送：${reason}`, "warning");
+        if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
+      }
+      return { action: "handled" as const };
+    };
+    const original = tags[0][1] === "原图";
+    const model = ctx.model;
+    if (!model?.input.includes("image")) return stop("请选择支持图片的模型。");
+    if (original && (model.api === "pi-virtual" || event.streamingBehavior || !ctx.isIdle())) return stop("原图仅支持空闲时的非路由模型。可按 F7 切换小图。");
+    const images = [...(event.images ?? [])];
+    const seen = new Set<string>();
+    try {
+      for (const [, mode, id] of tags) {
+        if (mode !== tags[0][1]) return stop("图片模式不同，请按 F7 统一。");
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const source = drafts.get(id);
+        if (!source) return stop("附件已失效，请删除标记并重新附图。");
+        const limits = model.inputLimits?.images?.resize;
+        const result = await resize(Buffer.from(source.data, "base64"), source.mimeType, original ? limits : small);
+        if (epoch !== generation) return { action: "handled" };
+        if (!result) return stop("图片解码或缩放失败。");
+        if (original && (result.wasResized || result.data !== source.data || result.mimeType !== source.mimeType)) {
+          return stop("当前模型下 Pi 会修改原图，请按 F7 切换小图。");
+        }
+        images.push({ type: "image", mimeType: result.mimeType, data: result.data });
+      }
+    } catch { return stop("图片处理失败。"); }
+    if (ctx.model !== model || (original && !ctx.isIdle())) return stop("模型或运行状态已变化，请重试。");
+    for (const id of seen) drafts.delete(id);
+    return { action: "transform", text: event.text, images };
+  });
+
+  // Preview actual normalized blocks, including queued input. Only a random
+  // lookup key persists; no extra image, path or custom user message in context.
+  pi.on("message_end", ({ message }, ctx) => {
+    if (ctx.mode !== "tui" || message.role !== "user" || !Array.isArray(message.content)) return;
+    const tokens = message.content.filter(p => p.type === "text").flatMap(p => p.text.match(marker) ?? []);
+    if (!tokens.length) return;
+    const images = message.content.filter(p => p.type === "image");
+    if (!images.length) return;
+    const key = randomBytes(8).toString("hex");
+    previews.set(key, images.map(({ data, mimeType }, id) => ({
+      data, mimeType: mimeType as ImageAttachment["mimeType"], id, placeholder: `图片 ${id + 1}`,
+      originalPath: "", optimized: false, createdAt: Date.now(),
+    })));
+    pi.appendEntry(previewKey, key);
+  });
+  pi.registerEntryRenderer<string>(previewKey, (entry, { expanded }, theme) => {
+    const images = entry.data && previews.get(entry.data);
+    if (images) return new ImagePreviewMessage(images, { fallbackColor: s => theme.fg("muted", s) }, { style: "collapsible", expanded });
+  });
+}
+
+export default function imageInput(pi: ExtensionAPI) { register(pi); }
