@@ -147,3 +147,93 @@ test('compaction preserves folded unverifiedFiles and all tools register guidanc
   assert.match(prompts[0], /pending\.ts/);
   assert.deepEqual(second.compaction.details.unverifiedFiles, ['pending.ts']);
 });
+
+test('native split follows Pi’s projected turn boundaries except for our reminders', async t => {
+  const { loadExtensions } = await import(hostModuleURL('core/extensions/loader.js'));
+  const { prepareCompaction } = await import(hostModuleURL('core/compaction/compaction.js'));
+  const { USAGE_REMINDER } = await import('../usage-reminder.ts');
+  const path = fileURLToPath(new URL('../index.ts', import.meta.url));
+  const loaded = await loadExtensions([path], process.cwd());
+  assert.deepEqual(loaded.errors, []);
+  const [handle] = loaded.extensions[0].handlers.get('session_before_compact');
+  const model = { provider: 'mock', id: 'chat', maxTokens: 32768 };
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  const usage = { ...cost, totalTokens: 0, cost };
+  const user = content => ({ type: 'message', message: { role: 'user', content } });
+  const marker = { type: 'custom_message', customType: USAGE_REMINDER, content: 'watermark', display: false };
+  const foreign = { ...marker, customType: 'subagent-update', content: 'external update' };
+  const batch = id => [
+    { type: 'message', id, message: { role: 'assistant', stopReason: 'toolUse', usage,
+      content: [{ type: 'toolCall', id, name: 'read', arguments: { path: `${id}.ts` } }] } },
+    { type: 'message', message: { role: 'toolResult', toolName: 'read', toolCallId: id, isError: false,
+      content: [{ type: 'text', text: `${id}-result ${'x'.repeat(8000)}` }] } },
+  ];
+  async function run(before, middle, failures = 0) {
+    const branchEntries = [...before, ...batch('first'), ...middle, ...batch('second'), ...batch('tail')]
+      .map((entry, i, entries) => ({ id: `e${i}`, timestamp: new Date(0).toISOString(),
+        parentId: i ? entries[i - 1].id ?? `e${i - 1}` : null, ...entry }));
+    const preparation = prepareCompaction(branchEntries, { enabled: true, keepRecentTokens: 2200, reserveTokens: 500 });
+    assert.equal(preparation.firstKeptEntryId, 'tail');
+    if (middle.length) assert.equal(preparation.turnPrefixMessages[0].customType, middle.at(-1).customType);
+    const original = structuredClone(preparation);
+    const prompts = [];
+    const result = await handle({ reason: 'manual', customInstructions: '-nc test-focus', branchEntries,
+      preparation, signal: new AbortController().signal }, {
+      model, sessionManager: { getSessionId: () => 'mock' }, ui: { notify() {} },
+      modelRegistry: { getAvailable: () => [model], streamSimple(_, context) {
+        prompts.push(context.messages.at(-1).content[0].text);
+        const text = prompts.length <= failures ? '' : 'checkpoint';
+        return { result: async () => ({ stopReason: 'stop', content: [{ type: 'text', text }] }) };
+      } },
+    });
+    assert.deepEqual(preparation, original);
+    if (failures >= 2) assert.deepEqual(result, { cancel: true });
+    else {
+      assert.equal(result.compaction.firstKeptEntryId, 'tail');
+      assert.equal(result.compaction.tokensBefore, preparation.tokensBefore);
+      assert.deepEqual(result.compaction.details.readFiles, ['first.ts', 'second.ts']);
+    }
+    for (const prompt of prompts) {
+      assert.match(prompt, /test-focus/);
+      assert.match(prompt, /latest user corrections/);
+      assert.doesNotMatch(prompt, /tail-result|watermark/);
+    }
+    return prompts;
+  }
+  const goal = user('actual goal');
+  await t.test('single long turn matches the one-call baseline', async () => {
+    const baseline = await run([goal], []);
+    assert.equal(baseline.length, 1);
+    assert.match(baseline[0], /actual goal.*first-result.*second-result.*## Original Request/s);
+    assert.deepEqual(await run([goal], [marker]), baseline);
+    assert.deepEqual(await run([goal, marker], [marker]), baseline);
+  });
+  await t.test('earlier history stays separate; external custom starts its own span', async () => {
+    for (const start of [goal, foreign]) {
+      const before = [user('older history'), start];
+      const baseline = await run(before, []);
+      assert.equal(baseline.length, 2);
+      assert.match(baseline[0], /older history/);
+      assert.match(baseline[1], new RegExp(start.content ?? start.message.content));
+      assert.deepEqual(await run(before, [marker]), baseline);
+    }
+    const external = await run([goal], [foreign]);
+    assert.equal(external.length, 2);
+    assert.match(external[1], /external update/);
+    assert.doesNotMatch(external[1], /actual goal/);
+  });
+  await t.test('no surviving start: update prior summary without inventing a prefix', async () => {
+    const before = [{ type: 'compaction', firstKeptEntryId: 'first', summary: 'prior checkpoint', tokensBefore: 100 }];
+    const prompts = await run(before, [marker]);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /first-result.*second-result.*prior checkpoint/s);
+    assert.deepEqual(prompts, await run(before, []));
+  });
+  await t.test('empty result retries the same repaired span trimmed, then cancels on repeat failure', async () => {
+    const prompts = await run([goal], [marker], 1);
+    assert.equal(prompts.length, 2);
+    for (const prompt of prompts) assert.match(prompt, /actual goal.*first-result.*second-result/s);
+    assert.ok(prompts[1].length < prompts[0].length);
+    assert.deepEqual(await run([goal], [marker], 2), prompts);
+  });
+});

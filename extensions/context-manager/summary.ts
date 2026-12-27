@@ -20,6 +20,7 @@ import {
 } from "./config.ts";
 import { collectCompactedFoldFiles, compactedFoldRecords } from "./fold.ts";
 import { capSummaryPayload, replay, summaryBudget } from "./replay.ts";
+import { USAGE_REMINDER } from "./usage-reminder.ts";
 import {
   type CompactStreamFnArg,
   type CompactThinking,
@@ -559,6 +560,31 @@ export function trimMessages<T>(messages: T[]): T[] {
   });
 }
 
+function repairReminderSplit(p: SessionBeforeCompactEvent["preparation"]) {
+  const first = p.turnPrefixMessages[0];
+  if (!p.isSplitTurn || first?.role !== "custom" || first.customType !== USAGE_REMINDER)
+    return p;
+
+  // Pi 1.12 treats custom messages as turn starts and serializes them as users.
+  // Restore its last non-reminder turn start using only the prepared projection.
+  const history = p.messagesToSummarize.filter(
+    m => m.role !== "custom" || m.customType !== USAGE_REMINDER,
+  );
+  const start = history.findLastIndex(m =>
+    m.role === "user" || m.role === "bashExecution" || m.role === "custom" ||
+    m.role === "branchSummary" || m.role === "compactionSummary",
+  );
+  const rest = p.turnPrefixMessages.slice(1);
+  // A prior compaction may have retained only the middle of the turn.
+  if (start < 0)
+    return { ...p, isSplitTurn: false, messagesToSummarize: history.concat(rest), turnPrefixMessages: [] };
+  return {
+    ...p,
+    messagesToSummarize: history.slice(0, start),
+    turnPrefixMessages: history.slice(start).concat(rest),
+  };
+}
+
 /**
  * `-nc` and every failed append end here. Attempt 1 uses the configured summary model with pi's
  * default serialization. Attempt 2 uses the session's own model and level with long tool output
@@ -581,6 +607,7 @@ export async function nativeCompact(
   const nativeFocus = [focus.trim(), foldPointerNote, HANDOFF]
     .filter(Boolean)
     .join("\n\n");
+  const prepared = repairReminderSplit(event.preparation);
   const attempts = [
     { ...pick, trim: false },
     { model: cur, effort: undefined, trim: true },
@@ -605,15 +632,11 @@ export async function nativeCompact(
     try {
       const preparation = attempt.trim
         ? {
-            ...event.preparation,
-            messagesToSummarize: trimMessages(
-              event.preparation.messagesToSummarize,
-            ),
-            turnPrefixMessages: trimMessages(
-              event.preparation.turnPrefixMessages,
-            ),
+            ...prepared,
+            messagesToSummarize: trimMessages(prepared.messagesToSummarize),
+            turnPrefixMessages: trimMessages(prepared.turnPrefixMessages),
           }
-        : event.preparation;
+        : prepared;
       const r = await compact(
         preparation,
         attempt.model,
