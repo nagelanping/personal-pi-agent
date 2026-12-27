@@ -178,6 +178,23 @@ test("transient retries capped; HTTP, transport, parser and native errors stay p
   assert.equal(calls.length, 15);
 });
 
+test("search rejects invalid sources and strips terminal controls before previewing links", async () => {
+  for (const source of ["", "file:///invalid", "https://user:password@a.org"]) {
+    reply = () => Response.json({ results: [{ title: "source", url: source }] });
+    assert.equal((await run(api.search, { query: "q" })).isError, true);
+  }
+  reply = () => Response.json({
+    results: [{ title: "A", url: url + "wiki/A_(B)", summary: "before\x1b[31mafter\x1b[0m\x07" }],
+  });
+  const result = await run(api.search, { query: "q" });
+  assert.ok(text(result).includes(`[A](<${url}wiki/A_(B)>)`));
+  assert.match(text(result), /beforeafter/);
+  for (const expanded of [false, true]) {
+    const preview = api.search.renderResult(result, { expanded }, { fg: (_, s) => s }, { keyHint: () => "" });
+    assert.doesNotMatch(preview.render(120).join("\n"), /[\x07\x1b]/);
+  }
+});
+
 test("abort before request and during fetch on both backends", async () => {
   for (const tool of [api.search, server.search]) {
     const args = { query: "q" };

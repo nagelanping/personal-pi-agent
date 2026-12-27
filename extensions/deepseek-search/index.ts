@@ -2,12 +2,16 @@
 
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { fetchPage, search, MAX_QUERY, ORIGIN, ToolError, type FetchPage, type SearchInput, type SearchResult } from "./api.ts";
 import { serverSearch } from "./server.ts";
 
 const LIMIT = ` Output limited to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024} KiB.`;
+
+function plain(text: string): string {
+  return stripTerminalSequences(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
 
 async function resolveApiKey(ctx: ExtensionContext): Promise<string> {
   try {
@@ -32,6 +36,7 @@ function failure(error: unknown, signal?: AbortSignal) {
 }
 
 function output(body: string, details: object) {
+  body = plain(body.replace(/\r\n?/g, "\n"));
   const notice = "\n[Output truncated; see original source for full text.]";
   const cut = truncateHead(body, { maxBytes: DEFAULT_MAX_BYTES - notice.length, maxLines: DEFAULT_MAX_LINES - 1 });
   let text = cut.content;
@@ -53,7 +58,7 @@ function previewResult(
   theme: Theme,
   hint: string,
 ): Text {
-  const body = result.content.find((item) => item.type === "text")?.text || "";
+  const body = plain(result.content.find((item) => item.type === "text")?.text || "");
   const details = result.details as
     | {
         estimatedCostUsd?: number;
@@ -68,7 +73,7 @@ function previewResult(
       : details?.model
         ? theme.fg(
             "dim",
-            `\n${((details.inputTokens || 0) + (details.outputTokens || 0)).toLocaleString()} tokens · ${details.model}`,
+            "\n" + plain(`${((details.inputTokens || 0) + (details.outputTokens || 0)).toLocaleString()} tokens · ${details.model}`),
           )
         : "";
   if (expanded) return new Text(body + footer, 0, 0);
@@ -77,7 +82,11 @@ function previewResult(
 }
 
 function markdownLink(title: string, url: string): string {
-  return `[${title.replace(/[\\\[\]]/g, "\\$&")}](${url.replace(/\)/g, "%29")})`;
+  const source = typeof url === "string" && URL.parse(url);
+  if (!source || !["https:", "http:"].includes(source.protocol) || source.username || source.password) {
+    throw new ToolError("DeepSeek returned an invalid source URL.");
+  }
+  return `[${title.replace(/[\\\[\]]/g, "\\$&")}](<${source.href}>)`;
 }
 
 function formatResult(result: SearchResult, index: number): string {
@@ -146,7 +155,7 @@ export default function deepseekSearchExtension(pi: ExtensionAPI): void {
       if (p.blocked_domains?.length) tags.push(`-${p.blocked_domains.length}d`);
       return new Text(
         theme.fg("toolTitle", theme.bold("web_search ")) +
-          theme.fg("accent", `"${p.query || "…"}"`) +
+          theme.fg("accent", plain(`"${p.query || "…"}"`)) +
           (tags.length ? " " + theme.fg("dim", tags.join(" ")) : ""),
         0,
         0,
@@ -206,7 +215,7 @@ export default function deepseekSearchExtension(pi: ExtensionAPI): void {
     renderCall(args, theme) {
       const p = args as { url: string };
       return new Text(
-        theme.fg("toolTitle", theme.bold("web_fetch ")) + theme.fg("accent", p.url || "…"),
+        theme.fg("toolTitle", theme.bold("web_fetch ")) + theme.fg("accent", plain(String(p.url || "…"))),
         0,
         0,
       );
