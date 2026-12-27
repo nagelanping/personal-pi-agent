@@ -46,7 +46,7 @@ node "$HOME\.pi\agent\extensions\context-manager\read-session.mjs" $parentFile $
 
 本机使用 `@gotgenes/pi-subagents@27.0.0` 和[对应的兼容补丁](compat/pi-subagents-27.0.0.patch)。默认不继承父对话，保留按任务显式开启的选项。补丁分别处理两种内容：
 
-- 系统提示：识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段。子代理使用自己的模型和技能说明；工作目录不同时，按子目录所在项目加载规则。
+- 系统提示：识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段。子代理使用自己的模型和技能说明；工作目录不同时，按子代理所在项目加载规则。
 - 对话历史：只在开启 `inherit_context` 时读取 Pi 的分支投影，提取最近的用户、助手文字和当前压缩摘要，历史正文最多 24,000 个 UTF-16 代码单元。不复制 Codex 请求链或服务端压缩窗口。
 
 在 `~/.pi/agent` 下用 Git 检查安装副本。以下命令适用于 Bash 和 PowerShell：

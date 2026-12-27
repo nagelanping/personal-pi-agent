@@ -23,6 +23,7 @@ const suites = [
   "image-input",
   "message-editor",
   "pi-codex-native",
+  "session-retention",
 ];
 const selected = new Set(process.argv.slice(2));
 const extraRuns = [];
