@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-// Keep this first in settings.packages: session_start is too late for static imports.
+// List this file in settings.extensions, not packages. Pi loads user packages
+// after auto-discovered extensions, too late for their static imports.
 const root = dirname(fileURLToPath(import.meta.url));
 
 const installTimeout = 60_000;
