@@ -16,6 +16,7 @@ import { registerTextVerbosity } from "./provider/text-verbosity.ts";
 import { createWebRunTool, supportsWebRun } from "./tools/web-run/definition.ts";
 import { modelToolAvailability } from "./tools/model-availability.ts";
 import { registerWebCitations } from "./ui/web-citations.ts";
+import { registerReasoningFooter } from "./ui/reasoning-footer.ts";
 import { registerAudio } from "./audio.ts";
 import { Type } from "@earendil-works/pi-ai";
 
@@ -129,6 +130,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 		setContextWindowPreset: (ctx, preset) => contextWindow.setPreset(ctx, preset),
 		openQuota: (ctx) => quota.open(ctx),
 	});
+	registerReasoningFooter(pi);
 	const unsubscribeSettings = subscribeCodexNativeSettings(async (settings) => {
 		fastMode.settingsChanged(settings);
 		await contextWindow.settingsChanged(settings);

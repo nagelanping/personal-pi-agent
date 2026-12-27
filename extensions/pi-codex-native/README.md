@@ -16,6 +16,8 @@ With `openai-codex/gpt-6.3-astra` selected, run `/audio "recording.wav" How many
 
 `/codex reasoningMode ultra` selects the model's multi-agent effort (`xhigh` on GPT-6.3 Astra) and encourages delegation when Pi exposes `subagent`. Use `/codex reasoningMode persistent` for long-running work or `/codex reasoningMode pi` to restore Pi's thinking level. These settings apply to the session, independently of speed.
 
+In persistent mode the Pi 1.12 and `pi-cc-extensions` footers show `persistent` instead of the normal effort. `/thinking` still changes the level you return to. Switching providers or resetting the mode restores the original footer. If the host layout does not expose a compatible footer slot, the extension publishes a separate `codex-native-reasoning` status.
+
 ## Switch Codex speed
 
 Run `/fast` for Fast (`priority`) or `/ultrafast` for Ultra Fast (`ultrafast`). Repeat the same command to return to standard speed, or run the other command to switch tiers. `/fast status` shows the selection. `/fast off` clears either tier.
