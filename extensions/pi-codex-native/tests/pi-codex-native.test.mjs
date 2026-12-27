@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -19,7 +19,7 @@ function isInsideDirectory(directory, path) {
   return fromDirectory !== "" && fromDirectory !== ".." && !fromDirectory.startsWith(`..${sep}`) && !isAbsolute(fromDirectory);
 }
 
-test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers core hooks, tools, and provider", async () => {
+test("pi-codex-native loads with the installed Pi and registers core hooks, tools, and provider", async () => {
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-load-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousFetch = globalThis.fetch;
@@ -153,11 +153,10 @@ test("pi-codex-native local extension loads cleanly with Pi 1.9 and registers co
 test("Pi discovers only ./src/extension.ts, including through a directory link (junction on Windows)", async (t) => {
   const manifest = JSON.parse(readFileSync(EXT_PKG_JSON, "utf8"));
   assert.deepEqual(manifest.pi?.extensions, ["./src/extension.ts"]);
-  assert.equal(
-    existsSync(join(EXT_NODE_MODULES, "@luan.sh", "pi-libtui", "src", "extension.ts")),
-    false,
-    "excluded pi-libtui/src/extension.ts must not exist",
-  );
+  // The published dependency ships its own Pi entry. Neither discovery path
+  // below may register it alongside our extension.
+  const lib = createRequire(EXT_PKG_JSON).resolve("@luan.sh/pi-libtui");
+  assert.equal(basename(lib), "index.ts", "the library import must not resolve to the standalone Pi entry");
 
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-discover-"));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -260,13 +259,19 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
   assert.equal(typeof undici.ProxyAgent, "function");
   assert.equal(typeof undici.WebSocket, "function");
 
-  // Verify host-aliased, xsettings/libactions, and dev-only packages are NOT bundled into local node_modules
+  // Shiki and hast-util-to-html install AST types as production dependencies.
+  const { packages } = JSON.parse(readFileSync(join(EXT_DIR, "package-lock.json"), "utf8"));
+  const lockedTypes = Object.keys(packages)
+    .filter(path => path.startsWith("node_modules/@types/") && !packages[path].dev)
+    .map(path => path.slice("node_modules/@types/".length));
+  assert.deepEqual(readdirSync(join(EXT_NODE_MODULES, "@types")).sort(), lockedTypes.sort());
+
+  // Keep Pi's peers, unrelated extensions and compiler out of the top-level install.
   for (const forbidden of [
     "@earendil-works",
     "@mariozechner",
     "typebox",
     "@sinclair",
-    "@types",
     "typescript",
     "@luan.sh/pi-xsettings",
     "@luan.sh/pi-libactions",
