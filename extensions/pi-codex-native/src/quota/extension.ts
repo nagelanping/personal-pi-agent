@@ -4,6 +4,7 @@ import { ComponentStack, DialogButtonBar, DialogOverlay } from "@luan.sh/pi-libt
 import { getCodexNativeSettings } from "../settings.ts";
 import { CodexQuotaClient, newRedemptionId } from "./client.ts";
 import { createCodexReserveController } from "./reserve.ts";
+import { registerQuotaStatus } from "./status.ts";
 import { canRedeem, formatQuota, quotaText } from "./presentation.ts";
 const REDEEM_ENTRY = "pi-codex-native/reset-credit/v1";
 interface PendingRedemption {
@@ -29,6 +30,7 @@ export function registerQuotaManagement(pi: ExtensionAPI): {
 	dispose(): void;
 } {
 	const client = new CodexQuotaClient();
+	const dispose = registerQuotaStatus(pi, client);
 	const reserve = createCodexReserveController(pi, client);
 	let showing = false;
 	const open = async (ctx: ExtensionContext) => {
@@ -137,6 +139,6 @@ export function registerQuotaManagement(pi: ExtensionAPI): {
 	});
 	return {
 		open,
-		dispose() {},
+		dispose,
 	};
 }

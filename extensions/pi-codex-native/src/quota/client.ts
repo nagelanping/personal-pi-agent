@@ -83,10 +83,16 @@ export class CodexQuotaClient {
 		if (!response.ok) throw new Error(`Codex ${body ? "reset" : "usage"} request failed (HTTP ${response.status})`);
 		return parseJson(await response.text());
 	}
-	async usage(ctx: QuotaContext): Promise<CodexUsageSnapshot> {
+	async usage(ctx: QuotaContext, statusSignal?: AbortSignal): Promise<CodexUsageSnapshot> {
 		const { headers, claims } = await authorization(ctx);
-		const signal = AbortSignal.any([...(ctx.signal ? [ctx.signal] : []), AbortSignal.timeout(10_000)]);
+		statusSignal?.throwIfAborted();
+		const signal = statusSignal ?? AbortSignal.any([...(ctx.signal ? [ctx.signal] : []), AbortSignal.timeout(10_000)]);
 		const result = parseCodexUsagePayload(await this.read("usage", headers, signal));
+		if (typeof claims.accountId === "string") result.accountId = claims.accountId;
+		if (statusSignal) {
+			statusSignal.throwIfAborted();
+			return result;
+		}
 		try {
 			result.resetCredits =
 				parseCodexRateLimitResetCreditsPayload(await this.read("rate-limit-reset-credits", headers, signal)) ??
@@ -94,7 +100,6 @@ export class CodexQuotaClient {
 		} catch {
 			ctx.signal?.throwIfAborted();
 		}
-		if (typeof claims.accountId === "string") result.accountId = claims.accountId;
 		return result;
 	}
 	async reserve(ctx: QuotaContext) {

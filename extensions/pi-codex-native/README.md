@@ -24,6 +24,12 @@ Run `/fast` for Fast (`priority`) or `/ultrafast` for Ultra Fast (`ultrafast`). 
 
 The `/codex fast` and `/codex ultrafast` commands use the same branch-specific selection. Changes apply to the next request. The footer shows the requested tier. Availability and charges depend on the model and account.
 
+## Codex allowance
+
+In an interactive Codex subscription session, `Codex 5h 75% · 7d 40% left` shows **remaining** allowance, not usage. The footer refreshes every minute and after a turn if at least 15 seconds have elapsed. `/codex usage` opens the full view including reset information. If the status does not fit, use `/ccstyle` to move `codex-usage` to a separate footer line.
+
+The background check uses only the official usage endpoint. It does not request reset credits or use Reserve. It clears the status when data is unavailable or you switch providers. Spark models require a matching allowance. Disable `@calesennett/pi-codex-usage` to avoid duplicate polling and writes to the same status key.
+
 ## `web__run` on Windows
 
 `web__run` needs a standalone `web-run.exe`, which the JavaScript dependencies do not include. To use an existing build, set `PI_CODEX_WEB_RUN_BIN` to its full path before starting Pi. Cargo is not needed to run that executable.
