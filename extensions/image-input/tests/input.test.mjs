@@ -38,7 +38,11 @@ function setup({ cwd = process.cwd(), resize, clipboard, mode = 'tui' } = {}) {
     getEditorComponent: () => factory,
     setEditorComponent(f) {
       factory = f;
-      editor = f?.({ requestRender() {}, terminal: { rows: 25 } }, theme, { matches: (data, key) => (key === 'app.clipboard.pasteImage' && ['\x16', '\x1bv'].includes(data)) || (key === 'tui.editor.deleteCharBackward' && data === '\x7f') });
+      editor = f?.({ requestRender() {}, terminal: { rows: 25 } }, theme, {
+        matches: (data, key) => (key === 'app.clipboard.pasteImage' && ['\x16', '\x1bv'].includes(data)) ||
+          (key === 'tui.editor.deleteCharBackward' && data === '\x7f') ||
+          (key === 'tui.input.submit' && data === '\r') || (key === 'app.message.followUp' && data === '\x1b\r'),
+      });
     },
     getEditorText: () => editor.getExpandedText(), setEditorText: t => editor.setText(t),
     notify: text => notices.push(text), setWidget: (_, f) => { widget = f?.({}, theme); },
@@ -73,10 +77,12 @@ test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing 
   const path = join(cwd, '新 图.png');
   writeFileSync(path, png(60));
   const { handlers, editor, widget, key, send, ctx, entries, paste } = setup({ cwd });
-  editor.setText('  !!cat\n');
-  paste(`"${path}"`);
-  await key('f8');
-  assert.equal(editor.getText(), `  !!cat\n"${path}"`);
+  for (const command of ['  !!cat', '/codex', ' /model', '/skill:example']) {
+    editor.setText(`${command}\n`);
+    paste(`"${path}"`);
+    await key('f8');
+    assert.equal(editor.getText(), `${command}\n"${path}"`);
+  }
   editor.setText('');
   paste('这里讨论 ' + path);
   assert.equal(editor.getText(), '这里讨论 ' + path);
@@ -86,6 +92,12 @@ test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing 
   const a = editor.getText();
   assert.match(a, /小图/);
   assert.ok(widget().render(80).join('').includes(a));
+  for (const command of ['!cat', '/codex']) {
+    editor.setText(`${command} ${a}`);
+    editor.handleInput('\r');
+    editor.handleInput('\x1b\r');
+    assert.equal(editor.getText(), `${command} ${a}`);
+  }
   writeFileSync(path, png(90));
   editor.setText(`${a}\n"新 图.png"`);
   await key('f8');
@@ -111,7 +123,11 @@ test('real Pi resize: compaction queue, dequeue and retry, refused original with
   editor.addToHistory(pending);
   editor.setText('');
   editor.handleInput('\x16');
-  const queued = await handlers.input({ text: pending, source: 'interactive', streamingBehavior: 'followUp' }, ctx);
+  const order = [];
+  const [queued] = await Promise.all([pending, 'correction'].map(text =>
+    handlers.input({ text, source: 'interactive', streamingBehavior: 'followUp' }, ctx)
+      .then(result => { order.push(text); return result; })));
+  assert.deepEqual(order, [pending, 'correction']);
   assert.equal(queued.action, 'transform');
   editor.setText(`${queued.text}\n\n${editor.getText()}`);
   await key('f7');
@@ -152,6 +168,7 @@ test('failed preflight never sends partial input or overwrites a newer draft; sh
     editor.handleInput('\x16');
     await key('f7');
     const result = send();
+    await Promise.resolve(); // Allow the queued preflight to start.
     editor.setText('new draft');
     if (shutdown) handlers.session_shutdown({}, ctx);
     assert.equal((await result).action, 'handled');

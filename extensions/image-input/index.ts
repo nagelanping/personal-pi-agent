@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { CustomEditor, resizeImage, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, resizeImage, type ExtensionAPI, type ExtensionContext, type InputEvent, type InputEventResult } from "@earendil-works/pi-coding-agent";
 import { getImageDimensions, truncateToWidth } from "@earendil-works/pi-tui";
 import {
   detectImageMimeType, ImagePreviewMessage, PasteBuffer, readClipboardImage,
@@ -13,6 +13,12 @@ const maxBytes = 24 * 1024 * 1024;
 const cacheLimit = 64 * 1024 * 1024;
 const previewKey = "image-input-preview";
 const small = { maxWidth: 1024, maxHeight: 1024, maxBytes: 1024 * 1024, jpegQuality: 80 };
+
+// Pi can consume commands before input hooks run. A Unix path like /tmp/a.png
+// or /a.png is not a slash command.
+function isCommand(text: string) {
+  return /^(?:!|\/[\p{L}\p{N}_:-]+(?:\s|$))/u.test(text.trimStart());
+}
 
 function load(path: string): LoadedImage {
   const stat = statSync(path);
@@ -31,6 +37,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
   const drafts = new Map<string, ImageAttachment & { submitted?: boolean }>();
   const previews = new Map<string, ImageAttachment[]>();
   let generation = 0;
+  let processing = Promise.resolve();
 
   function reserve(text: string, submitted = true) {
     for (const [, , id] of text.matchAll(marker)) {
@@ -48,12 +55,8 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
 
     // Pi records compaction queue text here, potentially long before input.
     override addToHistory(text: string) {
-      reserve(text);
+      if (!isCommand(text)) reserve(text);
       super.addToHistory(text);
-    }
-
-    private isCommand() {
-      return this.getExpandedText().trimStart().startsWith("!");
     }
 
     private attach(sources: string[] | LoadedImage[], prefix?: string) {
@@ -98,7 +101,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       const text = this.getExpandedText().trimEnd();
       const start = text.lastIndexOf("\n") + 1;
       const paths = imagePaths(text.slice(start), this.cwd, true);
-      if (!paths || this.isCommand()) this.ui.notify("请将图片路径单独放在非命令消息末行，含空格时加引号，再按 F8。", "warning");
+      if (!paths || isCommand(text)) this.ui.notify("请将图片路径单独放在非命令消息末行，含空格时加引号，再按 F8。", "warning");
       else this.attach(paths, text.slice(0, start));
     }
 
@@ -131,11 +134,18 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     override handleInput(data: string) {
       const parsed = this.paste.feed(data);
       if (parsed) {
-        const paths = !this.isCommand() && imagePaths(parsed.content, this.cwd);
+        const paths = !isCommand(this.getExpandedText()) && imagePaths(parsed.content, this.cwd);
         if (paths) this.attach(paths);
         else super.handleInput(PasteBuffer.PASTE_START + parsed.content + PasteBuffer.PASTE_END);
         if (parsed.remaining) this.handleInput(parsed.remaining);
       } else if (!this.paste.isPending()) {
+        if (this.keys.matches(data, "tui.input.submit") || this.keys.matches(data, "app.message.followUp")) {
+          const text = this.getExpandedText();
+          if (isCommand(text) && text.match(marker)) {
+            this.ui.notify("命令不接受图片附件。请移除图片标记，或改用普通消息。", "warning");
+            return;
+          }
+        }
         // At the end of a draft, undo an attachment in one Backspace. Elsewhere
         // leave cursor placement and all editing operations to Pi.
         if (this.shown && this.keys.matches(data, "tui.editor.deleteCharBackward")) {
@@ -148,7 +158,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
           }
         }
         // Let Pi's own onPasteImage handle text/files if no bitmap was found.
-        const clip = this.keys.matches(data, "app.clipboard.pasteImage") && !this.isCommand() && clipboard(maxBytes);
+        const clip = this.keys.matches(data, "app.clipboard.pasteImage") && !isCommand(this.getExpandedText()) && clipboard(maxBytes);
         if (clip && clip.ok) this.attach([{ ...clip.image, originalPath: "剪贴板" }]);
         else if (clip && clip.reason === "too-large") this.ui.notify("剪贴板图片超过 24 MiB。", "warning");
         else super.handleInput(data);
@@ -166,6 +176,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
 
   function reset() {
     generation++;
+    processing = Promise.resolve();
     drafts.clear();
     previews.clear();
     editor?.ui.setWidget(previewKey, undefined);
@@ -196,12 +207,21 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     editor[method]();
   } });
 
-  pi.on("input", async (event, ctx) => {
+  // Pi can deliver a batch of queued inputs concurrently. A later correction
+  // must not overtake a slow resize in this hook. Pi still owns the queues.
+  pi.on("input", (event, ctx) => {
     if (ctx.mode !== "tui" || event.source !== "interactive") return { action: "continue" };
+    const epoch = generation;
+    reserve(event.text);
+    const next = processing.then(() => prepare(event, ctx, epoch));
+    processing = next.then(() => {}, () => {});
+    return next;
+  });
+
+  async function prepare(event: InputEvent, ctx: ExtensionContext, epoch: number): Promise<InputEventResult> {
+    if (epoch !== generation) return { action: "handled" };
     const tags = [...event.text.matchAll(marker)];
     if (!tags.length) return { action: "continue" };
-    reserve(event.text);
-    const epoch = generation;
     const stop = (reason: string) => {
       if (epoch === generation) {
         reserve(event.text, false);
@@ -210,6 +230,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       }
       return { action: "handled" as const };
     };
+    if (isCommand(event.text)) return stop("请在普通消息中附图。");
     const original = tags[0][1] === "原图";
     const model = ctx.model;
     if (!model?.input.includes("image")) return stop("请选择支持图片的模型。");
@@ -236,7 +257,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     if (ctx.model !== model || (original && !ctx.isIdle())) return stop("模型或运行状态已变化，请重试。");
     for (const id of seen) if (!drafts.has(id)) return stop("附件已发送，请重新附图。");
     return { action: "transform", text: event.text, images };
-  });
+  }
 
   // Preview actual normalized blocks, including queued input. Only a random
   // lookup key persists; no extra image, path or custom user message in context.
