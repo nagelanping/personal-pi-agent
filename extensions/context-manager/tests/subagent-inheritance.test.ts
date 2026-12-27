@@ -21,7 +21,7 @@ function fixture() {
   };
 }
 
-test("background launch stays protected and pending until its own terminal record", () => {
+test("background launch and polls remain pending until their own terminal record", () => {
   const { add, sessionManager: sm } = fixture();
   add("delegate");
   const launch = renderBackgroundLaunch({
@@ -43,8 +43,14 @@ test("background launch stays protected and pending until its own terminal recor
   const groups = toolGroups(sm.getBranch(), sm.buildSessionProjection(), new Set(), new Set());
   assert.ok(groups[0].items[0].reason);
   const pending = () => inventory(sm.getBranch()).pending;
+  for (const status of ["queued", "running"]) {
+    sm.appendMessage({
+      role: "toolResult", toolName: "get_subagent_result", toolCallId: status,
+      isError: false, timestamp: 3, details: { agentId: "child", status }, content: [],
+    });
+  }
   sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "other", status: "completed" });
-  assert.match(pending().join(), /spawn/);
+  assert.match(pending().join(), /spawn.*queued.*running/);
   sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "child", status: "completed" });
   assert.deepEqual(pending(), []);
   dispatch("again", { resume: "child", run_in_background: true });

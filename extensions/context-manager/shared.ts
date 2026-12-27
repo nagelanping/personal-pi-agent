@@ -146,12 +146,13 @@ const UNCERTAIN_ERROR_RE =
 
 export type ToolOutcome = "confirmed" | "failed" | "unresolved";
 
-// pi-subagents can choose background mode from the agent definition, without
-// run_in_background in the call. This receipt confirms launch, not completion.
+// Neither a launch receipt nor a running/queued poll confirms completion.
 export function backgroundAgentId(result: { toolName?: unknown; details?: unknown }): string | undefined {
   const d = result.details;
-  if (result.toolName === "subagent" && isRecord(d) && d.status === "background" &&
-      typeof d.agentId === "string" && d.agentId) return d.agentId;
+  if (!isRecord(d) || typeof d.agentId !== "string" || !d.agentId) return;
+  if (result.toolName === "subagent" && d.status === "background") return d.agentId;
+  if (result.toolName === "get_subagent_result" &&
+      (d.status === "running" || d.status === "queued")) return d.agentId;
 }
 
 export function classifyNestedCallStatus(status: unknown): ToolOutcome {
@@ -227,7 +228,8 @@ export function classifyToolResult(
 
   // 3. Error text fallback for uncertain execution outcomes (excluding CLI/arg validation errors).
   if (result.isError === true) {
-    const errText = messageText(result).trim();
+    // A failing Node test suite also prints "ℹ cancelled 0".
+    const errText = messageText(result).replace(/^ℹ cancelled 0\r?$/gm, "").trim();
     if (!NON_UNCERTAIN_ERROR_RE.test(errText) && UNCERTAIN_ERROR_RE.test(errText))
       return "unresolved";
     return "failed";

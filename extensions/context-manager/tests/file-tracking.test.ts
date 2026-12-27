@@ -233,6 +233,8 @@ test('background, cross-meta terminal, failed-unknown write, and error text clas
     'failed',
   );
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'operation canceled' }] }), 'unresolved');
+  assert.equal(classifyToolResult({ isError: true, content: 'ℹ fail 1\r\nℹ cancelled 0\r\n' }), 'failed');
+  assert.equal(classifyToolResult({ isError: true, content: 'timed out\nℹ cancelled 0' }), 'unresolved');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'status: unknown' }] }), 'unresolved');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: '写入结果未知' }] }), 'unresolved');
 });
