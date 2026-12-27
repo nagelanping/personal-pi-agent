@@ -18,6 +18,7 @@ const suites = [
   "standalone",
   "agent-smart-fetch",
   "context-manager",
+  "deepseek-search",
   "hashline-apply-patch",
   "message-editor",
   "pi-codex-native",
