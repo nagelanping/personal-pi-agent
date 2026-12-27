@@ -29,6 +29,8 @@ On Windows, the `wreq-js` 2.3.1 package ships a native binding for x64 only. It 
 
 Supported output formats: `markdown` (default), `html`, `text`, `json`, `raw`. In `raw` mode the tool skips extraction, but the response body is still subject to `maxChars`.
 
+When you supply custom headers, use the final URL: the tool reports HTTP redirects instead of forwarding those headers, even for same-origin redirects. Page refreshes and alternate links keep custom headers only within the original origin (scheme, host and port). Once a link leaves that origin, later requests use default headers even if they return. Without custom headers, HTTP redirects work normally.
+
 Pi cancellation stops active requests and response streams and removes incomplete attachments. A cancelled batch keeps finished results and reports queued requests as cancelled without starting them. Defuddle's extractor requests inherit the signal, but synchronous parsing cannot be interrupted. If a response implementation exposes only a buffered body method, the tool stops waiting for it; the method itself may continue.
 
 ## Settings (`~/.pi/agent/settings.json` or `.pi/settings.json`)

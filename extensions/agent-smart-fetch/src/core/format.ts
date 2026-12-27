@@ -110,7 +110,8 @@ function suggestRetryTimeoutMs(error: FetchError): number | undefined {
 }
 
 export function buildUserFacingFetchErrorSummary(error: FetchError): string {
-  if (error.code === "http_error" && error.statusCode) {
+  // A stopped redirect explains why the client did not follow the server's Location.
+  if (error.code === "http_error" && error.statusCode && error.statusCode >= 400) {
     return `Server responded with ${error.statusCode}${error.statusText ? ` ${error.statusText}` : ""}`;
   }
 

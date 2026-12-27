@@ -1250,15 +1250,18 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       };
     }
 
+    const customHeaders = { ...opts.headers };
+    const hasCustomHeaders = Object.keys(customHeaders).length > 0;
     const fetchOptions: Record<string, unknown> = {
       browser,
       os,
       headers: {
         Accept: resolveAcceptHeader(format),
         "Accept-Language": DEFAULT_ACCEPT_LANGUAGE_HEADER,
-        ...opts.headers,
+        ...customHeaders,
       },
-      redirect: "follow",
+      // Native follow cannot guarantee origin isolation for arbitrary header names.
+      redirect: hasCustomHeaders ? "manual" : "follow",
       timeout: timeoutMs,
       signal,
     };
@@ -1335,7 +1338,10 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       if (!response.ok) {
         await waitForBody(() => cancelResponseBody(response), signal);
         return {
-          error: `Server returned HTTP ${response.status} ${response.statusText} for ${opts.url}.`,
+          error:
+            hasCustomHeaders && [301, 302, 303, 307, 308].includes(response.status)
+              ? `HTTP ${response.status} redirect not followed with custom headers. Use the final URL.`
+              : `Server returned HTTP ${response.status} ${response.statusText} for ${opts.url}.`,
           code: "http_error",
           phase: errorContext.phase,
           retryable: response.status >= 500 || response.status === 429,
@@ -1350,6 +1356,15 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
       }
 
       const finalUrl = response.url ?? opts.url;
+      // Drop headers from the recursive options so a return hop cannot restore them.
+      const automaticOptions = (url: string): FetchOptions => ({
+        ...opts,
+        url,
+        headers:
+          hasCustomHeaders && parsed.origin === new URL(finalUrl).origin && parsed.origin === new URL(url).origin
+            ? customHeaders
+            : undefined,
+      });
       const contentType = response.headers.get("content-type") ?? "";
       const contentDisposition =
         response.headers.get("content-disposition") ?? "";
@@ -1414,7 +1429,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         }
 
         return fetchWithClientRedirects(
-          { ...opts, url: clientSideRedirect },
+          automaticOptions(clientSideRedirect),
           hooks,
           clientSideRedirectCount + 1,
           alternateLinkFallbackCount,
@@ -1506,7 +1521,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
               alternateLinkFallbackCount < MAX_ALTERNATE_LINK_FALLBACKS
             ) {
               return fetchWithClientRedirects(
-                { ...opts, url: alternateLinks[0] },
+                automaticOptions(alternateLinks[0]),
                 hooks,
                 clientSideRedirectCount,
                 alternateLinkFallbackCount + 1,
@@ -1630,7 +1645,7 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
         }
 
         return fetchWithClientRedirects(
-          { ...opts, url: alternateLinks[0] },
+          automaticOptions(alternateLinks[0]),
           hooks,
           clientSideRedirectCount,
           alternateLinkFallbackCount + 1,

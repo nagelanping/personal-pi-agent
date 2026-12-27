@@ -807,6 +807,74 @@ function htmlResponse(url: string, html: string) {
   };
 }
 
+test("refresh and both alternate paths drop custom headers permanently on origin changes", async (t) => {
+  forbidNetwork(t);
+  const { createDefuddleFetch } = await loadCore();
+  const url = "https://a.invalid/start";
+  const headers = Object.freeze({ Authorization: "mock", "X-Project": "mock", Accept: "custom" });
+  const refresh = (target: string) => `<meta http-equiv="refresh" content="0;url=${target}">`;
+  for (const [format, target, type] of [
+    ["markdown", "https://b.invalid/page", ""],
+    ["markdown", "https://a.invalid:8443/page", "text/markdown"],
+    ["json", "http://a.invalid/page", "application/json"],
+  ] as const) {
+    const pages = [
+      refresh("https://A.invalid:443/local"),
+      type ? `<html><head><link rel="alternate" type="${type}" href="${target}"></head><body></body></html>` : refresh(target),
+      refresh("https://a.invalid/back"),
+      '{"done":true}',
+    ];
+    const calls: Record<string, unknown>[] = [];
+    const fetch = createDefuddleFetch({
+      async fetch(url, options) {
+        calls.push({ url, headers: options.headers, redirect: options.redirect });
+        return htmlResponse(url, pages.shift()!);
+      },
+      defuddle: async () => ({ wordCount: 0 }),
+      getProfiles: () => [],
+    });
+    const result = await fetch({ url, format, headers });
+    assert.ok("content" in result);
+    const defaults = calls[2].headers as Record<string, string>;
+    assert.deepEqual(Object.keys(defaults).sort(), ["Accept", "Accept-Language"]);
+    assert.notEqual(defaults.Accept, headers.Accept);
+    const custom = { ...defaults, ...headers };
+    assert.deepEqual(calls, [
+      { url, headers: custom, redirect: "manual" },
+      { url: "https://a.invalid/local", headers: custom, redirect: "manual" },
+      { url: target, headers: defaults, redirect: "follow" },
+      { url: "https://a.invalid/back", headers: defaults, redirect: "follow" },
+    ]);
+  }
+});
+
+test("HTTP redirects stop with custom headers but retain native follow for empty or absent headers", async (t) => {
+  forbidNetwork(t);
+  const { createDefuddleFetch, buildUserFacingFetchErrorSummary } = await loadCore();
+  const url = "https://a.invalid/start";
+  const modes: unknown[] = [];
+  const fetch = createDefuddleFetch({
+    async fetch(url, options) {
+      modes.push(options.redirect);
+      return {
+        ...htmlResponse(url, ""), ok: false, status: 302, statusText: "Found",
+        headers: new Headers({ location: "https://b.invalid/" }),
+      };
+    },
+    defuddle: async () => assert.fail("Unexpected extraction"),
+    getProfiles: () => [],
+  });
+  const result = await fetch({ url, headers: { "X-Project": "mock" } });
+  assert.ok("error" in result);
+  assert.equal(result.code, "http_error");
+  assert.equal(result.statusCode, 302);
+  assert.match(result.error, /not followed with custom headers/);
+  assert.equal(buildUserFacingFetchErrorSummary(result), result.error);
+  await fetch({ url, headers: {} });
+  await fetch({ url });
+  assert.deepEqual(modes, ["manual", "follow", "follow"]);
+});
+
 test("oEmbed 404 detection is request-scoped in extracted and raw output", async (t) => {
   const { createDefuddleFetch } = await loadCore();
   const html = "<html><body><p>Example page</p></body></html>";
