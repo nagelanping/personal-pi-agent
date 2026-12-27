@@ -12,7 +12,7 @@
 |---|---|---|
 | `pi-codex-native` | 默认模型的请求、持续模式、原生压缩、音频、联网和额度。与上下文管理、底栏、缓存改写均有交互。 | **核心，本地维护**。额度查询与账号校验共用同一客户端；不再运行另一个额度插件。 |
 | `context-manager` | 长任务的折叠、召回、压缩恢复与用量提醒。识别子代理通知和终态，也读取编辑工具的完成记录。 | **核心，本地维护**。以 Pi 的分支投影为准，不接管子代理调度。 |
-| `@gotgenes/pi-subagents` | 调度、前后台执行、提问、继续任务和独立会话。 | **核心，社区维护**。固定已验证版本，保留两份分别维护的兼容补丁。 |
+| `@gotgenes/pi-subagents` | 调度、前后台执行、提问、继续任务和独立会话。 | **核心，社区维护**。固定已验证版本，保留一份适配系统提示和可选历史继承的补丁。 |
 | `pi-hashline-edit-pro` 与 `hashline-apply-patch` | 前者提供锚点、冲突检测和撤销，后者让支持原生补丁的模型共享编辑记录。两个入口共享写入和撤销实现。 | **核心，配套维护**。上游负责编辑器，本地保留补丁入口。升级须一起验证。 |
 | `00-local-deps.ts` | 只在启动时检查本地扩展的直接运行依赖，安装时序决定冷启动能否成功。 | **本机必要**。只检查受信任的用户扩展目录，不承担 npm 插件升级或损坏依赖修复。 |
 | `image-input` 与 `pi-image-paste` | 拖图、截图、原图选择和预览。需要独占主输入框。 | 本地掌握输入和发送规则，固定使用社区包的剪贴板、格式识别和预览组件。 |
@@ -50,7 +50,7 @@ Pi 内置的 `llama.cpp`、`codemode`、`tool-search` 和 `mcp` 不计入 npm �
 | [pi-image-paste](https://registry.npmjs.org/pi-image-paste) | 1.0.0 / 同版 | 06-11 | 0 | [公开仓库不可查](https://github.com/tuanhung303/pi-image-paste) | 三个版本均在 06-11 发布，维护证据最弱。原编辑器提前压缩图片并操作内部状态，仅复用固定版组件。 |
 | [@calesennett/pi-codex-usage](https://registry.npmjs.org/@calesennett%2Fpi-codex-usage) | 0.1.14 / 同版 | 08-26 | 0 | [10-03](https://github.com/calesennett/pi-codex-usage/commit/32a6fb31c3) | 近期提交为认证说明，功能迭代较慢。支持窗口变化和并发合并，但无显式请求超时，其他模型下也轮询。停用。 |
 
-11 个 `latest` 均未标记弃用。可查询的上游仓库均未归档；几个月没有发布不足以认定无人维护。逐包核对下载包与本机锁文件的 SHA-512，再比较发行包中的 JS、TS、JSON、技能文件与安装副本。已知差异集中在子代理的 `context.ts`、`types.ts` 和 `prompts.ts`，可由[两份补丁](context-manager/compat/)解释。这个范围不含所有传递依赖、原生二进制或上游完整测试。
+11 个 `latest` 均未标记弃用。可查询的上游仓库均未归档；几个月没有发布不足以认定无人维护。逐包核对下载包与本机锁文件的 SHA-512，再比较发行包中的 JS、TS、JSON、技能文件与安装副本。已知差异集中在子代理的 `context.ts`、`types.ts` 和 `prompts.ts`，可由[同一份补丁](context-manager/compat/pi-subagents-27.0.0.patch)解释。这个范围不含所有传递依赖、原生二进制或上游完整测试。
 
 ## 子代理：主任务交代意图，子任务按需核实
 

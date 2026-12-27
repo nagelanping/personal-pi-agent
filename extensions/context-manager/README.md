@@ -44,29 +44,24 @@ node "$HOME\.pi\agent\extensions\context-manager\read-session.mjs" $parentFile $
 
 ### 子代理兼容补丁
 
-系统提示与对话历史分开处理。即使不继承对话，`@gotgenes/pi-subagents` 的默认 `full` 策略也会沿用父会话的部分系统提示。[系统提示补丁](compat/pi-subagents-27.0.0-prompt.patch)识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段，使子会话只列出自己的模型和技能，并在切换工作目录时使用对应的项目规则。
+本机使用 `@gotgenes/pi-subagents@27.0.0` 和[对应的兼容补丁](compat/pi-subagents-27.0.0.patch)。默认不继承父对话，保留按任务显式开启的选项。补丁分别处理两种内容：
 
-`@gotgenes/pi-subagents` 27.0.0 只在 `inherit_context` 开启时构造父对话文本。原版从原始分支读取；[27.0.0 补丁](compat/pi-subagents-27.0.0.patch)改用会话投影，限用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。它不复制 Codex 请求链或服务端压缩窗口。
+- 系统提示：识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段。子代理使用自己的模型和技能说明；工作目录不同时，按子目录所在项目加载规则。
+- 对话历史：只在开启 `inherit_context` 时读取 Pi 的分支投影，提取最近的用户、助手文字和当前压缩摘要，历史正文最多 24,000 个 UTF-16 代码单元。不复制 Codex 请求链或服务端压缩窗口。
 
-从 `~/.pi/agent` 为原版 27.0.0 应用两个补丁。已有历史补丁时只指定 `-prompt.patch` 文件。加上 `--check` 可先检查能否应用，`--reverse --check` 可检查是否已经应用。
+在 `~/.pi/agent` 下用 Git 检查安装副本。以下命令适用于 Bash 和 PowerShell：
 
 ```sh
-git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
-  extensions/context-manager/compat/pi-subagents-27.0.0.patch \
-  extensions/context-manager/compat/pi-subagents-27.0.0-prompt.patch
+git apply --reverse --check --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-27.0.0.patch
 ```
 
-Windows 原生 PowerShell（使用 Git for Windows）。当前目录不要求是 Git 仓库：
+检查通过表示已安装，**无需重复应用**。为原版 27.0.0 安装时，先在下列命令中加 `--check` 预检；部分修改过的副本应先核对差异，不强行覆盖。
 
-```powershell
-Set-Location "$HOME\.pi\agent"
-$base = 'extensions/context-manager/compat/pi-subagents-27.0.0'
-git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents "$base.patch" "$base-prompt.patch"
+```sh
+git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-27.0.0.patch
 ```
 
-如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。打补丁后重启 Pi。重装会覆盖修改；升级时先确认上游是否仍需补丁，不要直接套用旧版本。
-
-`context-manager` 不依赖 `pi-subagents`。启动时若通过 `subagents:settings` 定位到该包，会校验 27.0.0 的 `context.ts` 和 `prompts.ts`（换行统一为 LF 后计算 SHA-256）；旧版 26.0.2 仅校验前者。未知版本或校验未通过时 Pi 报告错误，仍会继续启动，**不会自动禁止继承**。此时避免使用 `inherit_context`，并核对跨目录子任务的项目规则。
+应用后重启 Pi。重装可能覆盖补丁；升级前需核实上游是否仍需适配。`context-manager` 可独立使用。若启动时通过 `subagents:settings` 定位到该包，会校验 27.0.0 的 `context.ts` 和 `prompts.ts`（换行统一为 LF 后计算 SHA-256）；旧版 26.0.2 仅校验前者。未知版本或校验失败会报错，但不会阻止启动。此时避免使用 `inherit_context`，并核对跨目录任务的项目规则。
 
 ## 目录结构
 
@@ -271,28 +266,4 @@ native 保留两次尝试：
 
 集成测试默认按 `BUN_INSTALL`（未设时回退到用户主目录下的 `.bun`）查找 `install/global/node_modules` 中的 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
-在 agent 目录用 Bash 运行：
-
-```bash
-CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
-PI_CACHE_RETENTION=long CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts
-node --test extensions/context-manager/tests/*.test.mjs
-bun test extensions/context-manager/tests/*.test.ts
-```
-
-Windows 原生 PowerShell：
-
-```powershell
-Set-Location "$HOME\.pi\agent"
-$env:CONTEXT_MANAGER_SELFTEST = '1'
-$env:PI_CACHE_RETENTION = $null
-bun extensions/context-manager/index.ts
-$env:PI_CACHE_RETENTION = 'long'
-bun extensions/context-manager/index.ts
-$env:CONTEXT_MANAGER_SELFTEST = $null
-$env:PI_CACHE_RETENTION = $null
-$nodeTests = (Get-ChildItem extensions/context-manager/tests/*.test.mjs).FullName
-$bunTests = (Get-ChildItem extensions/context-manager/tests/*.test.ts).FullName
-node --test @nodeTests
-bun test @bunTests
-```
+在 agent 目录执行 `node extensions/tests/run.mjs context-manager`，由统一入口按运行时分配用例。仅在调试缓存策略时单独启用 `CONTEXT_MANAGER_SELFTEST=1` 并使用 Bun 运行 `extensions/context-manager/index.ts`，分别检查默认环境与 `PI_CACHE_RETENTION=long`。
