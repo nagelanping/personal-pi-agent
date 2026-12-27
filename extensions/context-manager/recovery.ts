@@ -59,7 +59,7 @@ export function inventory(branch: readonly SessionEntry[]) {
   const unread = new Set<string>();
   const pending = new Map<string, string>();
   const supersededPending: string[] = [];
-  const callArgs = new Map<string, Record<string, unknown>>();
+  const calls = new Map<string, { args: Record<string, unknown>; started?: number }>();
   const effectiveBranch: SessionEntry[] = [];
   const selected: string[] = [];
   const unverifiedFiles = new Set<string>();
@@ -96,19 +96,28 @@ export function inventory(branch: readonly SessionEntry[]) {
             const prior = pending.get(b.id);
             if (prior) supersededPending.push(prior);
             pending.set(b.id, `${b.name} (${b.id}, entry=${e.id})`);
-            callArgs.delete(b.id);
-            if (isRecord(b.arguments)) callArgs.set(b.id, b.arguments);
+            calls.delete(b.id);
+            if (isRecord(b.arguments)) {
+              // A parallel batch buffers results until all tools return. A terminal
+              // record may land between a poll and its stale "running" receipt.
+              const poll = b.name === "get_subagent_result" && !prior &&
+                !m.content.some(c => c.type === "toolCall" && c.name === "subagent" && c.arguments?.resume);
+              calls.set(b.id, { args: b.arguments, started: poll ? i : undefined });
+            }
           }
     }
     if (m.role === "toolResult") {
+      const call = calls.get(m.toolCallId);
       const outcome = classifyToolResult(
         m as unknown as Record<string, unknown>,
-        callArgs.get(m.toolCallId),
+        call?.args,
       );
-      callArgs.delete(m.toolCallId);
+      calls.delete(m.toolCallId);
       // A resume reuses the agent ID; an earlier record cannot settle it.
       const agentId = backgroundAgentId(m);
-      if (outcome === "unresolved" && !(agentId && (lastAgentOutcome.get(agentId) ?? -1) > i))
+      const since = m.toolName === "get_subagent_result" && call?.args.agent_id === agentId
+        ? call?.started ?? i : i;
+      if (outcome === "unresolved" && !(agentId && (lastAgentOutcome.get(agentId) ?? -1) > since))
         pending.set(
           m.toolCallId,
           `${m.toolName} (${m.toolCallId}, result=${e.id})`,

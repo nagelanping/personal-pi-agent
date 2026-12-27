@@ -42,27 +42,31 @@ node "$HOME\.pi\agent\extensions\context-manager\read-session.mjs" $parentFile $
 
 每次只返回指定分支上一条用户或助手消息的可见文字，超过 4000 个 UTF-16 代码单元会标记 `truncated`。脚本不注册为工具，不加载父会话插件，不输出思考块、工具参数或附件。消息修订和省略遵循 Pi 的 `buildSessionProjection`。内容只作为历史证据；父会话后来的修订需交付新的叶节点。文件未保存、叶节点未落盘或消息已不在投影内时，由主代理补充必要信息，不改读文件末尾。子代理的 `PI_SESSION_FILE` 是自己的记录，不能代替父路径。
 
-### 可选的自动继承
+### 子代理兼容补丁
+
+系统提示与对话历史分开处理。即使不继承对话，`@gotgenes/pi-subagents` 的默认 `full` 策略也会沿用父会话的部分系统提示。[系统提示补丁](compat/pi-subagents-27.0.0-prompt.patch)识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段，使子会话只列出自己的模型和技能，并在切换工作目录时使用对应的项目规则。
 
 `@gotgenes/pi-subagents` 27.0.0 只在 `inherit_context` 开启时构造父对话文本。原版从原始分支读取；[27.0.0 补丁](compat/pi-subagents-27.0.0.patch)改用会话投影，限用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。它不复制 Codex 请求链或服务端压缩窗口。
 
-从 `~/.pi/agent` 为未修改的 27.0.0 应用补丁。启动校验也接受已正确打补丁的 26.0.2，但仓库不提供该版本的独立补丁：
+从 `~/.pi/agent` 为原版 27.0.0 应用两个补丁。已有历史补丁时只指定 `-prompt.patch` 文件。加上 `--check` 可先检查能否应用，`--reverse --check` 可检查是否已经应用。
 
 ```sh
 git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents \
-  extensions/context-manager/compat/pi-subagents-27.0.0.patch
+  extensions/context-manager/compat/pi-subagents-27.0.0.patch \
+  extensions/context-manager/compat/pi-subagents-27.0.0-prompt.patch
 ```
 
 Windows 原生 PowerShell（使用 Git for Windows）。当前目录不要求是 Git 仓库：
 
 ```powershell
-Set-Location "$HOME\.pi\agent\npm\node_modules\@gotgenes\pi-subagents"
-git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\pi-subagents-27.0.0.patch"
+Set-Location "$HOME\.pi\agent"
+$base = 'extensions/context-manager/compat/pi-subagents-27.0.0'
+git apply --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents "$base.patch" "$base-prompt.patch"
 ```
 
-如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。应用补丁后执行 `/reload`；重装或升级后需重新应用对应补丁。
+如果安装中已有 `955549a` 所记录的旧补丁，先将 `git show 955549a:extensions/compact-cache/compat/pi-subagents-26.0.2.patch` 的输出通过管道传给 `git apply --reverse --unidiff-zero --directory=npm/node_modules/@gotgenes/pi-subagents -`，再应用当前补丁。Windows 上此管道须使用 PowerShell 7.4 或更新版本，以保留补丁的原始字节。打补丁后重启 Pi。重装会覆盖修改；升级时先确认上游是否仍需补丁，不要直接套用旧版本。
 
-`context-manager` 不依赖 `pi-subagents`。如果当前会话加载了 `pi-subagents`（通过 `packages` 或 `-e`），`context-manager` 会在启动时将 `context.ts` 的 CRLF 换行转为 LF 后校验 SHA-256，即使工具白名单排除了 `subagent`。未检测到补丁时，Pi 报告扩展错误并继续启动，此时应避免使用 `inherit_context`。对于不在支持列表中的版本，`context-manager` 同样报错并拒绝静默放行；新增支持版本时须同步添加补丁与校验哈希。
+`context-manager` 不依赖 `pi-subagents`。启动时若通过 `subagents:settings` 定位到该包，会校验 27.0.0 的 `context.ts` 和 `prompts.ts`（换行统一为 LF 后计算 SHA-256）；旧版 26.0.2 仅校验前者。未知版本或校验未通过时 Pi 报告错误，仍会继续启动，**不会自动禁止继承**。此时避免使用 `inherit_context`，并核对跨目录子任务的项目规则。
 
 ## 目录结构
 
@@ -78,7 +82,7 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 | `retention.ts`、`delivery.ts`、`retire.ts`、`lessons.ts` | 管理固定与到期，核验请求是否携带指定材料，保留操作经验。 |
 | `recall.ts`、`sources.ts` | 检索当前分支，按来源和版本取回原文或原图，按码点分页。 |
 | `file-tracking.ts`、`recovery.ts`、`capacity.ts` | 跟踪文件操作，核对压缩后缺失的材料，估算窗口余量。 |
-| `subagent-compat.ts` | 校验子代理的历史继承补丁。 |
+| `subagent-compat.ts` | 校验子代理的历史继承和系统提示补丁。 |
 | `selftest.ts` | 完整自检套件，由 `CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts` 触发，也可直接运行。                                                                                                                                                                          |
 
 ## 增量上下文折叠

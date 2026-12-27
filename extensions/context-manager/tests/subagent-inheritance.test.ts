@@ -1,6 +1,7 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { buildParentContext } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts";
+import { buildAgentPrompt } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/session/prompts.ts";
 import { renderBackgroundLaunch } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/tools/background-spawner.ts";
 import { SUBAGENT_RECORD_ENTRY } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/persisted-record.ts";
 import { toolGroups } from "../groups.ts";
@@ -51,12 +52,41 @@ test("background launch and polls remain pending until their own terminal record
   }
   sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "other", status: "completed" });
   assert.match(pending().join(), /spawn.*queued.*running/);
+  const poll = { type: "toolCall", name: "get_subagent_result", id: "poll", arguments: { agent_id: "child" } };
+  const receipt = { role: "toolResult", toolName: poll.name, toolCallId: poll.id,
+    isError: false, timestamp: 5, details: { agentId: "child", status: "running" }, content: [] };
+  sm.appendMessage({ role: "assistant", stopReason: "toolUse", timestamp: 4, content: [poll] });
   sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "child", status: "completed" });
+  sm.appendMessage(receipt); // Parallel batch flushes after the child finished.
   assert.deepEqual(pending(), []);
   dispatch("again", { resume: "child", run_in_background: true });
-  assert.match(pending().join(), /again/);
+  sm.appendMessage({ role: "assistant", stopReason: "toolUse", timestamp: 6, content: [poll] });
+  sm.appendMessage(receipt);
+  assert.match(pending().join(), /again.*poll/);
   sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "child", status: "error" });
   assert.deepEqual(pending(), []);
+});
+
+test("Pi renders only the child's model, skill catalogue and applicable project instructions", async () => {
+  const { buildSystemPrompt } = await import(hostModuleURL("core/system-prompt.js"));
+  const skill = (name: string) => ({ name, description: name, filePath: `/${name}/SKILL.md` });
+  const cwd = "C:\\parent";
+  const systemPrompt = buildSystemPrompt({
+    cwd, model: { name: "Parent", id: "p", provider: "mock" }, skills: [skill("old-skill")],
+    contextFiles: [{ path: "C:\\parent\\AGENTS.md", content: "old-project" }],
+  });
+  for (const dir of [cwd, "C:\\child"]) {
+    const customPrompt = buildAgentPrompt(
+      { name: "worker", promptMode: "append", systemPrompt: "" }, dir,
+      { isGitRepo: false, branch: "", platform: "win32" }, { systemPrompt, cwd }, () => "new-project",
+    );
+    const child = buildSystemPrompt({ customPrompt, cwd: dir, skills: [skill("new-skill")],
+      model: { name: "Child", id: "c", provider: "mock" } });
+    assert.doesNotMatch(child, /old-skill|model Parent/);
+    assert.match(child, /new-skill[\s\S]+model Child/);
+    assert.equal(child.includes("old-project"), dir === cwd);
+    assert.equal(child.includes("new-project"), dir !== cwd);
+  }
 });
 
 test("inheritance uses replacements, omissions and the active compaction boundary", () => {

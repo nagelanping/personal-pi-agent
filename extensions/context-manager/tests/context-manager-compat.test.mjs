@@ -376,6 +376,7 @@ test("context-manager compatibility with installed Pi", async () => {
 
     const subagentsDir = join(temp, "subagents");
     const subagentContext = join(subagentsDir, "src", "session", "context.ts");
+    const subagentPrompts = join(subagentsDir, "src", "session", "prompts.ts");
     mkdirSync(join(subagentsDir, "src", "session"), { recursive: true });
     const subagentCommand = (source) => ({
       name: "subagents:settings",
@@ -388,13 +389,11 @@ test("context-manager compatibility with installed Pi", async () => {
         manifest,
         JSON.stringify({ name: "@gotgenes/pi-subagents", version }),
       );
-    const patchedContext = readFileSync(
-      join(
-        agentDir,
-        "npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts",
-      ),
+    const installedSource = (file) => readFileSync(
+      join(agentDir, "npm/node_modules/@gotgenes/pi-subagents/src/session", file),
       "utf8",
     ).replaceAll("\r\n", "\n");
+    const patchedContext = installedSource("context.ts");
     for (const version of ["26.0.2", "27.0.0"]) {
       writeManifest(version);
       writeFileSync(subagentContext, "unpatched context");
@@ -410,6 +409,13 @@ test("context-manager compatibility with installed Pi", async () => {
             `${version.replaceAll(".", "\\.")} context patch not detected`,
           ),
         );
+      }
+      if (version === "27.0.0") {
+        writeFileSync(subagentContext, patchedContext);
+        writeFileSync(subagentPrompts, "unpatched prompts");
+        await start();
+        assert.match(extensionErrors.pop()?.error ?? "", /prompts patch not detected/);
+        writeFileSync(subagentPrompts, installedSource("prompts.ts").replaceAll("\n", "\r\n"));
       }
       for (const [name, lineEnding] of [
         ["LF", "\n"],

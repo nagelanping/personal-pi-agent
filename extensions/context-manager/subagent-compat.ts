@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const PACKAGE_SOURCE = "npm:@gotgenes/pi-subagents";
-// Supported versions and SHA-256 of patched src/session/context.ts with LF line endings.
-const PATCHED_CONTEXTS: Record<string, string> = {
-  "26.0.2": "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7",
-  "27.0.0": "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7",
+// Patched src/session files, normalized to LF before hashing.
+const context = "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead7";
+const patches: Record<string, Record<string, string>> = {
+  "26.0.2": { context },
+  "27.0.0": { context, prompts: "33ac08a2bf99c00bdd17e492fa303070ec185316ab9940b3a44127d1f1f6486f" },
 };
 
 export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
@@ -51,8 +52,7 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
       }
 
       const version = manifest.version ?? "unknown";
-      const expectedHash = PATCHED_CONTEXTS[version];
-      if (!expectedHash) {
+      if (!Object.hasOwn(patches, version)) {
         throw new Error(
           `context-manager: @gotgenes/pi-subagents ${version} is not supported. ` +
             "Do not use inherit_context until a patch for this version is added to " +
@@ -61,16 +61,13 @@ export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
         );
       }
 
-      const contextFile = join(srcDir, "session", "context.ts");
-      const context = readFileSync(contextFile, "utf8").replaceAll(
-        "\r\n",
-        "\n",
-      );
-      const hash = createHash("sha256").update(context).digest("hex");
-      if (hash !== expectedHash) {
+      for (const [file, expected] of Object.entries(patches[version])) {
+        const code = readFileSync(join(srcDir, "session", `${file}.ts`), "utf8").replaceAll("\r\n", "\n");
+        if (createHash("sha256").update(code).digest("hex") === expected) continue;
         throw new Error(
-          `context-manager: @gotgenes/pi-subagents ${version} context patch not detected. ` +
-            "Do not use inherit_context until the patch is applied and Pi reloaded. " +
+          `context-manager: @gotgenes/pi-subagents ${version} ${file} patch not detected. ` +
+            (file === "context" ? "Do not use inherit_context. " : "Children may inherit stale parent model and skills. ") +
+            "Apply the matching patch and restart Pi. " +
             "See extensions/context-manager/README.md.",
         );
       }
