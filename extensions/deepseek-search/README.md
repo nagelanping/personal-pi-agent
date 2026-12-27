@@ -1,6 +1,6 @@
 # DeepSeek 网页搜索与抓取
 
-本地维护 [pi-deepseek-search 1.2.2](https://github.com/bxff/pi-deepseek-search/tree/5b5f3f3f34) 的文本搜索和单页抓取功能，沿用 [MIT 许可](LICENSE)。Pi 提供运行依赖。`settings.json` 中用 `./extensions/deepseek-search/index.ts` 代替 `npm:pi-deepseek-search`，不要同时加载两个入口。
+本地维护 [pi-deepseek-search 1.2.2](https://github.com/bxff/pi-deepseek-search/tree/5b5f3f3f34) 的文本搜索和单页抓取功能，沿用 [MIT 许可](LICENSE)。Pi 自动发现本地入口并提供运行依赖。不要在 `settings.json` 中同时启用 `npm:pi-deepseek-search`。
 
 用 Pi 的 `/login` 配置官方 DeepSeek 服务，或设置 `DEEPSEEK_API_KEY`。搜索服务固定为 `https://api.deepseek.com`，不复用第三方网关或 Anthropic 的令牌。当前对话可以使用其他模型。
 
