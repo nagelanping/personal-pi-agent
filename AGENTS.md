@@ -63,8 +63,8 @@ git commit 默认使用声明式提交，说明内容保持自明性。
 
 - `smart_fetch` 本地进行经过内容提取优化、模拟指纹、特定网站优化、多种输出格式的网页内容抓取，
   `smart_batch_fetch` 进行对应的批量抓取。
-- `web_search` `web_fetch`（DeepSeek 搜索工具）快速单次查证；
-  query 上限 128 字符，无时间、主题、条数、多 URL 控制，fetch 输出 Markdown 转义冗余。
+- `web_search` 用 DeepSeek 检索公开资料，支持 `site:`、`after:`、`before:`，独立接口可选 `count`（1～50）。
+  `web_fetch` 由 DeepSeek 抓取单个公开 URL。两个独立接口均按成功且有结果的请求计费，不提交私有链接、凭据或完整对话。
 - `tvly`（uv tool）使用 Tavily 进行网络检索，包括：
   search 搜索互联网内容，extract 抓取特定网页内容，map 查看网站下所有的 URL 链接，crawl 深度爬取网站下内容。
   时间、主题、条数、多 URL、query 聚焦齐全，Markdown 干净。
@@ -72,7 +72,9 @@ git commit 默认使用声明式提交，说明内容保持自明性。
 
 ## Subagents（主 agent 可用）
 
-面对复杂任务时，按情况适当使用 subagents。主 agent 派发任务时显式声明自己的身份。
+面对复杂任务时，按需使用子代理。主代理派发时声明身份，默认不继承对话。
+派发前先想：只看代码，最可能做出哪个合理但不符合机主意图的选择？交代目标、验收方式和权限边界，补上会改变这个选择的偏好、例外、失败原因或并行改动。给出证据位置，不复制整段历史；独立审查不预设结论。
+需要核对原话时，只交付指定父会话路径、叶节点和消息 ID，按 `~/.pi/agent/extensions/context-manager/README.md` 查阅。新约束及时用 `steer_subagent` 补给运行中的代理；用 `resume` 回答已停下的代理。合入前对照机主原始要求复核子代理的关键假设。
 
 - Qwen4-35B-A3B 本地模型。
   适合：简单琐碎小任务（low/high），作为请求测试 LLM（low）。
