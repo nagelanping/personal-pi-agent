@@ -17,7 +17,7 @@
 
 `usage-reminder.ts` 在新请求开始前和成功的模型轮次结束时检查 Pi 的上下文估值。达到 200k、400k、600k、800k token 时，向模型追加一条简短提醒，不弹窗、不自行调用模型或压缩。一次跨过多档只提示最高档。估值未知时等待下一次有效读数。
 
-提醒跟随分支记录，重载、模型切换和折叠后不会重复提示已到达的档位。完整压缩后按新窗口重新计数。主会话和每个子会话各自计数。提醒不切断可折叠的工具组，其他扩展的消息仍保留边界。
+提醒跟随分支记录，重载、模型切换和折叠后不会重复提示已到达的档位。完整压缩后按新窗口重新计数。主会话和每个子会话各自计数。
 
 ## 加载配置
 
@@ -35,7 +35,7 @@ node ~/.pi/agent/extensions/context-manager/read-session.mjs "$parentFile" "$lea
 
 ### 可选的自动继承
 
-`@gotgenes/pi-subagents` 27.0.0 只在 `inherit_context` 开启时构造父对话文本。原版从原始分支读取；[27.0.0 补丁](compat/pi-subagents-27.0.0.patch)改用会话投影，限用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。它不复制 Codex 请求链或服务端压缩窗口。后台子代理通知仍作为折叠边界，避免吞掉尚未领取的结果提示。
+`@gotgenes/pi-subagents` 27.0.0 只在 `inherit_context` 开启时构造父对话文本。原版从原始分支读取；[27.0.0 补丁](compat/pi-subagents-27.0.0.patch)改用会话投影，限用户消息、助手消息和当前压缩摘要，保留最近最多 24,000 个 UTF-16 代码单元的历史正文。它不复制 Codex 请求链或服务端压缩窗口。
 
 从 `~/.pi/agent` 为未修改的 27.0.0 应用补丁。启动校验也接受已正确打补丁的 26.0.2，但仓库不提供该版本的独立补丁：
 
@@ -94,6 +94,8 @@ git apply --unidiff-zero -p1 "$HOME\.pi\agent\extensions\context-manager\compat\
 `projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。自动预览默认关闭。
 
 ### 当前请求内的工具组
+
+长任务只有一条用户消息时，完整回合的 `totalFoldableTokens` 可能一直为零。此时看 `groups` 和跨页合计 `totalGroupTokens`（普通候选结果的估值，不含受保护项，也未扣除提要开销）。上下文提醒、子代理进度和完成通知、仅增删工具的空正文声明不会遮住同一请求中更早的已闭合工具组。这些条目不会被改写，也不能把它们前后的调用和结果拼成一组。含子代理通知的完整回合仍不开放整体折叠；新的用户请求、其他自定义消息和系统指令仍会分段。没有工具结果的推理链不做强行切割。
 
 `context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups`、当前活跃工具能力（`capabilities` / `foldingSupported`）和最近的工作集操作 `operations`。组内列出结果 ID、逐项工具与语义参数目标摘要（`items`）、受保护项及原因、普通可折叠估计 token 数（`tokens`）及任务独占可挂起 token 数（`suspendableTokens`）。分页沿用 `offset`、`limit`，`nextOffset` 同时覆盖工具组与旧回合。每次查询生成新计划，短 ID 只适用于对应计划。
 

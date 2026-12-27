@@ -10,6 +10,16 @@ export interface ToolGroup {
 }
 
 const management = new Set(["context_status", "fold_context", "recall_context", "manage_context"]);
+// Announcements are not a new human request. Keep them in place without
+// making earlier, already paired results unreachable in long autonomous runs.
+const notices = new Set([USAGE_REMINDER, "subagent-notification", "subagent-update"]);
+
+function toolDeclaration(message: object): boolean {
+  if (!isRecord(message) || message.role !== "system" || message.content !== "") return false;
+  const { toolsAdded = [], toolsRemoved = [] } = message;
+  return Array.isArray(toolsAdded) && Array.isArray(toolsRemoved) && toolsAdded.length + toolsRemoved.length > 0 &&
+    Object.keys(message).every(key => ["role", "timestamp", "content", "toolsAdded", "toolsRemoved"].includes(key));
+}
 
 function sameExceptShortenedFold(raw: readonly unknown[], projected: readonly unknown[]): boolean {
   if (raw.length !== projected.length) return false;
@@ -75,12 +85,14 @@ export function toolGroups(
   for (let i = start; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edited.add(e.targetId);
-    if (e.type === "branch_summary" || (e.type === "custom_message" && e.customType !== USAGE_REMINDER) ||
-        (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role)))
+    if (e.type === "branch_summary" || (e.type === "custom_message" && !notices.has(e.customType)) ||
+        (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role) && !toolDeclaration(e.message)))
       if (!retiring) start = i + 1;
   }
   const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
-  const messages = branch.slice(start).filter(e => e.type === "message" || e.type === "compaction");
+  // A notice between a call and its results still splits the pair.
+  const messages = branch.slice(start).filter(e =>
+    e.type === "message" || e.type === "compaction" || e.type === "custom_message");
   const groups: ToolGroup[] = [];
   const calls = new Set<string>(), results = new Set<string>(), ambiguous = new Set<string>();
   const track = (seen: Set<string>, id: string) => {

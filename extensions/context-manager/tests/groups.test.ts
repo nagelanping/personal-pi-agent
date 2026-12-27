@@ -53,6 +53,25 @@ test("T4: restrict candidates to the latest active request segment", () => {
   }
 });
 
+test("notices and tool declarations preserve closed groups, never join a split pair", () => {
+  const tools = { role: "system", timestamp: 1, content: "", toolsRemoved: [{ name: "read" }] };
+  for (const notice of [
+    { type: "custom_message", customType: "subagent-notification", content: "finished" },
+    { type: "custom_message", customType: "subagent-update", content: "working" },
+    tools,
+  ]) {
+    const rows = [user, ...pair, notice, assistant(b), result(b)];
+    expect(select(rows).flatMap(group => group.items.map(item => item.id))).toEqual(["2", "5"]);
+    expect(select([user, assistant(a), notice, result(a)])).toEqual([]);
+    expect(select([...rows, user])).toEqual([]);
+    expect(select(rows, [], ["2"])[0].items[0].reason).toBe("blocked");
+    expect(select([user, ...pair, notice, ...pair])).toEqual([]);
+  }
+  for (const change of [{ content: "new policy" }, { sections: { instructions: "new" } }, { unknown: true }]) {
+    expect(select([user, ...pair, { ...tools, ...change }])).toEqual([]);
+  }
+});
+
 test("T4: only verified visible previews compose; protection wins", () => {
   const edit = { type: "context_edit", targetId: "2", replacement: { content: [text("preview")] } };
   const rows = [user, ...pair, edit];

@@ -752,6 +752,7 @@ export function registerFold(
                 })),
                 groups: groupPage,
                 totalGroups: latest.candidates.length,
+                totalGroupTokens: latest.candidates.reduce((sum, group) => sum + group.tokens, 0),
                 operations: latest.operations.slice(0,10),
                 foldingSupported: capabilities.fold,
                 capabilities,

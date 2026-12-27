@@ -352,6 +352,7 @@ test('group target prefers semantic keys, separates suspendableTokens, and pagin
   assert.ok(status.groups[0].tokens > 0);
   assert.ok(status.groups[0].suspendableTokens > 0);
   assert.equal(status.groups[0].tokens, status.groups[0].items[0].tokens);
+  assert.equal(status.totalGroupTokens, status.groups[0].tokens);
   assert.equal(status.groups[0].suspendableTokens, status.groups[0].items[1].tokens);
 
   // Add another group and paginate with limit=1 (turns=0) to verify nextOffset & truncated.
