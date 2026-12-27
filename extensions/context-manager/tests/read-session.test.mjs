@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { readMessage } from "../read-session.mjs";
 
-const reader = fileURLToPath(new URL("../read-session.mjs", import.meta.url));
-
-test("read-session only returns selected projected text as of an explicit leaf", t => {
+test("read-session only returns selected projected text as of an explicit leaf", async t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-handoff-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "父会话 1.jsonl");
@@ -27,19 +24,13 @@ test("read-session only returns selected projected text as of an explicit leaf",
   ];
   const contents = rows.map(row => JSON.stringify(row)).join("\n") + "\n";
   writeFileSync(file, contents);
-  const read = (leaf, id) => spawnSync(process.execPath, [reader, file, leaf, id], { encoding: "utf8", timeout: 15000 });
   for (const [id, role, text] of [["u", "user", "revised"], ["a", "assistant", "reply"]]) {
-    const result = read("a", id);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout), { id, role, text, truncated: false });
+    assert.deepEqual(await readMessage(file, "a", id), { id, role, text, truncated: false });
   }
   for (const [leaf, id] of [["a", "sibling"], ["drop", "u"], ["c", "a"], ["missing", "u"]]) {
-    const result = read(leaf, id);
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, "");
-    assert.match(result.stderr, /No visible|not on disk/);
+    await assert.rejects(readMessage(file, leaf, id), /No visible|not on disk/);
   }
-  const long = JSON.parse(read("long", "long").stdout);
+  const long = await readMessage(file, "long", "long");
   assert.equal(long.truncated, true);
   assert.equal(long.text, "a".repeat(3999));
   assert.equal(readFileSync(file, "utf8"), contents);
