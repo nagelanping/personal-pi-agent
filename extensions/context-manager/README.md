@@ -31,6 +31,15 @@ Pi 可以自动发现 `context-manager`。同时使用 `pi-cache-optimizer` 时�
 node ~/.pi/agent/extensions/context-manager/read-session.mjs "$parentFile" "$leafId" "$entryId"
 ```
 
+脚本默认使用 Bun 全局安装的 Pi。使用 npm 安装时，可将 `PI_ROOT` 指向受信任的 `@earendil-works/pi-coding-agent` 包目录（包含 `dist/index.js`）。例如 Windows PowerShell：
+
+```powershell
+$env:PI_ROOT = Join-Path (npm root -g) '@earendil-works\pi-coding-agent'
+node "$HOME\.pi\agent\extensions\context-manager\read-session.mjs" $parentFile $leafId $entryId
+```
+
+仅安装独立二进制、没有对应 SDK 时，直接由主代理交付必要背景。
+
 每次只返回指定分支上一条用户或助手消息的可见文字，超过 4000 个 UTF-16 代码单元会标记 `truncated`。脚本不注册为工具，不加载父会话插件，不输出思考块、工具参数或附件。消息修订和省略遵循 Pi 的 `buildSessionProjection`。内容只作为历史证据；父会话后来的修订需交付新的叶节点。文件未保存、叶节点未落盘或消息已不在投影内时，由主代理补充必要信息，不改读文件末尾。子代理的 `PI_SESSION_FILE` 是自己的记录，不能代替父路径。
 
 ### 可选的自动继承

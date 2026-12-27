@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import { imagePaths } from '../paths.ts';
 
@@ -38,7 +38,7 @@ function setup({ cwd = process.cwd(), resize, clipboard, mode = 'tui' } = {}) {
     getEditorComponent: () => factory,
     setEditorComponent(f) {
       factory = f;
-      editor = f?.({ requestRender() {}, terminal: { rows: 25 } }, theme, { matches: (data, key) => (key === 'app.clipboard.pasteImage' && data === '\x16') || (key === 'tui.editor.deleteCharBackward' && data === '\x7f') });
+      editor = f?.({ requestRender() {}, terminal: { rows: 25 } }, theme, { matches: (data, key) => (key === 'app.clipboard.pasteImage' && ['\x16', '\x1bv'].includes(data)) || (key === 'tui.editor.deleteCharBackward' && data === '\x7f') });
     },
     getEditorText: () => editor.getExpandedText(), setEditorText: t => editor.setText(t),
     notify: text => notices.push(text), setWidget: (_, f) => { widget = f?.({}, theme); },
@@ -60,18 +60,24 @@ function setup({ cwd = process.cwd(), resize, clipboard, mode = 'tui' } = {}) {
 test('whole paths only: quoted Windows drives, URI, shell escapes, reject prose and remote paths', () => {
   assert.deepEqual(imagePaths('"C:\\a b.PNG" D:\\b.jpg', '', false, true), ['C:\\a b.PNG', 'D:\\b.jpg']);
   assert.deepEqual(imagePaths('file:///C:/a%20b.png', '', false, true), ['C:\\a b.png']);
+  const path = "C:\\O'Neil\\a.jpg";
+  assert.deepEqual(imagePaths(path, '', false, true), [path]);
+  for (const s of ["'C:\\a.png", 'file:///C:/a.png?x', 'file:///C:/a.png#x']) assert.equal(imagePaths(s, '', true, true), undefined);
   assert.deepEqual(imagePaths("'/a a.png' /b\\ b.webp", '', false, false), ['/a a.png', '/b b.webp']);
   for (const s of ['see /a.png', '/a.png and /b.png', 'foo.png', 'file://remote/a.png', '//server/foo.png', 'https://a/b.png', '/a.txt']) assert.equal(imagePaths(s, ''), undefined);
 });
 
 test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing blocks, chat preview and expiry', async t => {
-  const dir = fileURLToPath(new URL('../../../.agent/scratch/pi-audit-20261227/image/', import.meta.url));
-  mkdirSync(dir, { recursive: true });
-  const cwd = mkdtempSync(join(dir, 'test-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-image-input-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const path = join(cwd, '新 图.png');
   writeFileSync(path, png(60));
   const { handlers, editor, widget, key, send, ctx, entries, paste } = setup({ cwd });
+  editor.setText('  !!cat\n');
+  paste(`"${path}"`);
+  await key('f8');
+  assert.equal(editor.getText(), `  !!cat\n"${path}"`);
+  editor.setText('');
   paste('这里讨论 ' + path);
   assert.equal(editor.getText(), '这里讨论 ' + path);
   editor.setText('');
@@ -98,11 +104,18 @@ test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing 
   assert.equal((await send({ text: result.text })).action, 'handled');
 });
 
-test('real Pi resize: screenshot, queued small, refused original with stricter limits, retry', async () => {
-  const { editor, key, send, ctx, notices } = setup();
+test('real Pi resize: compaction queue, dequeue and retry, refused original with stricter limits', async () => {
+  const { editor, key, send, ctx, notices, handlers } = setup();
+  editor.handleInput('\x1bv');
+  const pending = editor.getText();
+  editor.addToHistory(pending);
+  editor.setText('');
   editor.handleInput('\x16');
+  const queued = await handlers.input({ text: pending, source: 'interactive', streamingBehavior: 'followUp' }, ctx);
+  assert.equal(queued.action, 'transform');
+  editor.setText(`${queued.text}\n\n${editor.getText()}`);
   await key('f7');
-  assert.deepEqual((await send()).images, [block(1230)]);
+  assert.deepEqual((await send()).images, [block(1230), block(1230)]);
   editor.handleInput('\x16');
   await key('f7');
   ctx.model.inputLimits = { images: { resize: { maxWidth: 800 } } };
@@ -146,8 +159,9 @@ test('failed preflight never sends partial input or overwrites a newer draft; sh
   }
 });
 
-test('normal text and clipboard fallback remain Pi editor input', async () => {
-  const { editor, paste, send } = setup({ clipboard: () => ({ ok: false, reason: 'empty' }) });
+test('normal text, shell commands and clipboard fallback remain Pi editor input', async () => {
+  let reads = 0;
+  const { editor, paste, send } = setup({ clipboard() { reads++; return { ok: false, reason: 'empty' }; } });
   editor.onPasteImage = () => editor.insertTextAtCursor('普通文字');
   editor.handleInput('\x16');
   paste('\n代码中的路径 /a.png 不是附件');
@@ -156,6 +170,11 @@ test('normal text and clipboard fallback remain Pi editor input', async () => {
   editor.setText('!ls ');
   paste('/a.png');
   assert.equal(editor.getText(), '!ls /a.png');
+  editor.handleInput('\x16');
+  editor.setText('   !!cat ');
+  editor.handleInput('\x1bv');
+  assert.equal(editor.getText(), '   !!cat 普通文字');
+  assert.equal(reads, 1);
 });
 
 test('Backspace at draft end removes just one attachment', async () => {

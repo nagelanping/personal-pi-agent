@@ -10,6 +10,7 @@ import { imagePaths } from "./paths.ts";
 
 const marker = /\[(小图|原图)#([a-f0-9]{12})\]/g;
 const maxBytes = 24 * 1024 * 1024;
+const cacheLimit = 64 * 1024 * 1024;
 const previewKey = "image-input-preview";
 const small = { maxWidth: 1024, maxHeight: 1024, maxBytes: 1024 * 1024, jpegQuality: 80 };
 
@@ -27,9 +28,16 @@ function load(path: string): LoadedImage {
 export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resize = resizeImage) {
   let editor: ImageEditor | undefined;
   let factory: ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
-  const drafts = new Map<string, ImageAttachment>();
+  const drafts = new Map<string, ImageAttachment & { submitted?: boolean }>();
   const previews = new Map<string, ImageAttachment[]>();
   let generation = 0;
+
+  function reserve(text: string, submitted = true) {
+    for (const [, , id] of text.matchAll(marker)) {
+      const image = drafts.get(id);
+      if (image) image.submitted = submitted;
+    }
+  }
 
   class ImageEditor extends CustomEditor {
     private paste = new PasteBuffer();
@@ -38,26 +46,44 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     cwd!: string;
     keys!: ConstructorParameters<typeof CustomEditor>[2];
 
+    // Pi records compaction queue text here, potentially long before input.
+    override addToHistory(text: string) {
+      reserve(text);
+      super.addToHistory(text);
+    }
+
+    private isCommand() {
+      return this.getExpandedText().trimStart().startsWith("!");
+    }
+
     private attach(sources: string[] | LoadedImage[], prefix?: string) {
       try {
         if (sources.length > 12) throw new Error();
         const text = this.getExpandedText();
         const current = [...text.matchAll(marker)];
         const mode = current[0]?.[1] ?? "小图";
-        let total = current.reduce((sum, m) => sum + (drafts.get(m[2])?.data.length ?? 0), 0);
+        let total = 0;
         const batch = sources.map((source, id) => {
           const image = typeof source === "string" ? load(source) : source;
           const dimensions = getImageDimensions(image.data, image.mimeType);
           total += image.data.length;
-          if (total > 64 * 1024 * 1024 || !dimensions?.widthPx || !dimensions.heightPx ||
+          if (total > cacheLimit || !dimensions?.widthPx || !dimensions.heightPx ||
             dimensions.widthPx * dimensions.heightPx > 40_000_000) throw new Error();
           const key = randomBytes(6).toString("hex");
           const placeholder = `[${mode}#${key}]`;
           return { key, attachment: { ...image, dimensions, id, placeholder, optimized: false, createdAt: Date.now() } };
         });
-        // Deleted attachments need not survive the next drop. Never reuse ids.
+        // Reclaim abandoned drafts under pressure, never evict pending input.
+        for (const image of drafts.values()) total += image.data.length;
         const keep = new Set(current.map(m => m[2]));
-        for (const key of drafts.keys()) if (!keep.has(key)) drafts.delete(key);
+        const full = () => total > cacheLimit || drafts.size + batch.length > 64;
+        for (const [key, image] of drafts) {
+          if (!full()) break;
+          if (image.submitted || keep.has(key)) continue;
+          drafts.delete(key);
+          total -= image.data.length;
+        }
+        if (full()) return this.ui.notify("未附图：草稿和待发附件合计最多 64 张、编码后 64 MiB。", "warning");
         for (const { key, attachment } of batch) drafts.set(key, attachment);
         const tokens = batch.map(item => item.attachment.placeholder).join(" ");
         if (prefix === undefined) this.insertTextAtCursor(tokens);
@@ -72,7 +98,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       const text = this.getExpandedText().trimEnd();
       const start = text.lastIndexOf("\n") + 1;
       const paths = imagePaths(text.slice(start), this.cwd, true);
-      if (!paths || text.startsWith("!")) this.ui.notify("请将图片路径单独放在末行，含空格时加引号，再按 F8。", "warning");
+      if (!paths || this.isCommand()) this.ui.notify("请将图片路径单独放在非命令消息末行，含空格时加引号，再按 F8。", "warning");
       else this.attach(paths, text.slice(0, start));
     }
 
@@ -105,7 +131,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     override handleInput(data: string) {
       const parsed = this.paste.feed(data);
       if (parsed) {
-        const paths = !this.getText().trimStart().startsWith("!") && imagePaths(parsed.content, this.cwd);
+        const paths = !this.isCommand() && imagePaths(parsed.content, this.cwd);
         if (paths) this.attach(paths);
         else super.handleInput(PasteBuffer.PASTE_START + parsed.content + PasteBuffer.PASTE_END);
         if (parsed.remaining) this.handleInput(parsed.remaining);
@@ -122,7 +148,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
           }
         }
         // Let Pi's own onPasteImage handle text/files if no bitmap was found.
-        const clip = this.keys.matches(data, "app.clipboard.pasteImage") && clipboard(maxBytes);
+        const clip = this.keys.matches(data, "app.clipboard.pasteImage") && !this.isCommand() && clipboard(maxBytes);
         if (clip && clip.ok) this.attach([{ ...clip.image, originalPath: "剪贴板" }]);
         else if (clip && clip.reason === "too-large") this.ui.notify("剪贴板图片超过 24 MiB。", "warning");
         else super.handleInput(data);
@@ -174,9 +200,11 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     if (ctx.mode !== "tui" || event.source !== "interactive") return { action: "continue" };
     const tags = [...event.text.matchAll(marker)];
     if (!tags.length) return { action: "continue" };
+    reserve(event.text);
     const epoch = generation;
     const stop = (reason: string) => {
       if (epoch === generation) {
+        reserve(event.text, false);
         ctx.ui.notify(`未发送：${reason}`, "warning");
         if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
       }
@@ -206,18 +234,31 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       }
     } catch { return stop("图片处理失败。"); }
     if (ctx.model !== model || (original && !ctx.isIdle())) return stop("模型或运行状态已变化，请重试。");
-    for (const id of seen) drafts.delete(id);
+    for (const id of seen) if (!drafts.has(id)) return stop("附件已发送，请重新附图。");
     return { action: "transform", text: event.text, images };
   });
 
   // Preview actual normalized blocks, including queued input. Only a random
   // lookup key persists; no extra image, path or custom user message in context.
   pi.on("message_end", ({ message }, ctx) => {
-    if (ctx.mode !== "tui" || message.role !== "user" || !Array.isArray(message.content)) return;
-    const tokens = message.content.filter(p => p.type === "text").flatMap(p => p.text.match(marker) ?? []);
+    if (ctx.mode !== "tui" || message.role !== "user") return;
+    if (typeof message.content === "string") {
+      for (const [, , id] of message.content.matchAll(marker)) drafts.delete(id);
+      return;
+    }
+    const tokens = message.content.filter(p => p.type === "text").flatMap(p => [...p.text.matchAll(marker)]);
     if (!tokens.length) return;
+    for (const [, , id] of tokens) drafts.delete(id);
     const images = message.content.filter(p => p.type === "image");
-    if (!images.length) return;
+    let count = images.length;
+    if (!count || count > 64) return;
+    let total = images.reduce((sum, image) => sum + image.data.length, 0);
+    if (total > cacheLimit) return;
+    for (const [key, batch] of [...previews].reverse()) {
+      total += batch.reduce((sum, image) => sum + image.data.length, 0);
+      count += batch.length;
+      if (total > cacheLimit || count > 64) previews.delete(key);
+    }
     const key = randomBytes(8).toString("hex");
     previews.set(key, images.map(({ data, mimeType }, id) => ({
       data, mimeType: mimeType as ImageAttachment["mimeType"], id, placeholder: `图片 ${id + 1}`,
