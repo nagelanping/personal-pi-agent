@@ -275,7 +275,7 @@ export function registerRecall(pi: ExtensionAPI): void {
                   block: {
                     type: "integer",
                     minimum: 0,
-                    description: "Zero-based raw content index",
+                    description: "Zero-based raw content index; required for ranges with multiple blocks.",
                   },
                   start: {
                     type: "integer",
@@ -702,9 +702,14 @@ function recall(
           (src.block === undefined || src.block === b.index) &&
           (!showImage || b.image),
       );
-      if (!targets.length || (range && src.block === undefined)) {
+      if (!targets.length) {
         complete = false;
         part(`[gap ${r.id}: missing ${image ? "image " : ""}block]`);
+        continue;
+      }
+      if (range && src.block === undefined && targets.length !== 1) {
+        complete = false;
+        part(`[gap ${r.id}: for a text range specify block (zero-based); available: ${targets.map(b => b.index).join(", ")}]`);
         continue;
       }
       for (const b of targets) {

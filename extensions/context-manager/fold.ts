@@ -682,7 +682,7 @@ export function registerFold(
     label: "Context Status",
     description: [
       "Inspect current context window usage, capacity headroom, active protections, existing folded synopses, current-request foldable tool groups (`plan` + `groups` with tool/target summaries), and older complete turns (`spans` + `candidates`) eligible for folding via fold_context or pinning/dropping via manage_context.",
-      "Use `spans` to pick a contiguous `startId..endId` range for older turns, or `plan` + `groups` to fold/pin/drop tool results within the current request.",
+      "Use `spans` for older turns (`totalFoldableTokens`), or `plan` + `groups` for current tool results (`totalGroupTokens`), even when no older turn is eligible.",
     ].join("\n"),
     promptSnippet:
       "Inspect context window usage, capacity headroom, protections, current-request tool groups, and older foldable turns",
@@ -693,14 +693,14 @@ export function registerFold(
           type: "integer",
           minimum: 0,
           description:
-            "0-based candidate index offset for pagination (default 0).",
+            "0-based offset into both groups and completed turns (default 0).",
         },
         limit: {
           type: "integer",
           minimum: 1,
           maximum: 50,
           description:
-            "Maximum number of foldable turns to return starting at offset (default 20, max 50).",
+            "Maximum groups and turns per list (default 20, max 50).",
         },
       },
     } as never,

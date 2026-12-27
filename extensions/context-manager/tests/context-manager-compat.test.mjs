@@ -1979,6 +1979,14 @@ test("T2: branch-local evidence, nested management noise, image and copy resolut
     await text({ sources: [{ entryId: "pic", block: 0, start: 2, end: 3 }] }),
     /\n😀𠀀$/,
   );
+  assert.match(
+    await text({ sources: [{ entryId: "pic", start: 2, end: 3 }] }),
+    /specify block \(zero-based\)/,
+  );
+  assert.equal(
+    await text({ sources: [{ entryId: "first", start: 1, end: 2 }] }),
+    await text({ sources: [{ entryId: "first", block: 0, start: 1, end: 2 }] }),
+  );
   const full = await text({ sources: ["first", "pic"] });
   let joined = "";
   for (let cursor = 1; cursor <= [...full].length; cursor += 3) {
