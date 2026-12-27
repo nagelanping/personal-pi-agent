@@ -1,6 +1,7 @@
 import type { SessionEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import { activeBoundaryIndex } from "./fold.ts";
+import { USAGE_REMINDER } from "./usage-reminder.ts";
 import { classifyToolResult, isRecord, type Payload } from "./shared.ts";
 
 export interface ToolGroup {
@@ -74,7 +75,7 @@ export function toolGroups(
   for (let i = start; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edited.add(e.targetId);
-    if (e.type === "branch_summary" || e.type === "custom_message" ||
+    if (e.type === "branch_summary" || (e.type === "custom_message" && e.customType !== USAGE_REMINDER) ||
         (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role)))
       if (!retiring) start = i + 1;
   }

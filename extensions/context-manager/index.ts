@@ -48,6 +48,7 @@ import {
   modelKey,
 } from "./shared.ts";
 import { registerSubagentPatchCheck } from "./subagent-compat.ts";
+import { registerUsageReminders } from "./usage-reminder.ts";
 import {
   appendSummary,
   nativeCompact,
@@ -135,6 +136,7 @@ export default function contextManager(pi: ExtensionAPI): void {
   });
   registerRecall(pi);
   registerRecovery(pi);
+  registerUsageReminders(pi);
 
   let nativePick: NativePick | null | undefined;
   const nativeChoice = (ctx: ExtensionContext): NativePick | null => {

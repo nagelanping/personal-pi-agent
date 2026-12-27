@@ -11,7 +11,13 @@
 - **手动 `/compact -c` / `-nc`**：`pi-codex-native` 放行，由 `context-manager` 接管执行普通压缩（`-c` 优先复用已采集的 wire payload 前缀缓存，自动适配 Codex prompt envelope；`-nc` 直接执行原生本地压缩）。
 - **增量折叠（`context_status` / `fold_context` / `recall_context` / `/fold`）**：同样可用（`pi-codex-native` 0.3.13+ 的 replay parity 已基于 `buildSessionProjection` 兼容 `context_edit`）。若最新一条压缩为原生 Codex 服务端压缩，折叠活跃区自动从该压缩条目之后开始，不触碰已进入服务端 `compactedWindow` 的区间。
 
-本文按本机 Pi 1.11.0 实现核对；历史命中记录仅作为取舍依据，不视为当前服务保证。
+历史命中记录仅作为取舍依据，不视为当前服务保证。
+
+### 上下文用量提醒
+
+`usage-reminder.ts` 在新请求开始前和成功的模型轮次结束时检查 Pi 的上下文估值。达到 200k、400k、600k、800k token 时，向模型追加一条简短提醒，不弹窗、不自行调用模型或压缩。一次跨过多档只提示最高档。估值未知时等待下一次有效读数。
+
+提醒跟随分支记录，重载、模型切换和折叠后不会重复提示已到达的档位。完整压缩后按新窗口重新计数。主会话和每个子会话各自计数。提醒不切断可折叠的工具组，其他扩展的消息仍保留边界。
 
 ## 加载配置
 

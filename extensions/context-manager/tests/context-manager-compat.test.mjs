@@ -154,8 +154,15 @@ test("context-manager compatibility with installed Pi", async () => {
     const handlers = compactCache.handlers;
     const call = async (name, event, ctx) => {
       let result;
-      for (const handler of handlers.get(name) ?? [])
-        result = await handler(event, ctx);
+      for (const handler of handlers.get(name) ?? []) {
+        const next = await handler(event, ctx);
+        if (name !== "turn_end") result = next;
+        else if (next) {
+          // Pi chains boundary proposals; an observer returning void preserves prior edits.
+          result = { ...result, ...next };
+          event = { ...event, ...next };
+        }
+      }
       return result;
     };
     const usage = {

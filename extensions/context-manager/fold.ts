@@ -13,6 +13,7 @@ import { makeOperation, operationState } from "./operations.ts";
 import { claims, registerRetention } from "./retention.ts";
 import { retireResults } from "./retire.ts";
 import { lessonFor } from "./lessons.ts";
+import { USAGE_REMINDER } from "./usage-reminder.ts";
 import {
   AUTO_PREVIEW,
   FOLD_ENTRY,
@@ -41,7 +42,7 @@ import {
 
 const isContextEntry = (e: SessionEntry): boolean =>
   e.type === "message" ||
-  e.type === "custom_message" ||
+  (e.type === "custom_message" && e.customType !== USAGE_REMINDER) ||
   e.type === "branch_summary" ||
   e.type === "compaction";
 
