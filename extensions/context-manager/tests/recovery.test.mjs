@@ -241,6 +241,20 @@ test("T9: incompatible model warns without expanding checkpoint; unverified nati
     payload,
   );
   assert.match(h.warnings.at(-1), /无法核验/);
+  const count = h.warnings.length;
+  h.msg("progress", { role: "assistant", stopReason: "stop", content: [text("progress")] });
+  const send = async (input = []) => (await h.emit("before_provider_request", {
+    payload: { ...payload, input },
+  })).payload;
+  assert.deepEqual(await send(), payload);
+  assert.equal(h.warnings.length, count, "a changing inventory is not a new replay failure");
+  const details = h.branch.find(e => e.id === "cut").details;
+  assert.equal((await send(details.compactedWindow)).input.length, 2);
+  await send();
+  assert.equal(h.warnings.length, count + 1, "a verified replay ends the warning episode");
+  h.compact("second", details);
+  await send();
+  assert.equal(h.warnings.length, count + 2, "a new checkpoint warns independently");
 });
 test("T9: replacement stays a preview, uncertain result survives another response and two cuts", async () => {
   const h = await host();

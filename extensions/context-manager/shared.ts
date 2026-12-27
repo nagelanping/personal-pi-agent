@@ -228,8 +228,10 @@ export function classifyToolResult(
 
   // 3. Error text fallback for uncertain execution outcomes (excluding CLI/arg validation errors).
   if (result.isError === true) {
-    // A failing Node test suite also prints "ℹ cancelled 0".
-    const errText = messageText(result).replace(/^ℹ cancelled 0\r?$/gm, "").trim();
+    // Passing Node test names can describe cancellation or timeout scenarios.
+    let errText = messageText(result).replace(/^ℹ cancelled 0\r?$/gm, "").trim();
+    if (result.toolName === "bash")
+      errText = errText.replace(/^✔ [^\r\n]+ \([\d.]+ms\)\r?$/gm, "").trim();
     if (!NON_UNCERTAIN_ERROR_RE.test(errText) && UNCERTAIN_ERROR_RE.test(errText))
       return "unresolved";
     return "failed";

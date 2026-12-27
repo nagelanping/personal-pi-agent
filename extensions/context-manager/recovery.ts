@@ -650,8 +650,10 @@ export function preflightCapacity(
 
 export function registerRecovery(pi: ExtensionAPI) {
   let lastWarning = "";
+  let warnedCheckpoint: string | undefined;
   const resetWarning = () => {
     lastWarning = "";
+    warnedCheckpoint = undefined;
   };
   pi.on("session_tree", resetWarning);
   pi.on("session_start", resetWarning);
@@ -784,9 +786,15 @@ export function registerRecovery(pi: ExtensionAPI) {
         isDeepStrictEqual(input.slice(i, i + window.length), window),
       )
     ) {
-      ctx.ui.notify(`Codex 续接无法核验：${note}`, "warning");
+      // A failed replay can persist for every turn after a reload. The
+      // inventory changes on each tool call, but the failed checkpoint doesn't.
+      if (warnedCheckpoint !== cut.id) {
+        warnedCheckpoint = cut.id;
+        ctx.ui.notify("Codex 续接无法核验，未附加历史交接。依赖旧记录前请核实执行状态。", "warning");
+      }
       return;
     }
+    warnedCheckpoint = undefined;
     const short =
       note.length <= 1600
         ? note
