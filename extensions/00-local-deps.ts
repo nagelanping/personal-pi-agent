@@ -53,7 +53,8 @@ async function ensureDependencies(dir: string) {
     execFileSync(windows ? "cmd.exe" : "npm", [
       ...(windows ? ["/d", "/s", "/c", "npm.cmd"] : []),
       "install", "--omit=dev", "--legacy-peer-deps", "--ignore-scripts",
-      "--prefer-offline", "--no-save", "--no-audit", "--no-fund", "--fetch-retries=1",
+      process.env.PI_OFFLINE === "1" ? "--offline" : "--prefer-offline",
+      "--no-save", "--no-audit", "--no-fund", "--fetch-retries=1",
     ], { cwd: dir, windowsHide: true, timeout: installTimeout, stdio: ["ignore", "ignore", "pipe"] });
     const unresolved = missing();
     if (unresolved.length) throw new Error(`仍缺少 ${unresolved.join(", ")}`);

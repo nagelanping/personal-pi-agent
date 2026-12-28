@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -46,4 +48,30 @@ test("cold start: real offline npm install precedes static imports on the first 
   assert.equal(loaded.length, 2);
   assert.ok(loaded[1].commands.has("ready"));
   assert.equal(existsSync(join(plugin, ".pi-install.lock")), false);
+});
+
+test("Pi offline mode forbids registry fallback, including on Windows", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi offline-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const plugin = join(dir, "plugin");
+  mkdirSync(plugin);
+  const entry = join(dir, "00-local-deps.ts");
+  copyFileSync(new URL("../00-local-deps.ts", import.meta.url), entry);
+  writeFileSync(join(plugin, "index.ts"), "");
+  writeFileSync(join(plugin, "package.json"), JSON.stringify({ dependencies: { fixture: "1" } }));
+  const calls = [];
+  t.mock.method(childProcess, "execFileSync", (_file, args) => {
+    calls.push(args);
+    mkdirSync(join(plugin, "node_modules", "fixture"), { recursive: true });
+    writeFileSync(join(plugin, "node_modules", "fixture", "package.json"), "{}");
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  delete process.env.PI_SKIP_LOCAL_DEPS;
+  process.env.PI_OFFLINE = "1";
+  const { default: check } = await import(pathToFileURL(entry).href);
+  await check();
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes("--offline"));
+  assert.ok(!calls[0].includes("--prefer-offline"));
 });
