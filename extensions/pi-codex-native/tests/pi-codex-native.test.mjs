@@ -135,6 +135,8 @@ test("pi-codex-native loads with the installed Pi and registers core hooks, tool
     await callHandlers("session_start", { reason: "startup" }, other);
     assert.deepEqual(active, peers);
 
+    // At the root there is no recorded loadout. Pi keeps the current selection.
+    await callHandlers("session_tree", {}, other);
     active.push("computer_use_linux_screenshot");
     const astra = { ...baseCtx, model: { ...baseCtx.model, id: "gpt-6-astra" } };
     await callHandlers("model_select", { model: astra.model }, astra);
@@ -146,6 +148,23 @@ test("pi-codex-native loads with the installed Pi and registers core hooks, tool
     assert.deepEqual(active, peers);
     await callHandlers("model_select", { model: astra.model }, astra);
     assert.deepEqual(active, [...peers, "change_reasoning"]);
+
+    // Pi 1.12 restores the target branch's tools before session_tree, without model_select.
+    const audio = { ...astra, model: { ...astra.model, id: "gpt-6.3-astra" } };
+    await callHandlers("model_select", { model: other.model }, other);
+    const restored = ["read_audio", "web__run", "clock__curr_time"];
+    baseCtx.sessionManager.getBranch = () => [{ type: "message", message: { role: "system" } }];
+    active = [...peers, ...restored]; // change_reasoning is now deliberately absent.
+    await callHandlers("session_tree", {}, other);
+    assert.deepEqual(active, peers);
+    await callHandlers("model_select", { model: audio.model }, audio);
+    assert.deepEqual(active, [...peers, ...restored]);
+
+    await callHandlers("model_select", { model: other.model }, other);
+    active = [...peers]; // A different recorded branch excluded all three.
+    await callHandlers("session_tree", {}, other);
+    await callHandlers("model_select", { model: audio.model }, audio);
+    assert.deepEqual(active, peers);
 
     await callHandlers("session_shutdown", { reason: "quit" }, baseCtx);
   } finally {

@@ -115,9 +115,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", applyModelCompatibility);
 	const diagnostics = createCodexDiagnosticsController(runtime);
 	pi.registerTool(webRunTool);
-	const refreshWebRun = modelToolAvailability(pi, webRunTool.name);
-	pi.on("session_start", (_, ctx) => refreshWebRun(supportsWebRun(ctx.model)));
-	pi.on("model_select", (_, ctx) => refreshWebRun(supportsWebRun(ctx.model)));
+	modelToolAvailability(pi, ctx => ({ [webRunTool.name]: supportsWebRun(ctx.model) }));
 	const contextWindow = registerContextWindow(pi);
 	registerNativeCompaction(pi, {
 		resetTransportAfterCompaction: (sessionId) => runtime.resetTransportAfterCompaction(sessionId),

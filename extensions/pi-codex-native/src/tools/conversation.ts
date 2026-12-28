@@ -147,14 +147,10 @@ export function registerConversationTools(pi: ExtensionAPI) {
 		},
 	));
 
-	const tools = [clock, sleep, message, question].map(name => ({ name, set: modelToolAvailability(pi, name) }));
-	const refresh = (_event: unknown, ctx: ExtensionContext) => {
+	const refresh = modelToolAvailability(pi, ctx => {
 		const available = policy(ctx);
-		for (const tool of tools) tool.set(available(tool.name));
-	};
-	pi.on("session_start", refresh);
-	pi.on("model_select", refresh);
-	pi.on("session_tree", refresh);
-	pi.on("before_agent_start", refresh);
-	return (ctx: ExtensionContext) => refresh(undefined, ctx);
+		return Object.fromEntries([clock, sleep, message, question].map(name => [name, available(name)]));
+	});
+	pi.on("before_agent_start", (_, ctx) => refresh(ctx));
+	return refresh;
 }

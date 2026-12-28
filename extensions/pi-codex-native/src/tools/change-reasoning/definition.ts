@@ -46,8 +46,6 @@ export function registerAutoReasoning(pi: ExtensionAPI) {
 		applied = undefined;
 		if (restore !== undefined) pi.setThinkingLevel(restore);
 	};
-	const setAvailable = modelToolAvailability(pi, "change_reasoning");
-	const refresh = (ctx: ExtensionContext) => setAvailable(autoReasoningAvailable(ctx));
 	const tool: ToolDefinition<typeof parameters, ReasoningDetails> = {
 		name: "change_reasoning",
 		label: "Change reasoning",
@@ -79,13 +77,11 @@ export function registerAutoReasoning(pi: ExtensionAPI) {
 		},
 	};
 	pi.registerTool(tool);
-	pi.on("session_start", (_event, ctx) => refresh(ctx));
 	pi.on("model_select", (_event, ctx) => {
 		// A context-window adjustment reselects the same model mid-run.
 		if (!matches(ctx)) settle(ctx);
-		refresh(ctx);
 	});
-	pi.on("session_tree", (_event, ctx) => refresh(ctx));
+	const refresh = modelToolAvailability(pi, ctx => ({ [tool.name]: autoReasoningAvailable(ctx) }));
 	pi.on("before_agent_start", (_event, ctx) => {
 		refresh(ctx);
 		begin(ctx);

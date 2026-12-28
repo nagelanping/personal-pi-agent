@@ -83,9 +83,7 @@ export function registerAudio(pi: ExtensionAPI) {
 		clips.set(text, url);
 		return text;
 	}
-	const refresh = modelToolAvailability(pi, "read_audio");
-	pi.on("session_start", (_, ctx) => refresh(!!supported(ctx)));
-	pi.on("model_select", (_, ctx) => refresh(!!supported(ctx)));
+	modelToolAvailability(pi, ctx => ({ read_audio: !!supported(ctx) }));
 	pi.on("session_shutdown", () => {
 		generation++;
 		recordings.clear();
