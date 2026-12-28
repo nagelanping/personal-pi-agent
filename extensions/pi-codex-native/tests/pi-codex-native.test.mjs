@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -56,6 +56,12 @@ test("pi-codex-native loads with the installed Pi and registers core hooks, tool
 
     assert.ok(ext.tools.has("web__run"), "expected web__run tool to be registered");
     assert.ok(ext.tools.has("change_reasoning"), "expected change_reasoning tool to be registered");
+    for (const name of ["web__run", "change_reasoning"]) {
+      const tool = ext.tools.get(name).definition;
+      assert.equal(tool.renderCall, undefined);
+      assert.equal(tool.renderResult, undefined);
+      assert.equal(tool.renderShell, undefined);
+    }
     assert.ok(ext.commands.has("codex"), "expected /codex command to be registered");
 
     const registeredProviders = [
@@ -153,10 +159,7 @@ test("pi-codex-native loads with the installed Pi and registers core hooks, tool
 test("Pi discovers only ./src/extension.ts, including through a directory link (junction on Windows)", async (t) => {
   const manifest = JSON.parse(readFileSync(EXT_PKG_JSON, "utf8"));
   assert.deepEqual(manifest.pi?.extensions, ["./src/extension.ts"]);
-  // The published dependency ships its own Pi entry. Neither discovery path
-  // below may register it alongside our extension.
-  const lib = createRequire(EXT_PKG_JSON).resolve("@luan.sh/pi-libtui");
-  assert.equal(basename(lib), "index.ts", "the library import must not resolve to the standalone Pi entry");
+  assert.deepEqual(Object.keys(manifest.dependencies).sort(), ["partial-json", "proxy-from-env", "undici"]);
 
   const temp = mkdtempSync(join(tmpdir(), "pi-ext-review-codex-discover-"));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -216,35 +219,13 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
     return assertInLocalNodeModules(specifier, resolved === "undici" ? req.resolve("undici/") : resolved);
   };
 
-  const { createJiti } = await importPi("dist/core/extensions/jiti-loader.js");
-  const assertLocalEsmResolution = (fromFile, specifier) => {
-    const jiti = createJiti(fromFile);
-    const resolved = jiti.esmResolve(specifier);
-    const resolvedPath = resolved.startsWith("file://") ? fileURLToPath(resolved) : resolved;
-    return assertInLocalNodeModules(specifier, resolvedPath);
-  };
-
   const extRequire = createRequire(EXT_PKG_JSON);
-  const directRequireSpecs = [
-    "partial-json",
-    "proxy-from-env",
-    "undici",
-    "@luan.sh/pi-developer-messages",
-    "@luan.sh/pi-libtui",
-    "@luan.sh/pi-libtui/tool",
-    "@xterm/headless",
-    "shiki",
-  ];
-
+  const { packages } = JSON.parse(readFileSync(join(EXT_DIR, "package-lock.json"), "utf8"));
+  const directRequireSpecs = Object.keys(packages[""].dependencies);
+  assert.ok(!Object.keys(packages).some(key => /node_modules\/(?:@luan\.sh\/|@xterm\/|@pierre\/|shiki$)/.test(key)));
   const resolvedMap = {};
   for (const spec of directRequireSpecs) {
     resolvedMap[spec] = assertLocalResolution(extRequire, spec);
-  }
-  resolvedMap["@pierre/diffs"] = assertLocalEsmResolution(EXT_PKG_JSON, "@pierre/diffs");
-
-  const diffsPkg = join(EXT_NODE_MODULES, "@pierre", "diffs", "package.json");
-  for (const dep of ["diff", "shiki", "hast-util-to-html", "lru_map", "@pierre/theme", "@pierre/theming"]) {
-    assertLocalEsmResolution(diffsPkg, dep);
   }
 
   // Verify runtime imports of dynamically loaded external packages work from local paths
@@ -258,13 +239,6 @@ test("runtime dependencies resolve strictly inside extensions/pi-codex-native/no
   const undici = await import(pathToFileURL(resolvedMap["undici"]).href);
   assert.equal(typeof undici.ProxyAgent, "function");
   assert.equal(typeof undici.WebSocket, "function");
-
-  // Shiki and hast-util-to-html install AST types as production dependencies.
-  const { packages } = JSON.parse(readFileSync(join(EXT_DIR, "package-lock.json"), "utf8"));
-  const lockedTypes = Object.keys(packages)
-    .filter(path => path.startsWith("node_modules/@types/") && !packages[path].dev)
-    .map(path => path.slice("node_modules/@types/".length));
-  assert.deepEqual(readdirSync(join(EXT_NODE_MODULES, "@types")).sort(), lockedTypes.sort());
 
   // Keep Pi's peers, unrelated extensions and compiler out of the top-level install.
   for (const forbidden of [
@@ -769,6 +743,27 @@ test("Pi session replacement unregisters the outgoing global adapter and model p
     assert.equal(globalThis[policyKey], previousPolicy);
     assert.deepEqual(new Set(globalThis[adapterKey].values()), previousAdapters);
   }
+});
+
+test("overlapping extension reloads preserve foreign adapters and never replace an incompatible registry", async (t) => {
+  const key = Symbol.for("pi-developer-messages/provider-payload-adapters/v1");
+  const previous = globalThis[key];
+  t.after(() => { if (previous === undefined) delete globalThis[key]; else globalThis[key] = previous; });
+  const registry = Object.assign(new Map([["other", { provider: "other" }]]), { version: 1, protocol: Symbol.keyFor(key) });
+  globalThis[key] = registry;
+  const a = await importCodexModule("prompt-payload-adapter.ts");
+  const b = await importCodexModule("prompt-payload-adapter.ts");
+  const outgoing = a.registerCodexPromptPayloadAdapter();
+  const incoming = b.registerCodexPromptPayloadAdapter();
+  assert.equal(registry.size, 3);
+  outgoing();
+  assert.equal(registry.size, 2);
+  incoming();
+  assert.deepEqual([...registry.keys()], ["other"]);
+  const foreign = { version: 2 };
+  globalThis[key] = foreign;
+  a.registerCodexPromptPayloadAdapter()();
+  assert.equal(globalThis[key], foreign);
 });
 
 test("ordinary OpenAI adapters replace a developer-role base prompt without changing prompt order", async (t) => {

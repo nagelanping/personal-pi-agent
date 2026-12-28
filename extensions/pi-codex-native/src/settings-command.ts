@@ -4,7 +4,7 @@ import {
 	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Input, SettingsList, matchesKey, replaceControlCharacters, truncateToWidth, type SettingItem } from "@earendil-works/pi-tui";
+import { Input, SettingsList, replaceControlCharacters, truncateToWidth, type SettingItem } from "@earendil-works/pi-tui";
 import { CONTEXT_WINDOW_PRESETS, type ContextWindowPreset } from "./protocol/context-window.ts";
 import { ultraEffort } from "./provider/ultra-mode.ts";
 import { openDiff } from "./ui/git-diff.ts";
@@ -122,73 +122,30 @@ function formatSettingDisplayValue(key: CodexNativeSettingKey, value: CodexNativ
 function buildSettingItems(settings: CodexNativeSettings): SettingItem[] {
 	return CODEX_NATIVE_SETTING_KEYS.map((key) => {
 		const def = CODEX_NATIVE_SETTING_DEFINITIONS[key];
-		const currentValue = formatSettingDisplayValue(key, settings[key]);
-		if (def.type === "boolean") {
-			return {
-				id: key,
-				label: def.label,
-				description: def.description,
-				currentValue,
-				values: ["off", "on"],
-			};
-		}
-		if (def.type === "enum") {
-			return {
-				id: key,
-				label: def.label,
-				description: def.description,
-				currentValue,
-				values: def.options.map((opt) => opt.value),
-			};
-		}
-		// String setting: support cycling presets via submenu input or direct presets
-		const presets = "presets" in def ? [...def.presets] : undefined;
-		return {
+		const item = {
 			id: key,
 			label: def.label,
 			description: def.description,
-			currentValue,
-			...(presets ? { values: presets } : {}),
+			currentValue: formatSettingDisplayValue(key, settings[key]),
+		};
+		if (def.type === "boolean") return { ...item, values: ["off", "on"] };
+		if (def.type === "enum") return { ...item, values: def.options.map(opt => opt.value) };
+		return {
+			...item,
 			submenu: (current, done) => {
 				const input = new Input();
 				input.setValue(current);
-				let errorMessage: string | undefined;
+				let hint: string = def.description;
+				input.onEscape = () => done(undefined);
+				input.onSubmit = value => {
+					const error = def.validate(value.trim());
+					if (error) hint = error;
+					else done(value.trim());
+				};
 				return {
-					render(width: number): string[] {
-						const w = Math.max(20, Math.floor(width));
-						const lines = [
-							truncateToWidth(`  ${def.label}`, w),
-							truncateToWidth(`  ${def.description}`, w),
-							"",
-							...input.render(w),
-						];
-						if (errorMessage) {
-							lines.push("", truncateToWidth(`  Error: ${errorMessage}`, w));
-						}
-						lines.push("", truncateToWidth("  Enter to save · Esc to cancel", w));
-						return lines;
-					},
-					invalidate() {
-						input.invalidate();
-					},
-					handleInput(data: string) {
-						if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-							done(undefined);
-							return;
-						}
-						if (matchesKey(data, "enter")) {
-							const candidate = input.getValue().trim();
-							const validationError = "validate" in def ? def.validate(candidate) : undefined;
-							if (validationError) {
-								errorMessage = validationError;
-								return;
-							}
-							done(candidate);
-							return;
-						}
-						errorMessage = undefined;
-						input.handleInput(data);
-					},
+					render: width => [truncateToWidth(def.label, width), ...input.render(width), truncateToWidth(hint, width)],
+					handleInput: data => input.handleInput(data),
+					invalidate: () => input.invalidate(),
 				};
 			},
 		};
@@ -197,51 +154,29 @@ function buildSettingItems(settings: CodexNativeSettings): SettingItem[] {
 
 async function openSettingsPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
 	const sessionId = ctx.sessionManager.getSessionId();
-	const applyChange = (id: string, rawValue: string): void => {
-		if (!isCodexNativeSettingKey(id)) return;
-		void setCodexNativeSetting(id, rawValue, { sessionId }).then((result) => {
-			if (!result.ok) {
-				ctx.ui.notify(result.error, "warning");
-				return;
-			}
-			if (result.scope === "session") {
-				persistSessionSetting(pi, id, result.value);
-			}
-		});
-	};
-
-	await ctx.ui.custom<void>((tui, theme, _keys, done) => {
-		const settings = getCodexNativeSettings(sessionId);
-		const items = buildSettingItems(settings);
+	let saving = Promise.resolve();
+	await ctx.ui.custom<void>((tui, _theme, _keys, done) => {
 		const list = new SettingsList(
-			items,
-			Math.min(12, items.length),
+			buildSettingItems(getCodexNativeSettings(sessionId)),
+			Math.max(1, Math.min(12, tui.terminal.rows - 10)),
 			getSettingsListTheme(),
-			(id, newValue) => {
-				applyChange(id, newValue);
+			(id, value) => {
+				if (!isCodexNativeSettingKey(id)) return;
+				saving = saving.then(async () => {
+					const result = await setCodexNativeSetting(id, value, { sessionId });
+					if (!result.ok) throw new Error(result.error);
+					if (result.scope === "session") persistSessionSetting(pi, id, result.value);
+				}).catch(error => {
+					list.updateValue(id, formatSettingDisplayValue(id, getCodexNativeSettings(sessionId)[id]));
+					ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+				});
 			},
-			() => done(),
+			done,
 			{ enableSearch: true },
 		);
-
-		return {
-			render(width: number): string[] {
-				const w = Math.max(20, Math.floor(width));
-				const title = theme.fg("accent", "Codex Native Settings");
-				const pathHint = theme.fg("dim", `  (${getCodexNativeSettingsPath()})`);
-				const header = truncateToWidth(` ${title}${pathHint}`, w);
-				const rule = theme.fg("dim", "─".repeat(w));
-				return [header, rule, ...list.render(w)];
-			},
-			invalidate() {
-				list.invalidate();
-			},
-			handleInput(data: string) {
-				list.handleInput(data);
-				tui.requestRender();
-			},
-		};
-	});
+		return list;
+	}, { overlay: true, overlayOptions: { width: "100%" } });
+	await saving;
 }
 
 function formatSettingsSummary(sessionId: string): string {

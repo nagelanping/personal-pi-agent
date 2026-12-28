@@ -46,7 +46,7 @@ async function fixture(t) {
   const cmd = (name, args = '') => ext.commands.get(name).handler(args, ctx);
   await emit('session_start');
   t.after(() => emit('session_shutdown'));
-  return { ctx, tool, call, cmd, emit, notices, branch, active: () => active, level: () => level };
+  return { ctx, tool, call, cmd, emit, notices, branch, entryRenderers: ext.entryRenderers, active: () => active, level: () => level };
 }
 
 test('clock reports UTC; sleep completes, wakes on queued input, and observes abort', { timeout: 5000 }, async t => {
@@ -72,13 +72,23 @@ test('clock reports UTC; sleep completes, wakes on queued input, and observes ab
 });
 
 test('asynchronous prompts render in the main TUI only, without consuming or manufacturing a reply', async t => {
-  const { tool, call, ctx, emit, cmd, active, branch } = await fixture(t);
+  const { tool, call, ctx, emit, cmd, active, branch, entryRenderers } = await fixture(t);
   const args = { questions: [{ title: 'Which one?', options: ['A', 'B'] }, { title: 'Why?' }] };
   const result = await call(question, args);
   assert.deepEqual(JSON.parse(result.content[0].text), { accepted: true });
-  const card = tool(question).renderResult(result, { expanded: false }, ctx.ui.theme, { args });
+  assert.equal(branch.length, 1);
+  assert.equal(branch[0].type, 'custom');
+  const render = entryRenderers.get(branch[0].customType);
+  const card = render(branch[0], { expanded: false }, ctx.ui.theme);
   assert.match(card.render(80).join('\n'), /Which one\?[\s\S]+1\. A[\s\S]+2\. B[\s\S]+Why\?/);
-  assert.equal(branch.length, 0);
+  const renderTool = details => tool(question).renderResult({ ...result, details }, { expanded: false }, ctx.ui.theme, { args });
+  assert.equal(renderTool(result.details).render(80).join('').trim(), '');
+  assert.match(renderTool(undefined).render(80).join(''), /Which one\?/);
+  await call(message, { message: 'Check \x1b]52;c;AAAA\x07this' });
+  assert.equal(branch.length, 2);
+  assert.match(render(branch[1], {}, ctx.ui.theme).render(50).join(''), /Check this/);
+  assert.equal(render({ data: {} }, {}, ctx.ui.theme), undefined);
+  assert.ok(branch.every(entry => entry.type === 'custom' && !entry.role));
   assert.equal(tool(message).exposure, 'model-only');
   await assert.rejects(call(message, { message: '  ' }), /empty/);
   await assert.rejects(call(question, { questions: [{ title: 'test', options: [' '] }] }), /empty/);

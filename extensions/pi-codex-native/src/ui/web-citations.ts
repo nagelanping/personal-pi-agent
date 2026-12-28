@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
-import { sanitizeTuiText, sanitizeTuiTextPreview } from "@luan.sh/pi-libtui";
+import { sliceByColumn } from "@earendil-works/pi-tui";
+import { safeLine } from "./terminal-text.ts";
 
 interface WebCitationSource {
 	readonly title: string;
@@ -35,17 +36,18 @@ function nestedWebText(details: ToolDetails): string[] {
 
 function collectSources(text: string, sources: Map<string, WebCitationSource>): void {
 	// Web output places its citation ID immediately after the page title and URL.
-	const matches = [
-		...text.matchAll(
-			/(?:^|\n)([^\r\n]*)\((https?:\/\/[^\s\u0000-\u001f\u007f]+)\)\r?\n\uE200cite\uE202(turn[\w-]+)\uE201/gu,
-		),
-	];
-	for (const match of matches) {
+	for (const match of text.matchAll(/(?:^|\n)([^\r\n]*)\)\r?\n\uE200cite\uE202(turn[\w-]+)\uE201/gu)) {
+		const line = match[1]!;
+		const start = Math.max(line.lastIndexOf("(https://"), line.lastIndexOf("(http://"));
+		if (start < 0) continue;
+		const href = line.slice(start + 1);
+		if (/[\s\p{Cc}\p{Bidi_Control}]/u.test(href)) continue;
 		try {
-			const url = new URL(match[2]!);
+			const url = new URL(href);
 			if (url.username || url.password) continue;
-			sources.set(match[3]!, {
-				title: sanitizeTuiTextPreview(sanitizeTuiText(match[1]!).trim() || url.hostname, 200),
+			const title = safeLine(line.slice(0, start)) || url.hostname;
+			sources.set(match[2]!, {
+				title: sliceByColumn(title, 0, 200, true),
 				url: url.href,
 			});
 		} catch {
@@ -65,9 +67,10 @@ export function registerWebCitations(pi: Pick<ExtensionAPI, "on" | "registerMark
 		sources.clear();
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+			if (entry.message.isError) continue;
 			if (entry.message.toolName !== "web__run" && entry.message.toolName !== "codemode") continue;
-			for (const block of entry.message.content) {
-				if (block.type === "text") collectSources(block.text, sources);
+			for (const block of Array.isArray(entry.message.content) ? entry.message.content : []) {
+				if (block?.type === "text" && typeof block.text === "string") collectSources(block.text, sources);
 			}
 			for (const text of nestedWebText(entry.message.details)) collectSources(text, sources);
 		}
@@ -80,7 +83,7 @@ export function registerWebCitations(pi: Pick<ExtensionAPI, "on" | "registerMark
 	pi.on("tool_result", (event) => {
 		if (event.isError || event.toolName !== "web__run") return;
 		for (const block of event.content) {
-			if (block.type === "text") collectSources(block.text, sources);
+			if (block?.type === "text" && typeof block.text === "string") collectSources(block.text, sources);
 		}
 	});
 	const transform: MarkdownTransformer = (markdown, context) => {

@@ -102,6 +102,7 @@ export default function registerFastMode(
 		return undefined;
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
+		if (ctx.hasUI) ctx.ui.setStatus("codex-native-fast", undefined);
 		if (currentContext?.sessionManager === ctx.sessionManager) currentContext = undefined;
 		selections.delete(ctx.sessionManager);
 	});

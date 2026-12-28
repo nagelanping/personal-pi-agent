@@ -1,5 +1,4 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { TuiForegroundColor } from "@luan.sh/pi-libtui";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ContextWindowPreset } from "./protocol/context-window.ts";
@@ -16,14 +15,6 @@ export const CODEX_CONTEXT_WINDOWS: Readonly<Record<ContextWindowPreset, number>
 	max: 1_000_000,
 };
 
-export const CODEX_CONTEXT_COLORS = {
-	smart: { hue: "green", shade: 3 },
-	balanced: { hue: "cyan", shade: 3 },
-	enhanced: { hue: "blue", shade: 4 },
-	large: { hue: "magenta", shade: 4 },
-	max: { hue: "red", shade: 5 },
-} as const satisfies Readonly<Record<ContextWindowPreset, TuiForegroundColor>>;
-
 export function codexContextWindowLabel(preset: ContextWindowPreset): string {
 	return `${preset[0]!.toUpperCase()}${preset.slice(1)} (${CODEX_CONTEXT_WINDOWS[preset] / 1_000}k)`;
 }
@@ -32,7 +23,6 @@ export interface SettingOption<Value extends string = string> {
 	readonly value: Value;
 	readonly label: string;
 	readonly description: string;
-	readonly color?: TuiForegroundColor;
 }
 
 interface SettingDefinitionBase {
@@ -82,31 +72,26 @@ export const CODEX_NATIVE_SETTING_DEFINITIONS = {
 				value: "smart",
 				label: "Smart (180k)",
 				description: "Best for short coding tasks in the model's smart zone.",
-				color: CODEX_CONTEXT_COLORS.smart,
 			},
 			{
 				value: "balanced",
 				label: "Balanced (272k)",
 				description: "Codex-preferred default window.",
-				color: CODEX_CONTEXT_COLORS.balanced,
 			},
 			{
 				value: "enhanced",
 				label: "Enhanced (400k)",
 				description: "Large tasks that may finish without compaction.",
-				color: CODEX_CONTEXT_COLORS.enhanced,
 			},
 			{
 				value: "large",
 				label: "Large (600k)",
 				description: "Large projects and long-running orchestration.",
-				color: CODEX_CONTEXT_COLORS.large,
 			},
 			{
 				value: "max",
 				label: "Max (1M)",
 				description: "Maximum context; quality may degrade at this size.",
-				color: CODEX_CONTEXT_COLORS.max,
 			},
 		],
 	},

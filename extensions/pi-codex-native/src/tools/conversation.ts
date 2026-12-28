@@ -1,10 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, stripTerminalSequences, Text } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import { isNonRootAgent } from "../contributions/model-tool-policy.ts";
 import { conversationToolAllowed, utcTime } from "../provider/conversation-policy.ts";
 import { getCodexNativeSettings } from "../settings.ts";
+import { safeText } from "../ui/terminal-text.ts";
 import { modelToolAvailability } from "./model-availability.ts";
 
 const maxSleep = 12 * 60 * 60 * 1000;
@@ -12,6 +13,8 @@ const clock = "clock__curr_time";
 const sleep = "clock__sleep";
 const message = "send_message_to_user_async";
 const question = "request_user_input_async";
+const noticeEntry = "pi-codex-native/notice/v1";
+type Notice = { question: boolean; text: string };
 
 function policy(ctx: ExtensionContext) {
 	const model = ctx.model;
@@ -27,14 +30,20 @@ function check(ctx: ExtensionContext, name: string, signal?: AbortSignal): void 
 }
 
 function visible(text: string): string {
-	return stripTerminalSequences(text).split(/\r?\n/).map(replaceControlCharacters).join("\n").trim();
+	return safeText(text).trim();
 }
 
-// The tool result is itself the TUI message. Do not enqueue a second prompt,
-// steal focus from the editor, or treat successful delivery as an answer.
+function noticeCard(data: Notice, theme: Theme) {
+	const title = theme.fg("accent", data.question ? "Codex question" : "Codex");
+	const hint = data.question ? theme.fg("dim", " · Reply in the editor") : "";
+	return new Text(`${title}${hint}\n${visible(data.text)}`, 0, 0);
+}
+
+// CC compact can suppress a whole tool card, including a custom renderer.
+// Pi's transcript entries stay visible without injecting a prompt or taking focus.
 function notice<T extends TSchema>(
-	name: string, label: string, description: string, parameters: T, format: (args: Static<T>) => string,
-): ToolDefinition<T> {
+	pi: ExtensionAPI, name: string, label: string, description: string, parameters: T, format: (args: Static<T>) => string,
+): ToolDefinition<T, { posted: true }> {
 	return {
 		name, label, description, parameters,
 		exposure: "model-only",
@@ -45,18 +54,24 @@ function notice<T extends TSchema>(
 				const text = result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
 				return new Text(theme.fg("error", visible(text)), 0, 0);
 			}
-			const hint = name === question ? theme.fg("dim", " · Reply in the editor") : "";
-			return new Text(`${theme.fg("accent", label)}${hint}\n${format(context.args)}`, 0, 0);
+			if (result.details?.posted) return new Text("", 0, 0);
+			// Older sessions have only the tool arguments.
+			return noticeCard({ question: name === question, text: format(context.args) }, theme);
 		},
 		async execute(_id, args, signal, _update, ctx) {
 			check(ctx, name, signal);
-			format(args);
-			return { content: [{ type: "text", text: '{"accepted":true}' }], details: undefined };
+			const text = format(args);
+			pi.appendEntry<Notice>(noticeEntry, { question: name === question, text });
+			return { content: [{ type: "text", text: '{"accepted":true}' }], details: { posted: true } };
 		},
 	};
 }
 
 export function registerConversationTools(pi: ExtensionAPI) {
+	pi.registerEntryRenderer<Notice>(noticeEntry, ({ data }, _options, theme) => {
+		if (typeof data?.text !== "string" || typeof data.question !== "boolean") return;
+		return noticeCard(data, theme);
+	});
 	pi.registerTool({
 		name: clock,
 		label: "Current time",
@@ -102,7 +117,7 @@ export function registerConversationTools(pi: ExtensionAPI) {
 			return { content: [{ type: "text", text: `Wall time: ${elapsed} seconds\n${result}` }], details: { interrupted } };
 		},
 	});
-	pi.registerTool(notice(message, "Codex",
+	pi.registerTool(notice(pi, message, "Codex",
 		"Send a finding, blocker or requested answer that needs attention while work continues. Replies arrive as user messages. Use commentary for routine progress.",
 		Type.Object({ message: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
 		({ message }) => {
@@ -111,7 +126,7 @@ export function registerConversationTools(pi: ExtensionAPI) {
 			return text;
 		},
 	));
-	pi.registerTool(notice(question, "Codex question",
+	pi.registerTool(notice(pi, question, "Codex question",
 		"Ask without pausing independent work. The user replies in the editor. Delivery is not a reply or approval. For a blocking choice prefer ask_user_question when available.",
 		Type.Object({
 			questions: Type.Array(Type.Object({

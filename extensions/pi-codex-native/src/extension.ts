@@ -150,7 +150,6 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 		unregisterPromptPayloadAdapter();
 		unregisterModelToolPolicy();
 		fastMode.dispose();
-		contextWindow.dispose();
 		quota.dispose();
 		unsubscribeSettings();
 	});

@@ -1,7 +1,6 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getCodexNativeSettings } from "../../settings.ts";
-import { reasoningPresentation } from "./presentation.ts";
 import { modelToolAvailability } from "../model-availability.ts";
 import { supportsAutoReasoning } from "../../provider/conversation-policy.ts";
 
@@ -56,7 +55,6 @@ export function registerAutoReasoning(pi: ExtensionAPI) {
 			"Adjust Astra reasoning effort by work phase. The user's starting level is the floor, restored when the run settles.",
 		promptGuidelines: ["Use change_reasoning for a change in work phase, not before each tool call."],
 		parameters,
-		...reasoningPresentation(),
 		async execute(_id, params, signal, _update, ctx) {
 			signal?.throwIfAborted();
 			if (!autoReasoningAvailable(ctx))

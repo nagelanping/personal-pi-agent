@@ -1,4 +1,4 @@
-import { registerSystemPromptPayloadAdapter } from "@luan.sh/pi-developer-messages";
+import { randomUUID } from "node:crypto";
 import { codexCompatibility } from "./compatibility.ts";
 
 const CODEX_PROVIDER = "openai-codex";
@@ -20,6 +20,30 @@ interface SystemPromptPayloadAdapter {
 interface DeveloperMessage {
 	id: string;
 	content: string;
+}
+
+// The optional pi-developer-messages extension discovers providers via this
+// public registry. Keep the bridge, not the package and its bundled TUI.
+const protocol = "pi-developer-messages/provider-payload-adapters/v1";
+const slot = Symbol.for(protocol);
+type Registry = Map<string, SystemPromptPayloadAdapter> & { protocol: typeof protocol; version: 1 };
+
+function registerSystemPromptPayloadAdapter(adapter: SystemPromptPayloadAdapter): () => void {
+	if (!adapter.provider.trim()) throw new Error("A system prompt payload adapter needs a provider");
+	const root = globalThis as typeof globalThis & { [slot]?: Registry };
+	const registry = root[slot] ??= Object.assign(new Map<string, SystemPromptPayloadAdapter>(), {
+		protocol, version: 1,
+	} as const);
+	// Don't replace a foreign registry or reuse another loader's sequence number during /reload.
+	if (registry.protocol !== protocol || registry.version !== 1 || typeof registry.get !== "function" ||
+		typeof registry.set !== "function" || typeof registry.delete !== "function" || typeof registry.values !== "function") {
+		return () => {};
+	}
+	const key = `${adapter.provider}:codex-native:${randomUUID()}`;
+	registry.set(key, adapter);
+	return () => {
+		if (registry.get(key) === adapter) registry.delete(key);
+	};
 }
 
 function payloadRecord(payload: unknown): Record<string, unknown> | undefined {

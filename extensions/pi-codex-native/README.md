@@ -1,6 +1,6 @@
 # pi-codex-native (local extension)
 
-This local fork of `pi-codex-native@0.3.13` runs inside Pi. It supplies the `openai-codex` provider, SSE and WebSocket transport, native compaction, and Codex controls. It does not require the Codex CLI. Pi loads `src/extension.ts` from `~/.pi/agent/extensions/pi-codex-native/`.
+This local fork of `pi-codex-native@0.3.13` runs inside Pi 1.12 or later. It supplies the `openai-codex` provider, SSE and WebSocket transport, native compaction, and Codex controls. It does not require the Codex CLI. Pi loads `src/extension.ts` from `~/.pi/agent/extensions/pi-codex-native/`.
 
 ## Quick start
 
@@ -25,11 +25,15 @@ In the main interactive terminal, `send_message_to_user_async` displays a messag
 
 The [Codex reference revision](https://github.com/openai/codex/tree/966b4b198f0ab6743ef3b98460abec5cd198d910/codex-rs) defines the clock and async tool contracts in `core/src/tools/handlers`, model capabilities in `models-manager/models.json`, and the Git comparisons in `tui/src/get_git_diff.rs`. Pi supplies the editor, tool permissions, task list and subagents. The separate [hashline patch extension](../hashline-apply-patch/README.md) supplies `apply_patch`.
 
+## Pi and optional CC integration
+
+`/codex` uses Pi's searchable settings list. `/usage` uses Pi's selection and confirmation dialogs. Pi or `pi-cc-extensions` renders `web__run` and `change_reasoning`. The extension does not replace the editor or footer, register global shortcuts, or require a CC configuration change.
+
+Async questions and notices appear as Pi transcript entries so they remain visible when CC collapses tool results. These entries do not add a message to the model's context.
+
 ## Install dependencies
 
-A clean checkout does not include `node_modules`. Run `npm install --omit=dev --legacy-peer-deps` from this extension directory to install the runtime dependencies listed in `package.json`. Pi supplies the `@earendil-works/*` and `typebox` peers.
-
-Keep `assets/persistent-mode.md` and `assets/persistent-mode-astra.md` with the extension. The `@luan.sh/pi-libtui` package supplies the `native-revision` file used to locate or build the native tool.
+Run `npm ci --omit=dev --legacy-peer-deps --ignore-scripts` from this extension directory to install the locked runtime dependencies. Pi supplies the `@earendil-works/*` and `typebox` peers. Keep `assets/persistent-mode.md` and `assets/persistent-mode-astra.md` with the extension.
 
 ## Audio and reasoning
 
@@ -43,7 +47,7 @@ Native video input is unavailable.
 
 In Pi mode, `change_reasoning` lets supported Astra models raise effort for a phase of work. The user's level is the floor. Pi restores it when the run settles, unless the user has selected another level. Disable this with `/codex autoReasoning off`. Routes that explicitly disable `supportsMidConvoEffort` use request-level effort instead of `configuration_update` items.
 
-In persistent mode the Pi 1.12 and `pi-cc-extensions` footers show `persistent` instead of the normal effort. `/thinking` still changes the level you return to. Switching providers or resetting the mode restores the original footer. If the host layout does not expose a compatible footer slot, the extension publishes a separate `codex-native-reasoning` status.
+The host footer shows Pi's thinking level and context usage. A separate `codex-native-reasoning` status shows the Codex override, such as `persistent` or `ultra (xhigh)`. Use `/status` if your footer hides extension statuses.
 
 ## Switch Codex speed
 
@@ -57,11 +61,11 @@ In an interactive Codex subscription session, `Codex 5h 75% · 7d 40% left` show
 
 The background check uses only the official usage endpoint. It does not request reset credits or use Reserve. It clears the status when data is unavailable or you switch providers. Spark models require a matching allowance. Disable `@calesennett/pi-codex-usage` to avoid duplicate polling and writes to the same status key.
 
-## `web__run` on Windows
+## `web__run` executable
 
-`web__run` needs a standalone `web-run.exe`, which the JavaScript dependencies do not include. To use an existing build, set `PI_CODEX_WEB_RUN_BIN` to its full path before starting Pi. Cargo is not needed to run that executable.
+`web__run` needs a standalone `web-run` executable (`web-run.exe` on Windows). To use an existing build, set `PI_CODEX_WEB_RUN_BIN` to its full path before starting Pi. Cargo is not needed to run that executable.
 
-Without an override, Pi looks for a managed build first, then a build in the development checkout, if present. If the checkout exists but has no build, run `cargo build --release -p web-run` there. If neither a managed build nor a checkout exists, the first call uses `cargo` on `PATH` to install `web-run` at the revision in `native-revision`.
+Without an override, the extension checks `<agent-dir>/native/web-run/<revision>/bin/`, then the development checkout, if present. If the checkout exists but has no build, run `cargo build --release -p web-run` there. If neither a managed build nor a checkout exists, the first call uses `cargo` on `PATH` to install `web-run` at the revision pinned in [resolve-binary.ts](src/tools/web-run/resolve-binary.ts).
 
 ## Cache diagnostic log permissions
 

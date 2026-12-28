@@ -1,5 +1,4 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { tuiTheme } from "@luan.sh/pi-libtui";
 import type { CacheDiagnosticsMode } from "../settings.ts";
 import type {
 	CodexDiagnosticsEvent,
@@ -78,9 +77,8 @@ export async function createCodexDiagnosticsStatus(options: {
 	const themedStatus = (suffix: string, warning = false): string | undefined => {
 		if (statusFailed || !ctx.hasUI) return undefined;
 		try {
-			const colors = tuiTheme(ctx.ui.theme);
-			const title = colors.fg("accent", STATUS_TITLE);
-			const detail = colors.fg(warning ? "warning" : "text.muted", ` • ${suffix}`);
+			const title = ctx.ui.theme.fg("accent", STATUS_TITLE);
+			const detail = ctx.ui.theme.fg(warning ? "warning" : "muted", ` • ${suffix}`);
 			return `${title}${detail}`;
 		} catch (error) {
 			reportStatusFailure(error);

@@ -5,10 +5,8 @@ import {
 	type ExtensionContext,
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
-import { tuiTheme } from "@luan.sh/pi-libtui";
 import { codexCompatibility } from "./compatibility.ts";
 import {
-	CODEX_CONTEXT_COLORS,
 	CODEX_CONTEXT_WINDOWS,
 	type CodexNativeSettings,
 	codexContextWindowLabel,
@@ -38,7 +36,6 @@ export default function registerContextWindow(
 	cycle(ctx: ExtensionContext): Promise<void>;
 	setPreset(ctx: ExtensionContext, preset: ContextWindowPreset): Promise<void>;
 	settingsChanged(settings: Readonly<CodexNativeSettings>): Promise<void>;
-	dispose(): void;
 } {
 	const states = new WeakMap<object, State>();
 	let currentContext: ExtensionContext | undefined;
@@ -64,33 +61,16 @@ export default function registerContextWindow(
 			: requested;
 	}
 
-	function updateStatus(ctx: ExtensionContext): void {
-		if (!ctx.hasUI) return;
-		const preset = effectivePreset(ctx);
-		const colors = tuiTheme(ctx.ui.theme);
-		ctx.ui.setStatus(
-			"codex-native-context",
-			eligible(ctx.model) ? colors.fg(CODEX_CONTEXT_COLORS[preset], codexContextWindowLabel(preset)) : undefined,
-		);
-	}
-
-	async function apply(ctx: ExtensionContext): Promise<void> {
-		if (applying || !eligible(ctx.model)) {
-			updateStatus(ctx);
-			return;
-		}
-		const preset = effectivePreset(ctx);
-		const contextWindow = CODEX_CONTEXT_WINDOWS[preset];
-		if (ctx.model.contextWindow === contextWindow) {
-			updateStatus(ctx);
-			return;
-		}
+	// Pi and CC already display the active model's context window.
+	async function apply(ctx: ExtensionContext): Promise<boolean> {
+		if (applying || !eligible(ctx.model)) return false;
+		const contextWindow = CODEX_CONTEXT_WINDOWS[effectivePreset(ctx)];
+		if (ctx.model.contextWindow === contextWindow) return true;
 		applying = true;
 		try {
-			await pi.setModel({ ...ctx.model, contextWindow });
+			return await pi.setModel({ ...ctx.model, contextWindow });
 		} finally {
 			applying = false;
-			updateStatus(ctx);
 		}
 	}
 
@@ -98,8 +78,11 @@ export default function registerContextWindow(
 		const state = stateFor(ctx);
 		state.preset = preset;
 		state.upgradedPreset = undefined;
-		await apply(ctx);
-		if (ctx.hasUI) ctx.ui.notify(`Codex context: ${codexContextWindowLabel(effectivePreset(ctx))}`, "info");
+		const applied = await apply(ctx);
+		if (ctx.hasUI) ctx.ui.notify(
+			`Codex context: ${codexContextWindowLabel(effectivePreset(ctx))}${applied ? "" : " (not applied to this model)"}`,
+			applied ? "info" : "warning",
+		);
 	}
 
 	async function cycle(ctx: ExtensionContext): Promise<void> {
@@ -116,7 +99,10 @@ export default function registerContextWindow(
 		const index = CONTEXT_WINDOW_PRESETS.indexOf(current);
 		if (index < CONTEXT_WINDOW_PRESETS.length - 1) {
 			stateFor(ctx).upgradedPreset = CONTEXT_WINDOW_PRESETS[index + 1]!;
-			await apply(ctx);
+			if (!await apply(ctx)) {
+				stateFor(ctx).upgradedPreset = current;
+				return;
+			}
 			ctx.ui.notify(
 				`Skipped compaction; Codex context upgraded to ${codexContextWindowLabel(effectivePreset(ctx))}.`,
 				"info",
@@ -136,7 +122,7 @@ export default function registerContextWindow(
 		if (index >= CONTEXT_WINDOW_PRESETS.length - 1 || usage.tokens <= CODEX_CONTEXT_WINDOWS[current] - getReserve(ctx))
 			return;
 		stateFor(ctx).upgradedPreset = CONTEXT_WINDOW_PRESETS[index + 1]!;
-		await apply(ctx);
+		if (!await apply(ctx)) stateFor(ctx).upgradedPreset = current;
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -150,7 +136,7 @@ export default function registerContextWindow(
 		await apply(ctx);
 	});
 	// Role preferences become active after their model-select event completes.
-	pi.on("before_agent_start", async (_event, ctx) => apply(ctx));
+	pi.on("before_agent_start", async (_event, ctx) => { await apply(ctx); });
 	pi.on("turn_end", async (event, ctx) => {
 		if (event.toolResults.length > 0) await upgradeMidTurn(ctx);
 	});
@@ -171,6 +157,5 @@ export default function registerContextWindow(
 			stateFor(currentContext).upgradedPreset = undefined;
 			await apply(currentContext);
 		},
-		dispose() {},
 	};
 }

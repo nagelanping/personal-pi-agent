@@ -1,6 +1,5 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { resolveWebRunBinary, runWebRunBinary } from "./native.ts";
-import { renderWebRunCall, renderWebRunResult } from "./presentation.ts";
 import { createWebRunResult, type WebRunToolDetails } from "./result.ts";
 import { WEB_RUN_SCHEMA, type WebRunParameters } from "./schema.ts";
 
@@ -30,13 +29,6 @@ export function createWebRunTool(): ToolDefinition<typeof WEB_RUN_SCHEMA, WebRun
 			"Search and inspect the web, images, finance, weather, sports, and time. Use this when current web information or direct source attribution is required.",
 		parameters: WEB_RUN_SCHEMA,
 		prepareArguments: (args) => (args && typeof args === "object" ? (args as WebRunParameters) : {}),
-		renderShell: "self",
-		renderCall(params, theme, context) {
-			return renderWebRunCall(params as WebRunParameters, theme, context);
-		},
-		renderResult(result, options, theme, context) {
-			return renderWebRunResult(result, theme, context, options.expanded);
-		},
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			signal?.throwIfAborted();
 			const startedAtMs = Date.now();

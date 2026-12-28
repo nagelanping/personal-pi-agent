@@ -1,17 +1,25 @@
 import { spawn } from "node:child_process";
-import { type EnsureNativeBinaryHooks, ensureNativeBinary, type NativeBinary } from "@luan.sh/pi-libtui";
+import { fileURLToPath } from "node:url";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { ensureWebRun } from "./resolve-binary.ts";
+import { safeText } from "../../ui/terminal-text.ts";
 import type { WebRunParameters } from "./schema.ts";
 
 const MAX_DIAGNOSTIC_CHARS = 8_192;
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
-const WEB_RUN: NativeBinary = { crate: "web-run", binaryName: "web-run", env: "PI_CODEX_WEB_RUN_BIN" };
 
-export function resolveWebRunBinary(hooks?: EnsureNativeBinaryHooks): Promise<string> {
-	return ensureNativeBinary(WEB_RUN, hooks);
+export function resolveWebRunBinary(hooks?: { onBuild?(message: string): void }): Promise<string> {
+	return ensureWebRun({
+		agentDir: getAgentDir(),
+		moduleDir: fileURLToPath(new URL(".", import.meta.url)),
+		override: process.env.PI_CODEX_WEB_RUN_BIN,
+		platform: process.platform,
+		spawn,
+	}, hooks?.onBuild);
 }
 
 export function boundedWebRunDiagnostic(value: string): string {
-	const normalized = value.trim();
+	const normalized = safeText(value).trim();
 	return normalized.length <= MAX_DIAGNOSTIC_CHARS ? normalized : `${normalized.slice(0, MAX_DIAGNOSTIC_CHARS)}…`;
 }
 
