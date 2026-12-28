@@ -53,3 +53,21 @@ test('Astra mode switches use native effort updates without leaking the policy',
   assert.equal(restored.body.input.at(-1).reasoning.effort, 'low');
   assert.doesNotMatch(JSON.stringify(restored.body), /multi_agent_mode/);
 });
+
+test('later turns preserve the exact prefix when a developer reminder precedes an effort update', () => {
+  const model = 'gpt-6.3-astra';
+  const initial = reasoningRequest({ ...body, model }, [], 'initial');
+  const active = {
+    ...body, model, reasoning: { effort: 'disabled' },
+    input: [...body.input, { role: 'user', content: 'watch' }, { role: 'developer', content: 'time reminder' }],
+  };
+  const adjusted = reasoningRequest(active, initial.entries, 'initial');
+  const next = reasoningRequest({
+    ...active, input: [...active.input, { role: 'assistant', content: 'working' }],
+  }, adjusted.entries, 'initial');
+  assert.deepEqual(next.body.input.slice(0, -1), adjusted.body.input);
+  const branch = reasoningRequest({ ...active, input: [{ role: 'user', content: 'other' }] }, next.entries, 'initial');
+  assert.equal(branch.added.reset, true);
+  assert.equal(branch.body.reasoning.effort, 'disabled');
+  assert.equal(branch.body.input.length, 1);
+});

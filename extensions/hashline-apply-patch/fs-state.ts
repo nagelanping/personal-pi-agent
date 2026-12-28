@@ -48,10 +48,13 @@ export async function snapshot(
     if (!info.isFile()) throw new Error(`Not a regular file: ${logicalPath}`);
     if (info.size > MAX_BYTES)
       throw new Error(`File exceeds hashline's byte limit: ${logicalPath}`);
-    const raw = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(await readFile(path));
+    const bytes = await readFile(path);
+    let raw: string;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (cause) {
+      throw new Error(`Invalid UTF-8 in ${logicalPath}. Only UTF-8 text files are supported.`, { cause });
+    }
     if (raw.includes("\0"))
       throw new Error(`Binary files are not supported: ${logicalPath}`);
     return { path, logicalPath, info, mode: info.mode & 0o7777, raw };

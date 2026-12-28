@@ -38,13 +38,17 @@ export default function registerFastMode(
 	let currentContext: ExtensionContext | undefined;
 	let defaultEnabled = getSettings().fastModeDefault;
 
-	function refresh(ctx: ExtensionContext): Mode | undefined {
-		currentContext = ctx;
+	function currentMode(ctx: ExtensionContext): Mode | undefined {
 		const key = ctx.sessionManager;
 		if (!selections.has(key)) selections.set(key, restoreMode(ctx));
-		const mode = codexCompatibility(ctx.model)?.features.fastMode
+		return codexCompatibility(ctx.model)?.features.fastMode
 			? roleMode(ctx) ?? selections.get(key) ?? (defaultEnabled ? "fast" : "off")
 			: undefined;
+	}
+
+	function refresh(ctx: ExtensionContext): Mode | undefined {
+		currentContext = ctx;
+		const mode = currentMode(ctx);
 		if (ctx.hasUI) ctx.ui.setStatus("codex-native-fast", mode === "off" ? undefined : mode);
 		return mode;
 	}
@@ -103,6 +107,10 @@ export default function registerFastMode(
 	});
 	return {
 		command,
+		describe(ctx: ExtensionContext) {
+			const mode = currentMode(ctx);
+			return mode ? labels[mode] : undefined;
+		},
 		settingsChanged(settings: Readonly<CodexNativeSettings>) {
 			if (settings.fastModeDefault === defaultEnabled) return;
 			defaultEnabled = settings.fastModeDefault;

@@ -1,7 +1,7 @@
 import { getCurrentTools, normalizeContext } from "@earendil-works/pi-ai";
 import { reasoningHistory, reasoningRequest, type ReasoningEntry } from "./reasoning-updates.ts";
 import { ultraRequest } from "./ultra-mode.ts";
-import { conversationToolAllowed } from "./conversation-policy.ts";
+import { conversationToolAllowed, supportsEffortUpdates } from "./conversation-policy.ts";
 import { isNonRootAgent } from "../contributions/model-tool-policy.ts";
 import { createHash } from "node:crypto";
 import type {
@@ -13,7 +13,6 @@ import type {
 	SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createGrammarToolInputProperties } from "../constrained-sampling.ts";
 import { assertCompactionReplayAllowed } from "../compaction/request-guard.ts";
 import { recoveryWindow, verifyRecoveryRequest } from "../contributions/context-recovery.ts";
 import { getCodexNativeSettings, type CodexNativeSettings } from "../settings.ts";
@@ -363,11 +362,12 @@ export class CodexProviderRuntime {
 			prepareRequestBody: async (requestModel, requestContext, requestOptions) => {
 				const manager = sessionId ? this.sessionManagers.get(sessionId) : undefined;
 				const settings = this.getSettings(sessionId);
+				const entries = manager?.getBranch() ?? [];
+				const nonRoot = isNonRootAgent(entries);
 				const allowed = (tool: { name: string }) =>
-					conversationToolAllowed(tool.name, requestModel.id, isNonRootAgent(manager?.getBranch() ?? []), settings);
+					conversationToolAllowed(tool.name, requestModel.id, nonRoot, settings);
 				const transcript = normalizeContext(requestContext);
 				const tools = getCurrentTools(transcript.messages).filter(allowed);
-				const grammarToolInputProperties = createGrammarToolInputProperties(tools, true);
 				let body = buildRequestBody(
 					requestModel,
 					{
@@ -381,10 +381,7 @@ export class CodexProviderRuntime {
 								: message,
 						),
 					},
-					{
-						...requestOptions,
-						grammarToolInputProperties,
-					},
+					requestOptions,
 				);
 				const nextBody = requestOptions?.onPayload
 					? await awaitWithAbort(requestOptions.signal, () => requestOptions.onPayload?.(body, requestModel))
@@ -392,31 +389,30 @@ export class CodexProviderRuntime {
 				requestOptions?.signal?.throwIfAborted();
 				if (nextBody !== undefined) body = nextBody as ResponsesBody;
 				assertCompactionReplayAllowed(body);
+				const history = manager && this.recordReasoningContext
+					? reasoningHistory(entries)
+					: sessionId ? (this.reasoningRequests.get(sessionId) ?? []) : [];
+				const epoch = window?.id ?? entries.findLast((entry) => entry.type === "compaction")?.id ?? "initial";
+				const supportsUpdates = supportsEffortUpdates(body.model, requestModel.compat);
 				if (requestOptions?.canonicalCompaction) {
 					if (settings.reasoningMode === "ultra") body = ultraRequest(body, false);
-					const entries = manager?.getBranch() ?? [];
 					const trigger = body.input.at(-1);
 					const hasTrigger =
 						trigger && typeof trigger === "object" && "type" in trigger && trigger.type === "compaction_trigger";
 					// Replay effort history without persisting an inference or retiring the live baseline on failure.
 					const replay = reasoningRequest(
 						{ ...body, input: hasTrigger ? body.input.slice(0, -1) : body.input },
-						manager && this.recordReasoningContext
-							? reasoningHistory(entries)
-							: sessionId
-								? (this.reasoningRequests.get(sessionId) ?? [])
-								: [],
-						window?.id ?? [...entries].reverse().find((entry) => entry.type === "compaction")?.id ?? "initial",
+						history, epoch, supportsUpdates,
 					).body;
 					return hasTrigger ? { ...replay, input: [...replay.input, trigger] } : replay;
 				}
 				const persistent = persistentRequest(
 					body,
 					settings,
-					tools?.map((tool) => tool.name) ?? [],
+					body.tool_choice === "none" ? [] : tools.map((tool) => tool.name),
 					this.now(),
 					manager && this.recordPersistentContext
-						? persistentHistory(manager.getBranch())
+						? persistentHistory(entries)
 						: sessionId
 							? this.persistentRequests.get(sessionId)
 							: undefined,
@@ -426,20 +422,11 @@ export class CodexProviderRuntime {
 				if (settings.reasoningMode === "ultra") {
 					body = ultraRequest(body, tools.some((tool) => tool.name === "subagent"));
 				}
-				const entries = manager?.getBranch() ?? [];
-				const reasoning = reasoningRequest(
-					body,
-					manager && this.recordReasoningContext
-						? reasoningHistory(entries)
-						: sessionId
-							? (this.reasoningRequests.get(sessionId) ?? [])
-							: [],
-					window?.id ?? [...entries].reverse().find((entry) => entry.type === "compaction")?.id ?? "initial",
-				);
+				const reasoning = reasoningRequest(body, history, epoch, supportsUpdates);
 				body = reasoning.body;
-				if (sessionId && reasoning.added) this.recordReasoningContext?.(sessionId, reasoning.added);
+				if (sessionId && manager && reasoning.added) this.recordReasoningContext?.(sessionId, reasoning.added);
 				if (sessionId) this.reasoningRequests.set(sessionId, reasoning.entries);
-				if (sessionId && persistent.added) this.recordPersistentContext?.(sessionId, persistent.added);
+				if (sessionId && manager && persistent.added) this.recordPersistentContext?.(sessionId, persistent.added);
 				if (sessionId) this.persistentRequests.set(sessionId, persistent.state);
 				if (requestContext.tools?.some((tool) => tool.name === "new_context"))
 					verifyRecoveryRequest(sessionId, body.input ?? []);

@@ -25,7 +25,7 @@ function summary(snapshot: CodexUsageSnapshot, id: string) {
 	return parts.length ? `${spark ? "Spark" : "Codex"} ${parts.join(" · ")} left` : undefined;
 }
 
-export function registerQuotaStatus(pi: ExtensionAPI, client: CodexQuotaClient) {
+export function registerQuotaStatus(pi: ExtensionAPI, client: CodexQuotaClient, onChange?: (value?: string) => void) {
 	let active: ExtensionContext | undefined;
 	let id: string | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -36,6 +36,7 @@ export function registerQuotaStatus(pi: ExtensionAPI, client: CodexQuotaClient) 
 		clearTimeout(timer);
 		request?.abort();
 		active?.ui.setStatus("codex-usage", undefined);
+		onChange?.();
 		active = id = undefined;
 	}
 
@@ -55,7 +56,9 @@ export function registerQuotaStatus(pi: ExtensionAPI, client: CodexQuotaClient) 
 		if (signal.aborted) return;
 		const selected = id;
 		const publish = (value?: string) => {
-			if (!signal.aborted && target(ctx) === selected) ctx.ui.setStatus("codex-usage", value);
+			if (signal.aborted || target(ctx) !== selected) return;
+			ctx.ui.setStatus("codex-usage", value);
+			onChange?.(value);
 		};
 		void client.usage(ctx, AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
 			.then(snapshot => publish(summary(snapshot, selected)), () => publish());

@@ -19,6 +19,7 @@ import {
   toLF,
 } from "../../npm/node_modules/pi-hashline-edit-pro/src/normalize.ts";
 import { genDiff } from "../../npm/node_modules/pi-hashline-edit-pro/src/replace-diff.ts";
+import { splitSeparators } from "../../npm/node_modules/pi-hashline-edit-pro/src/line-endings.ts";
 import {
   assertRemovalSource,
   assertUnchanged,
@@ -26,7 +27,6 @@ import {
   createFile,
   snapshot,
 } from "./fs-state.ts";
-import { linesOf } from "./patch.ts";
 import { planPatch } from "./plan.ts";
 import type { Snapshot } from "./types.ts";
 
@@ -66,8 +66,10 @@ async function readAnchors(
   signal?: AbortSignal,
   offset = 1,
   limit = 1,
-): Promise<void> {
+  expected?: string[],
+): Promise<string> {
   const end = offset + limit;
+  let first = "";
   while (offset < end) {
     signal?.throwIfAborted();
     const outcome = await ctx.executeTool(
@@ -95,18 +97,19 @@ async function readAnchors(
         "apply_patch requires the active hashline read tool and valid UTF-8 text.",
       );
     await assertUnchanged(source);
-    const last = read.lines.at(-1);
-    if (
-      !isRecord(last) ||
-      typeof last.line !== "number" ||
-      last.line < offset ||
-      last.line >= end
-    )
+    if (!read.lines.length || read.lines.length > end - offset)
       throw new Error(
         `Hashline read did not serve the requested rows: ${source.logicalPath}`,
       );
-    offset = last.line + 1;
+    for (const row of read.lines) {
+      if (!isRecord(row) || row.line !== offset || typeof row.anchor !== "string" ||
+          !/^[a-z]{5}$/.test(row.anchor) || (expected && row.anchor !== expected[offset - 1]))
+        throw new Error(`Hashline anchor mismatch: ${source.logicalPath}:${offset}. Read the file again.`);
+      first ||= row.anchor;
+      offset++;
+    }
   }
+  return first;
 }
 
 function saveUndo(
@@ -123,18 +126,15 @@ function saveUndo(
     result === undefined || before.bom === after.bom ? before.bom : "";
   const content = original.raw.slice(bom.length);
   const resulting = (result ?? bom).slice(bom.length);
+  const separators = splitSeparators(content);
   upsertUndo(store, original.path, {
     content: toLF(content),
     bom,
-    ending: linesOf(content).find((line) => line.ending)?.ending ?? "\n",
-    separators: linesOf(content).flatMap((line) =>
-      line.ending ? [line.ending] : [],
-    ),
+    ending: separators[0] ?? "\n",
+    separators,
     hashes,
     resultContent: toLF(resulting),
-    resultSeparators: linesOf(resulting).flatMap((line) =>
-      line.ending ? [line.ending] : [],
-    ),
+    resultSeparators: splitSeparators(resulting),
     mode:
       original.info?.mode === undefined
         ? undefined
@@ -159,7 +159,8 @@ export async function executePatch(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const changes = await planPatch(input, ctx.cwd);
+  if (!hasHashlineRead(ctx.tools)) throw new Error(HASHLINE_READ_REQUIRED);
+  const changes = await planPatch(input, ctx.cwd, signal);
   const originals = new Map<string, Snapshot>();
   for (const change of changes)
     for (const source of [change.source, change.destination])
@@ -182,13 +183,13 @@ export async function executePatch(
       for (const source of originals.values()) {
         await assertUnchanged(source);
         if (source.raw !== undefined) {
-          await readAnchors(ctx, source, signal);
+          const first = await readAnchors(ctx, source, signal);
           const hashes = getSnapshot(
             store,
             source.path,
             toLF(stripBOM(source.raw).text),
           );
-          if (!hashes)
+          if (!hashes || hashes[0] !== first)
             throw new Error(
               `Hashline did not register the original snapshot: ${source.logicalPath}`,
             );
@@ -197,6 +198,7 @@ export async function executePatch(
       }
       // Check all deterministic access failures before a Move can publish its target.
       for (const change of changes) {
+        signal?.throwIfAborted();
         if (change.kind === "delete" || change.destination) {
           await checkWritableParent(change.source.path);
           // Windows refuses to unlink a read-only file even in a writable directory.
@@ -354,24 +356,31 @@ export async function executePatch(
         const after = toLF(stripBOM(final.raw ?? "").text);
         let hashes: string[] = [];
         if (final.raw !== undefined) {
-          await readAnchors(ctx, final, signal);
+          const first = await readAnchors(ctx, final, signal);
           hashes = getSnapshot(store, path, after) ?? [];
-          if (!hashes.length)
+          if (hashes[0] !== first)
             throw new Error(
               `Hashline did not register the patched snapshot: ${final.logicalPath}`,
             );
         }
+        const oldHashes = originalHashes.get(path);
+        // On large rewrites, let hashline split a single span by retained
+        // anchors instead of running an unbounded shortest-edit search.
+        const useSpan = before && after && before !== after && oldHashes &&
+          oldHashes.length + hashes.length >= 4096;
         const diff = genDiff(
           before,
           after,
           2,
           hashes,
-          originalHashes.get(path),
+          oldHashes,
+          undefined,
+          useSpan ? [{ start: 0, end: oldHashes.length - 1, replacementCount: hashes.length }] : undefined,
         );
         const rows = diff.diff.split("\n");
         // Only the active reader can serve anchors in Pi's independently loaded hashline instance.
         const live = rows.flatMap((row, index) =>
-          /^[+ ][a-z]{5}│/.test(row) && diff.lineNumbers[index] !== undefined
+          /^[+ ][a-z]{5}│/.test(row) && (diff.lineNumbers[index] ?? 0) > 1
             ? [diff.lineNumbers[index]!]
             : [],
         );
@@ -379,10 +388,12 @@ export async function executePatch(
           const start = live[index]!;
           let end = start;
           while (live[index + 1] === end + 1) end = live[++index]!;
-          await readAnchors(ctx, final, signal, start, end - start + 1);
+          await readAnchors(ctx, final, signal, start, end - start + 1, hashes);
           index++;
         }
-        output.push(`${final.logicalPath}\n${diff.diff || "No text changes."}`);
+        const note = original.raw !== undefined && final.raw !== undefined && original.raw !== final.raw
+          ? "BOM or line endings changed." : "No text changes.";
+        output.push(`${final.logicalPath}\n${diff.diff || note}`);
         if (final.raw !== undefined && after === "")
           output.push(` ${hashes[0]}│`);
         if (original.raw === undefined && final.raw !== undefined)

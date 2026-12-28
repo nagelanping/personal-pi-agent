@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { CodexNativeSettings } from "../settings.ts";
-import { reminderIntervalMilliseconds, timeRemindersEnabled } from "./conversation-policy.ts";
+import { reminderIntervalMilliseconds, timeRemindersEnabled, utcTime } from "./conversation-policy.ts";
 import type { ResponsesBody } from "./types.ts";
 
-// Codex 16537b20: models-manager/models.json (Astra) and core/assets/persistent_mode.md (fallback).
+// Pi adaptations of Codex's model instructions and prompts/templates/persistent_mode.md.
 function readInstructions(file: string): string {
 	return readFileSync(new URL(`../../assets/${file}`, import.meta.url), "utf8")
 		.replace(/^\uFEFF/, "")
@@ -63,10 +63,16 @@ export function persistentHistory(entries: readonly SessionEntry[]): PersistentR
 }
 
 /** Codex selects the model's catalog instructions before the generic fallback. */
-export function persistentInstructions(model: string, questionToolAvailable: boolean): string {
-	return (model === "gpt-6-astra" ? astra : fallback)
-		.trim()
-		.replace("{{ approval_request_channel }}", questionToolAvailable ? " via functions.send_user_message_async" : "");
+export function persistentInstructions(model: string, tools: readonly string[]): string {
+	const template = model.endsWith("-astra") ? astra : fallback;
+	const notes = [template.trim()];
+	if (tools.includes("clock__sleep"))
+		notes.push("Use clock.sleep between checks when no completion notification is available. New input interrupts the wait.");
+	if (tools.includes("send_message_to_user_async"))
+		notes.push("Use functions.send_message_to_user_async for a requested answer or important finding while work continues.");
+	if (tools.includes("request_user_input_async"))
+		notes.push("Use functions.request_user_input_async for questions while independent work continues. An accepted delivery is not approval.");
+	return notes.join("\n\n");
 }
 
 /** Replay recorded context at its original boundary; only append changed instructions or due clocks. */
@@ -80,9 +86,9 @@ export function persistentRequest(
 	window?: string,
 ): { body: ResponsesBody; state: PersistentRequestState; added?: PersistentContextEntry } {
 	const enabled = settings.reasoningMode === "persistent";
-	const instructions = enabled
-		? persistentInstructions(body.model, toolNames.includes("request_user_input_async"))
-		: "";
+	const reminders = timeRemindersEnabled(settings);
+	if (!enabled && !reminders && !previous.entries.length) return { body, state: previous };
+	const instructions = enabled ? persistentInstructions(body.model, toolNames) : "";
 	const hash = createHash("sha256");
 	const prefixes = [hash.copy().digest("hex")];
 	for (const item of body.input) {
@@ -100,7 +106,6 @@ export function persistentRequest(
 		if (entry.reminderTime !== undefined) reminderTime = entry.reminderTime;
 		if (entry.boundaryAt !== undefined) boundaryAt = entry.boundaryAt;
 	}
-	const reminders = timeRemindersEnabled(settings);
 	const interval = reminderIntervalMilliseconds(settings.currentTimeReminderIntervalSeconds ?? "1");
 	const boundary = body.input.slice(boundaryAt).some((item) => isUserOrToolOutput(item));
 	const eligible =
@@ -140,8 +145,7 @@ export function persistentRequest(
 			priorInstructions = entry.instructions;
 		}
 		if (entry.reminderTime !== undefined) {
-			const time = new Date(entry.reminderTime).toISOString().slice(0, 19).replace("T", " ");
-			input.push({ role: "developer", content: `<current_time_reminder>It is ${time} UTC.</current_time_reminder>` });
+			input.push({ role: "developer", content: `<current_time_reminder>It is ${utcTime(entry.reminderTime)}.</current_time_reminder>` });
 		}
 	}
 	input.push(...body.input.slice(offset));

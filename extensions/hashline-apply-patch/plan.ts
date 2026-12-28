@@ -10,10 +10,19 @@ import {
   pathKey,
   snapshot,
 } from "./fs-state.ts";
-import { applyChunks, linesOf, parsePatch } from "./patch.ts";
+import { applyChunks, parsePatch } from "./patch.ts";
 import type { Change, Snapshot } from "./types.ts";
 
-export async function planPatch(input: string, cwd: string): Promise<Change[]> {
+function tooManyLines(text: string): boolean {
+  if (text.length <= ANCHOR_COUNT) return false;
+  let count = /[\r\n]$/.test(text) ? 0 : 1;
+  const ending = /\r\n?|\n/g;
+  while (ending.test(text)) if (++count > ANCHOR_COUNT) return true;
+  return false;
+}
+
+export async function planPatch(input: string, cwd: string, signal?: AbortSignal): Promise<Change[]> {
+  signal?.throwIfAborted();
   const hunks = parsePatch(input);
   const states = new Map<string, Snapshot>();
   const originalModes = new Map<string, number | undefined>();
@@ -83,7 +92,9 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
   };
   const changes: Change[] = [];
   for (const hunk of hunks) {
+    signal?.throwIfAborted();
     const source = await take(hunk.path);
+    signal?.throwIfAborted();
     if (hunk.kind !== "add" && source.raw === undefined)
       throw new Error(`File does not exist: ${hunk.path}`);
     if (
@@ -108,7 +119,7 @@ export async function planPatch(input: string, cwd: string): Promise<Change[]> {
       throw new Error(
         `Patch result exceeds hashline's byte limit: ${source.logicalPath}`,
       );
-    if (contents !== undefined && linesOf(contents).length > ANCHOR_COUNT)
+    if (contents !== undefined && tooManyLines(contents))
       throw new Error(
         `Patch result exceeds hashline's ${ANCHOR_COUNT}-line limit: ${source.logicalPath}`,
       );

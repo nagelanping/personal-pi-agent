@@ -155,6 +155,13 @@ function normaliseForMatch(text: string): string {
     .replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, " ");
 }
 
+const passes = [
+  (text: string) => text,
+  (text: string) => text.trimEnd(),
+  (text: string) => text.trim(),
+  normaliseForMatch,
+];
+
 function seek(
   lines: Line[],
   pattern: string[],
@@ -162,27 +169,52 @@ function seek(
   eof = false,
 ): number | undefined {
   if (!pattern.length) return start;
-  if (pattern.length > lines.length) return undefined;
   const last = lines.length - pattern.length;
-  const search = (from: number) => {
-    for (const normalize of [
-      (text: string) => text,
-      (text: string) => text.trimEnd(),
-      (text: string) => text.trim(),
-      normaliseForMatch,
-    ]) {
+  if (start > last) return undefined;
+  const from = eof ? last : start;
+  // Finish each pass before relaxing whitespace: a later exact match wins.
+  for (const normalize of passes) {
+    if (pattern.length === 1) {
+      const expected = normalize(pattern[0]!);
       for (let at = from; at <= last; at++)
-        if (
-          pattern.every(
-            (text, index) =>
-              normalize(lines[at + index]!.text) === normalize(text),
-          )
-        )
-          return at;
+        if (normalize(lines[at]!.text) === expected) return at;
+      continue;
     }
-    return undefined;
-  };
-  return search(eof ? Math.max(last, start) : start);
+    // Repeated lines (notably blank lines) can share long prefixes. Reuse
+    // the longest matching suffix instead of retrying every line in a run.
+    const expected = pattern.map(normalize);
+    const prefix = new Uint32Array(expected.length);
+    for (let i = 1, n = 0; i < expected.length; i++) {
+      while (n && expected[i] !== expected[n]) n = prefix[n - 1]!;
+      if (expected[i] === expected[n]) n++;
+      prefix[i] = n;
+    }
+    for (let i = from, n = 0; i < lines.length; i++) {
+      const text = normalize(lines[i]!.text);
+      while (n && text !== expected[n]) n = prefix[n - 1]!;
+      if (text === expected[n]) n++;
+      if (n === expected.length) return i + 1 - n;
+    }
+  }
+  return undefined;
+}
+
+function mismatch(
+  path: string, chunk: Chunk, index: number, cursor: number, title = false,
+): Error {
+  // Quote the submitted pattern only. Preflight has not run the nested read.
+  const expected = title ? [chunk.changeContext!] : chunk.oldLines;
+  const preview = expected.slice(0, 6).map(line =>
+    line.length > 240 ? `${line.slice(0, 240).replace(/[\uD800-\uDBFF]$/, "")}…` : line,
+  );
+  if (expected.length > preview.length) preview.push(`… ${expected.length - preview.length} more lines`);
+  const hint = expected.some(line => /^(?:\d+[:\-]│ )?[a-z]{5}│/.test(line))
+    ? "If copied from read or grep, omit the hashline prefixes."
+    : "Read the current file and retry with matching context.";
+  const where = `chunk ${index + 1}, from line ${cursor + 1}${!title && chunk.eof ? ", EOF only" : ""}`;
+  return new Error(
+    `Failed to find ${title ? "context" : "expected lines"} in ${path} (${where}):\n${preview.join("\n")}\n${hint}`,
+  );
 }
 
 export function applyChunks(raw: string, path: string, chunks: Chunk[]): string {
@@ -191,13 +223,10 @@ export function applyChunks(raw: string, path: string, chunks: Chunk[]): string 
   const ending = lines.find((line) => line.ending)?.ending ?? "\n";
   const edits: { at: number; count: number; replacement: Line[] }[] = [];
   let cursor = 0;
-  for (const chunk of chunks) {
+  for (const [index, chunk] of chunks.entries()) {
     if (chunk.changeContext !== undefined) {
       const context = seek(lines, [chunk.changeContext], cursor);
-      if (context === undefined)
-        throw new Error(
-          `Failed to find context '${chunk.changeContext}' in ${path}`,
-        );
+      if (context === undefined) throw mismatch(path, chunk, index, cursor, true);
       cursor = context + 1;
     }
     if (!chunk.oldLines.length) {
@@ -223,32 +252,28 @@ export function applyChunks(raw: string, path: string, chunks: Chunk[]): string 
         added = added.slice(0, -1);
       at = seek(lines, old, cursor, chunk.eof);
     }
-    if (at === undefined)
-      throw new Error(
-        `Failed to find expected lines in ${path}:\n${chunk.oldLines.join("\n")}`,
-      );
+    if (at === undefined) throw mismatch(path, chunk, index, cursor);
     const replacement = added.map((text) => ({ text, ending }));
     // Preserve actual context, not the patch's whitespace/Unicode approximation.
     for (const [oldIndex, newIndex] of chunk.contexts)
       if (oldIndex < old.length && newIndex < replacement.length)
-        replacement[newIndex] = { ...lines[at + oldIndex]! };
+        replacement[newIndex] = lines[at + oldIndex]!;
     edits.push({ at, count: old.length, replacement });
     cursor = at + old.length;
   }
   edits.sort((left, right) => left.at - right.at);
+  // Stable ordering keeps multiple appends in patch order. Assemble once,
+  // rather than copying the entire source and all prior edits per chunk.
+  const result: Line[] = [];
   let previousEnd = 0;
   for (const edit of edits) {
     if (edit.at < previousEnd)
       throw new Error(`Overlapping update chunks in ${path}.`);
+    for (let i = previousEnd; i < edit.at; i++) result.push(lines[i]!);
+    for (const line of edit.replacement) result.push(line);
     previousEnd = edit.at + edit.count;
   }
-  let result = lines.map((line) => ({ ...line }));
-  for (const edit of edits.reverse())
-    result = [
-      ...result.slice(0, edit.at),
-      ...edit.replacement,
-      ...result.slice(edit.at + edit.count),
-    ];
+  for (let i = previousEnd; i < lines.length; i++) result.push(lines[i]!);
   for (const line of result) if (!line.ending) line.ending = ending;
   return bom + bytesOf(result);
 }

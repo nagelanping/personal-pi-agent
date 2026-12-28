@@ -27,10 +27,12 @@ function pendingRedemption(ctx: ExtensionContext): PendingRedemption | undefined
 }
 export function registerQuotaManagement(pi: ExtensionAPI): {
 	open(ctx: ExtensionContext): Promise<void>;
+	summary(): string | undefined;
 	dispose(): void;
 } {
 	const client = new CodexQuotaClient();
-	const dispose = registerQuotaStatus(pi, client);
+	let allowance: string | undefined;
+	const dispose = registerQuotaStatus(pi, client, value => { allowance = value; });
 	const reserve = createCodexReserveController(pi, client);
 	let showing = false;
 	const open = async (ctx: ExtensionContext) => {
@@ -139,6 +141,7 @@ export function registerQuotaManagement(pi: ExtensionAPI): {
 	});
 	return {
 		open,
+		summary: () => allowance,
 		dispose,
 	};
 }

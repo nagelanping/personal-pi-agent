@@ -1,6 +1,29 @@
 # pi-codex-native (local extension)
 
-This local copy of `pi-codex-native@0.3.13` loads from `~/.pi/agent/extensions/pi-codex-native/`. Pi loads `src/extension.ts`; `@luan.sh/pi-libtui` is a library dependency, not a second extension entry point.
+This local fork of `pi-codex-native@0.3.13` runs inside Pi. It supplies the `openai-codex` provider, SSE and WebSocket transport, native compaction, and Codex controls. It does not require the Codex CLI. Pi loads `src/extension.ts` from `~/.pi/agent/extensions/pi-codex-native/`.
+
+## Quick start
+
+Run `/reload`, select `openai-codex/gpt-6.3-astra`, then use `/status` to check the active model, reasoning, speed, context window, tools and cached allowance. `/status` makes no network request. Use `/usage` to fetch account limits and reset information.
+
+| Command | Action |
+| --- | --- |
+| `/diff` | Browse staged, unstaged and untracked Git changes from the worktree root. Nothing is sent to the model. |
+| `/persistent` | Toggle Persistent on this branch. `on` and `off` are idempotent. `off` restores Pi or Ultra, whichever was active before Persistent. `status` only reports the current selection. |
+| `/codex context large` | Use a 600k local window for this session. Other presets: `smart` 180k, `balanced` 272k, `enhanced` 400k and `max` 1M. A preset cannot raise a server-side limit. |
+| `/codex` | Open settings. `/codex get` prints the values, and `/codex help` lists commands. |
+
+`/codex diff`, `/codex status`, `/codex usage` and `/codex persistent` provide the same controls if another extension owns a short command.
+
+In `/diff`, use the arrow keys to scroll and pan, Page Up/Down to jump, Home/End to reach the ends, and Esc or `q` to close. The viewer runs local Git with external diff helpers, text conversion, executable clean filters and network fetches disabled. It limits output to 512 KiB per Git command, 64 untracked files and about 16,000 rows. It marks skipped or truncated data. Ignored files and nested untracked repositories are excluded.
+
+## Working through a long task
+
+`/persistent on` applies to the next model request. It does not start a background service or keep Pi running after the turn ends. The model can check UTC time with `clock.curr_time` or wait with `clock.sleep` (1 ms to 12 hours). New queued input interrupts the wait without consuming the message. Pi cancellation aborts the tool. `/codex sleepTool off` removes it. Automatic time reminders are separate: `/codex currentTimeReminder off` disables them.
+
+In the main interactive terminal, `send_message_to_user_async` displays a message without pausing the turn. GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol also have `request_user_input_async`. Reply in Pi's editor. Suggested answers are displayed as text, not a modal selector. Delivery does not imply approval. `/codex sendMessageToUserAsync off` disables both tools. They are not offered to headless sessions.
+
+The [Codex reference revision](https://github.com/openai/codex/tree/966b4b198f0ab6743ef3b98460abec5cd198d910/codex-rs) defines the clock and async tool contracts in `core/src/tools/handlers`, model capabilities in `models-manager/models.json`, and the Git comparisons in `tui/src/get_git_diff.rs`. Pi supplies the editor, tool permissions, task list and subagents. The separate [hashline patch extension](../hashline-apply-patch/README.md) supplies `apply_patch`.
 
 ## Install dependencies
 
@@ -14,7 +37,11 @@ Paste a path and ask a question, e.g. `How many voices are in ./meeting.wav?`. O
 
 With `openai-codex/gpt-6.3-astra` selected, run `/audio "recording.wav" How many speakers are there?` in an idle interactive session. WAV, MP3, M4A, WebM and Ogg recordings go directly to Codex. The extension holds up to 50 MiB of audio in memory per session. Reattach after reload or resume; the saved prompt contains the filename and question, not the recording.
 
-`/codex reasoningMode ultra` selects the model's multi-agent effort (`xhigh` on GPT-6.3 Astra) and encourages delegation when Pi exposes `subagent`. Use `/codex reasoningMode persistent` for long-running work or `/codex reasoningMode pi` to restore Pi's thinking level. These settings apply to the session, independently of speed.
+Native video input is unavailable.
+
+`/codex reasoningMode ultra` selects the model's multi-agent effort (`xhigh` on GPT-6.3 Astra) and encourages delegation when Pi exposes `subagent`. `/codex reasoningMode pi` restores Pi's thinking level. These choices follow the current branch independently of speed.
+
+In Pi mode, `change_reasoning` lets supported Astra models raise effort for a phase of work. The user's level is the floor. Pi restores it when the run settles, unless the user has selected another level. Disable this with `/codex autoReasoning off`. Routes that explicitly disable `supportsMidConvoEffort` use request-level effort instead of `configuration_update` items.
 
 In persistent mode the Pi 1.12 and `pi-cc-extensions` footers show `persistent` instead of the normal effort. `/thinking` still changes the level you return to. Switching providers or resetting the mode restores the original footer. If the host layout does not expose a compatible footer slot, the extension publishes a separate `codex-native-reasoning` status.
 
@@ -43,3 +70,5 @@ On Windows, new diagnostic logs inherit access permissions from their containing
 ## Run the tests
 
 From this extension directory, run `node --test "tests/*.test.mjs"`. The tests default to Pi's Bun global installation under your home directory. To test another installation, set `PI_TEST_HOST_ROOT` to its `node_modules` directory, or set `PI_ROOT` to the `@earendil-works/pi-coding-agent` package directory. `PI_ROOT` takes precedence. The test host must also provide the sibling `pi-ai` and `pi-tui` packages.
+
+From `~/.pi/agent`, run `node extensions/tests/run.mjs pi-codex-native hashline-apply-patch` to include the offline transport and hashline integration tests.

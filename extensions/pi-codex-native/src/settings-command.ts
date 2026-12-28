@@ -4,8 +4,10 @@ import {
 	type ExtensionCommandContext,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Input, SettingsList, matchesKey, truncateToWidth, type SettingItem } from "@earendil-works/pi-tui";
+import { Input, SettingsList, matchesKey, replaceControlCharacters, truncateToWidth, type SettingItem } from "@earendil-works/pi-tui";
 import { CONTEXT_WINDOW_PRESETS, type ContextWindowPreset } from "./protocol/context-window.ts";
+import { ultraEffort } from "./provider/ultra-mode.ts";
+import { openDiff } from "./ui/git-diff.ts";
 import {
 	CODEX_NATIVE_SETTING_DEFINITIONS,
 	CODEX_NATIVE_SETTING_KEYS,
@@ -23,13 +25,80 @@ import {
 
 export interface CodexCommandActions {
 	fastMode(ctx: ExtensionContext, speed: "fast" | "ultrafast", args: string): void;
+	speed(ctx: ExtensionContext): string | undefined;
+	allowance(): string | undefined;
 	cycleContextWindow(ctx: ExtensionContext): Promise<void>;
 	setContextWindowPreset(ctx: ExtensionContext, preset: ContextWindowPreset): Promise<void>;
 	openQuota(ctx: ExtensionContext): Promise<void>;
 }
 
-const SUBCOMMANDS = ["get", "reset", "fast", "ultrafast", "context", "usage", "help"] as const;
+const SUBCOMMANDS = ["get", "reset", "fast", "ultrafast", "persistent", "context", "status", "diff", "usage", "help"] as const;
 const FAST_MODES = ["on", "off", "toggle", "status", "fast", "ultrafast"] as const;
+const PERSISTENT_MODES = ["on", "off", "toggle", "status"] as const;
+
+function showStatus(pi: ExtensionAPI, actions: CodexCommandActions, ctx: ExtensionContext) {
+	const model = ctx.model;
+	const usage = ctx.getContextUsage();
+	const tokens = usage?.tokens;
+	const size = usage?.contextWindow ?? model?.contextWindow;
+	const left = usage?.percent == null ? "" : ` (${Math.max(0, 100 - usage.percent).toFixed(1)}% left)`;
+	const lines = [
+		`Model: ${model ? replaceControlCharacters(`${model.provider}/${model.id}`) : "none"}`,
+		`Directory: ${replaceControlCharacters(ctx.cwd)}`,
+		`Context: ${tokens?.toLocaleString("en-US") ?? "unknown"} / ${size?.toLocaleString("en-US") ?? "unknown"}${left}`,
+	];
+	const thinking = pi.getThinkingLevel();
+	if (model?.provider === "openai-codex" && model.api === "openai-codex-responses") {
+		const settings = getCodexNativeSettings(ctx.sessionManager.getSessionId());
+		const active = new Set(pi.getActiveTools());
+		const effort = ultraEffort(model.id);
+		const mode = settings.reasoningMode === "persistent" ? `persistent (Pi: ${thinking})`
+			: settings.reasoningMode === "ultra" ? (effort ? `ultra (${effort})` : `${thinking} (ultra unavailable)`)
+			: `${thinking}${active.has("change_reasoning") ? " · auto" : ""}`;
+		lines.push(
+			`Reasoning: ${mode} · Speed: ${actions.speed(ctx) ?? "unavailable"} · Verbosity: ${settings.textVerbosity}`,
+			`Tools: ${["apply_patch", "clock__curr_time", "clock__sleep", "send_message_to_user_async",
+				"request_user_input_async", "read_audio", "web__run"].filter(name => active.has(name))
+				.map(name => name.replace("clock__", "clock.")).join(", ") || "none"}`,
+			actions.allowance() ?? "Allowance: not cached · /usage to check",
+		);
+	} else lines.push(`Reasoning: ${thinking} · Codex inactive`);
+	ctx.ui.notify(lines.join("\n"), "info");
+}
+
+function previousMode(ctx: ExtensionContext): "pi" | "ultra" {
+	for (const entry of ctx.sessionManager.getBranch().slice().reverse()) {
+		if (entry.type !== "custom" || entry.customType !== SESSION_SETTINGS_ENTRY_TYPE) continue;
+		const data = entry.data;
+		if (data && typeof data === "object" && "reasoningMode" in data &&
+			(data.reasoningMode === "pi" || data.reasoningMode === "ultra")) return data.reasoningMode;
+	}
+	return "pi";
+}
+
+async function persistent(pi: ExtensionAPI, args: string, ctx: ExtensionContext) {
+	const action = args.trim().toLowerCase() || "toggle";
+	if (!PERSISTENT_MODES.some(value => value === action)) {
+		ctx.ui.notify("Usage: /persistent [on|off|toggle|status]", "warning");
+		return;
+	}
+	const sessionId = ctx.sessionManager.getSessionId();
+	const enabled = getCodexNativeSettings(sessionId).reasoningMode === "persistent";
+	const next = action === "toggle" ? !enabled : action === "on";
+	if (action === "status" || next === enabled) {
+		ctx.ui.notify(`Persistent: ${enabled ? "on" : "off"} (this branch)`, "info");
+		return;
+	}
+	if (next && (ctx.model?.provider !== "openai-codex" || ctx.model.api !== "openai-codex-responses")) {
+		ctx.ui.notify("Select an OpenAI Codex model before enabling Persistent.", "warning");
+		return;
+	}
+	const mode = next ? "persistent" : previousMode(ctx);
+	const result = await setCodexNativeSetting("reasoningMode", mode, { sessionId });
+	if (!result.ok) return ctx.ui.notify(result.error, "warning");
+	persistSessionSetting(pi, "reasoningMode", mode);
+	ctx.ui.notify(`Reasoning: ${mode} (this branch, next request)`, "info");
+}
 
 function restoreSessionSettingsFromBranch(ctx: ExtensionContext): void {
 	const sessionId = ctx.sessionManager.getSessionId();
@@ -192,12 +261,15 @@ function formatHelp(): string {
 	return [
 		"Codex Native commands:",
 		"  /codex                       Open interactive settings panel",
-		"  /codex <key> <value>         Set a setting (persisted to pi-codex-native.json)",
+		"  /codex <key> <value>         Save a setting (reasoningMode applies to this branch only)",
 		"  /codex get [key]             Show current setting(s)",
 		"  /codex reset [key]           Reset one or all settings to defaults",
 		"  /fast or /ultrafast [on|off|status]  Toggle or inspect speed (also /codex fast or /codex ultrafast)",
 		"  /codex context [preset]      Cycle or set context window (smart|balanced|enhanced|large|max)",
-		"  /codex usage                 Open Codex usage and reset credits",
+		"  /persistent [on|off|status]  Toggle Persistent; off restores the previous mode",
+		"  /status                      Show current settings, context and cached allowance",
+		"  /diff                        Browse local staged, unstaged and untracked changes",
+		"  /usage or /codex usage       Open Codex usage and reset credits",
 	].join("\n");
 }
 
@@ -223,6 +295,27 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 			},
 		});
 	}
+	const local = {
+		status: { description: "Show model, context and cached Codex allowance",
+			run: async (ctx: ExtensionContext) => showStatus(pi, actions, ctx) },
+		diff: { description: "Browse uncommitted Git changes locally", run: openDiff },
+		usage: { description: "Open Codex usage and reset credits", run: actions.openQuota },
+	};
+	for (const [name, command] of Object.entries(local)) {
+		pi.registerCommand(name, {
+			description: command.description,
+			async handler(args, ctx) {
+				if (args.trim()) return ctx.ui.notify(`Usage: /${name}`, "warning");
+				await command.run(ctx);
+			},
+		});
+	}
+	pi.registerCommand("persistent", {
+		description: "Toggle Persistent reasoning on this branch",
+		getArgumentCompletions: prefix => PERSISTENT_MODES.filter(value => value.startsWith(prefix.trim()))
+			.map(value => ({ value, label: value })),
+		handler: (args, ctx) => persistent(pi, args, ctx),
+	});
 	pi.registerCommand("codex", {
 		description: "Configure pi-codex-native settings, fast mode, context window, and usage",
 		getArgumentCompletions(argumentPrefix: string) {
@@ -247,8 +340,9 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 			const first = parts[0] ?? "";
 			const valuePrefix = trailingSpace ? "" : (parts[1] ?? "");
 
-			if (first === "fast" || first === "ultrafast") {
-				return FAST_MODES.filter((m) => m.startsWith(valuePrefix)).map((m) => ({
+			if (first === "fast" || first === "ultrafast" || first === "persistent") {
+				const modes = first === "persistent" ? PERSISTENT_MODES : FAST_MODES;
+				return modes.filter((m) => m.startsWith(valuePrefix)).map((m) => ({
 					value: `${first} ${m}`,
 					label: m,
 				}));
@@ -293,7 +387,7 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 			const sessionId = ctx.sessionManager.getSessionId();
 
 			if (tokens.length === 0) {
-				if (ctx.hasUI) {
+				if (ctx.hasUI && ctx.mode !== "rpc") {
 					await openSettingsPanel(pi, ctx);
 				} else {
 					ctx.ui.notify(formatSettingsSummary(sessionId), "info");
@@ -312,8 +406,10 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 				return;
 			}
 
-			if (head === "usage") {
-				await actions.openQuota(ctx);
+			if (head === "persistent") return persistent(pi, rest.join(" "), ctx);
+			if (head === "usage" || head === "diff" || head === "status") {
+				if (rest.length) return ctx.ui.notify(`Usage: /codex ${head}`, "warning");
+				await local[head].run(ctx);
 				return;
 			}
 

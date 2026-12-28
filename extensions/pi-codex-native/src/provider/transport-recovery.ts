@@ -282,7 +282,7 @@ export function createCodexTransportStream<TApi extends Api>(
 	const runtimeConfig = deps.getConfig?.();
 	const grammarToolInputProperties = createGrammarToolInputProperties(
 		getCurrentTools(normalizeContext(context).messages),
-		true,
+		!(model.compat && "supportsOpenAIGrammarTools" in model.compat && model.compat.supportsOpenAIGrammarTools === false),
 	);
 	const preferredTransport = getEffectiveCodexTransport(options?.transport, runtimeConfig?.openai);
 	const effectiveTransport = getEffectiveCodexTransport(options?.transport, runtimeConfig?.openai, options?.sessionId);

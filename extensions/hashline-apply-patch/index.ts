@@ -6,6 +6,8 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { replaceControlCharacters, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { relative } from "node:path";
 import { Type } from "typebox";
 import { executePatch, hasHashlineRead } from "./execute.ts";
 
@@ -36,12 +38,14 @@ eof_line: "*** End of File" LF
 `;
 
 const name = "apply_patch";
+const parameters = Type.Object({ input: Type.String() }, { additionalProperties: false });
+type PatchDetails = Awaited<ReturnType<typeof executePatch>>["details"];
 
 export default function hashlineApplyPatch(pi: ExtensionAPI): void {
-  pi.registerTool({
+  pi.registerTool<typeof parameters, PatchDetails>({
     name,
     // Pi maps the raw Responses custom tool input to this single string property.
-    parameters: Type.Object({ input: Type.String() }, { additionalProperties: false }),
+    parameters,
     constrainedSampling: {
       type: "grammar",
       variants: { openai_lark: APPLY_PATCH_LARK_GRAMMAR },
@@ -57,12 +61,40 @@ export default function hashlineApplyPatch(pi: ExtensionAPI): void {
     },
     reachesTools: () => ["read"],
     description:
-      "Apply a native Codex patch as plain text. In FREEFORM mode send the patch directly, without JSON. Use ordinary file contents, without hashline row prefixes. Supports Codex context matching, Add/Move overwrites and sequential changes to the same path. Returns live hashline diff anchors. Existing files support per-path undo_last_change; new file creation does not. All changes are preflighted, but execution is not a multi-file transaction. Delete/Move of a symlink source and writes involving multiple hardlink aliases are refused.",
+      "Apply a Codex patch. Send plain text directly in FREEFORM mode, otherwise use the input field. Omit hashline prefixes. Add/Move may overwrite; repeated paths run in order. Preflight covers all files, but writes are not transactional. Existing paths support undo_last_change, new paths do not. Cannot Delete/Move a symlink source or write through multiple hardlink aliases.",
     promptGuidelines: [
       "Use apply_patch for normal code changes: submit native *** Begin Patch / *** End Patch syntax and plain text, not hashline row prefixes. Its returned +/space diff anchors can be used by hashline tools.",
     ],
     async execute(_id, { input }, signal, _onUpdate, ctx) {
       return executePatch(input, ctx, signal);
+    },
+    renderCall({ input }, theme) {
+      const first = typeof input === "string" &&
+        /^\*\*\* (Add|Update|Delete) File: (.+)$/m.exec(input);
+      const path = first ? ` ${replaceControlCharacters(first[2]!)}` : "";
+      return new Text(theme.fg("toolTitle", "Apply patch") + truncateToWidth(path, 100), 0, 0);
+    },
+    renderResult(result, { expanded }, theme, ctx) {
+      const text = result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
+      const lines = text.split("\n").map(replaceControlCharacters);
+      // Preserve recovery instructions and all completed paths on partial failure.
+      if (ctx.isError) return new Text(theme.fg("error", lines.join("\n")), 0, 0);
+      const completed = result.details?.completed;
+      if (expanded || !Array.isArray(completed)) {
+        return new Text(lines.map(line => {
+          if (/^\+[a-z]{5}│/.test(line)) return theme.fg("toolDiffAdded", line);
+          if (/^-(?:[a-z]{5}| {5})│/.test(line)) return theme.fg("toolDiffRemoved", line);
+          return line;
+        }).join("\n"), 0, 0);
+      }
+      const summary = completed.slice(0, 6).map(op => {
+        const color = op[0] === "A" ? "toolDiffAdded" : op[0] === "D" ? "toolDiffRemoved" : "accent";
+        const path = relative(ctx.cwd, op.slice(2));
+        return theme.fg(color, op[0]!) + " " + truncateToWidth(replaceControlCharacters(path), 100);
+      });
+      if (completed.length > 6) summary.push(`… ${completed.length - 6} more operations`);
+      summary.push(ctx.keyHint("app.tools.expand", result.details.truncated ? "show truncated diff" : "show diff"));
+      return new Text(summary.join("\n"), 0, 0);
     },
   });
   const sync = (ctx: ExtensionContext, model = ctx.model) => {

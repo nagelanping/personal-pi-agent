@@ -1,5 +1,6 @@
 import { registerQuotaManagement } from "./quota/extension.ts";
 import { registerAutoReasoning } from "./tools/change-reasoning/definition.ts";
+import { registerConversationTools } from "./tools/conversation.ts";
 import { registerModelToolPolicy } from "./contributions/model-tool-policy.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import registerNativeCompaction from "./compaction/index.ts";
@@ -18,7 +19,7 @@ import { modelToolAvailability } from "./tools/model-availability.ts";
 import { registerWebCitations } from "./ui/web-citations.ts";
 import { registerReasoningFooter } from "./ui/reasoning-footer.ts";
 import { registerAudio } from "./audio.ts";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 
 function reportDiagnosticsFailure(ctx: ExtensionContext, action: string, error: unknown): void {
 	if (!ctx.hasUI) return;
@@ -36,7 +37,7 @@ export function registerCodexNativeLifecycle(
 	pi: Pick<ExtensionAPI, "on">,
 	runtime: Pick<CodexProviderRuntime, "startSession" | "selectModel" | "shutdownSession">,
 	diagnostics: CodexDiagnosticsController,
-): { settingsChanged(): Promise<void> } {
+): { settingsChanged(refreshTools?: (ctx: ExtensionContext) => void): Promise<void> } {
 	let currentContext: ExtensionContext | undefined;
 	const configureDiagnostics = async (ctx: ExtensionContext, action: string): Promise<void> => {
 		try {
@@ -71,8 +72,10 @@ export function registerCodexNativeLifecycle(
 		}
 	});
 	return {
-		async settingsChanged() {
-			if (currentContext) await configureDiagnostics(currentContext, "reconfigure");
+		async settingsChanged(refreshTools) {
+			if (!currentContext) return;
+			refreshTools?.(currentContext);
+			await configureDiagnostics(currentContext, "reconfigure");
 		},
 	};
 }
@@ -92,7 +95,6 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	registerWebCitations(pi);
 	const unregisterPromptPayloadAdapter = registerCodexPromptPayloadAdapter();
 	const unregisterModelToolPolicy = registerModelToolPolicy(pi);
-	registerAutoReasoning(pi);
 	const quota = registerQuotaManagement(pi);
 	const webRunTool = createWebRunTool();
 
@@ -126,15 +128,23 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	const lifecycle = registerCodexNativeLifecycle(pi, runtime, diagnostics);
 	registerCodexSettingsCommand(pi, {
 		fastMode: fastMode.command,
+		speed: fastMode.describe,
+		allowance: quota.summary,
 		cycleContextWindow: (ctx) => contextWindow.cycle(ctx),
 		setContextWindowPreset: (ctx, preset) => contextWindow.setPreset(ctx, preset),
 		openQuota: (ctx) => quota.open(ctx),
 	});
+	// Restore branch-specific settings before computing the active tools.
+	const refreshReasoning = registerAutoReasoning(pi);
+	const refreshConversation = registerConversationTools(pi);
 	registerReasoningFooter(pi);
 	const unsubscribeSettings = subscribeCodexNativeSettings(async (settings) => {
 		fastMode.settingsChanged(settings);
 		await contextWindow.settingsChanged(settings);
-		await lifecycle.settingsChanged();
+		await lifecycle.settingsChanged(ctx => {
+			refreshReasoning(ctx);
+			refreshConversation(ctx);
+		});
 	});
 	pi.on("session_shutdown", () => {
 		unregisterPromptPayloadAdapter();

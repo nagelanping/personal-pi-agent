@@ -31,6 +31,10 @@
 
 返回的 `+anchor│`、`anchor│` 是当前实例的可用锚点。`-anchor│` 为旧内容，不可用。空文件返回可用锚点。超长行和过大 diff 显示省略提示。
 
+终端默认显示本次操作和相对路径。按提示键展开，可查看带锚点的彩色差异。若部分写入失败，折叠状态下也会显示已完成的操作与恢复说明。
+
+匹配失败时，先看报错中的区块序号、起始行和 `EOF only` 标记。重新读取当前文件，再用不带锚点的正文修改补丁。错误预览最多引用补丁中的六行，不会回显尚未通过 `read` 登记的文件内容。
+
 ## Codex 兼容行为
 
 - 路径按字面解释（含 `@` 开头路径）。
@@ -45,9 +49,9 @@
 - 合法正文（含 `abcde│`）原样写入。
 - 空白行文件支持清空、删除、移动。
 
-对照源码为 OpenAI Codex [`59ac39addbbcd3499319c805a916846ca8ac5fef`](https://github.com/openai/codex/tree/59ac39addbbcd3499319c805a916846ca8ac5fef/codex-rs/apply-patch)。解析与匹配参考 `streaming_parser.rs`、`seek_sequence.rs` 和 `file_update.rs`。当前上游已默认保留行尾；`seek_sequence.rs` 的旧注释仍提到 EOF 回退，本扩展遵循实现中的严格尾部匹配。
+解析与匹配参考 OpenAI Codex [966b4b19](https://github.com/openai/codex/tree/966b4b198f0ab6743ef3b98460abec5cd198d910/codex-rs/apply-patch/src) 的 `streaming_parser.rs`、`seek_sequence.rs` 和 `file_update.rs`。搜索先在剩余范围内找精确匹配，再依次忽略行尾空白、两端空白和部分 Unicode 标点差异。重复行使用前缀表匹配，各区块定位后一次组装文件。EOF 区块遵循上游实现的严格尾部匹配。
 
-无需安装 Codex CLI。`index.ts` 内置不含 Environment ID 的 Lark 语法，不处理远程环境路由。模型兼容配置启用 `supportsOpenAIGrammarTools` 时，Pi 将 `apply_patch` 作为 FREEFORM 自定义工具发送，并把原始补丁映射到 `input`。否则 Pi 使用普通函数工具，调用时须将补丁放入 `input` 字段。
+无需安装 Codex CLI。`index.ts` 内置不含 Environment ID 的 [Lark 语法](https://github.com/openai/codex/blob/966b4b198f0ab6743ef3b98460abec5cd198d910/codex-rs/core/assets/tools/apply_patch.lark)，不处理远程环境路由。`pi-codex-native` 默认将 `apply_patch` 作为 FREEFORM 工具发送，把原始补丁映射到 `input`。若模型显式设置 `supportsOpenAIGrammarTools: false`，新调用改用普通函数工具的 `input` 字段，已有的原生调用与结果仍按原类型配对重放。
 
 ## 提交与权限
 
@@ -101,7 +105,9 @@ Windows 上，即使源文件和父目录通过访问预检，删除权限或文
 
 ## 验证与依赖
 
-不新增依赖。解析与匹配保存在本地模块。文件提交、diff 和 SQLite 复用 `pi-hashline-edit-pro` 内部接口。
+运行时复用 `pi-hashline-edit-pro` 的文件提交、diff 和 SQLite 接口。若同时安装了 `pi-codex-native` 及其依赖，可在 `~/.pi/agent` 运行 `node extensions/tests/run.mjs pi-codex-native hashline-apply-patch`。其中 `codex-transport.test.mjs` 通过 Pi 加载三个扩展，使用模拟的 SSE 响应验证真实文件写入、工具回退和历史重放。
+
+单独验证补丁扩展：
 
 ```bash
 bun test ~/.pi/agent/extensions/hashline-apply-patch/tests/codex-patch.test.ts

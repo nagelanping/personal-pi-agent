@@ -43,6 +43,7 @@ export default function registerContextWindow(
 	const states = new WeakMap<object, State>();
 	let currentContext: ExtensionContext | undefined;
 	let applying = false;
+	let defaultPreset = getSettings().contextWindowPreset;
 
 	function stateFor(ctx: ExtensionContext): State {
 		const key = ctx.sessionManager as object;
@@ -140,7 +141,8 @@ export default function registerContextWindow(
 
 	pi.on("session_start", async (_event, ctx) => {
 		currentContext = ctx;
-		states.set(ctx.sessionManager as object, { preset: getSettings().contextWindowPreset });
+		defaultPreset = getSettings().contextWindowPreset;
+		states.set(ctx.sessionManager as object, { preset: defaultPreset });
 		await apply(ctx);
 	});
 	pi.on("model_select", async (_event, ctx) => {
@@ -161,8 +163,11 @@ export default function registerContextWindow(
 		cycle,
 		setPreset,
 		async settingsChanged(settings) {
+			// A speed or reasoning change must not undo /codex context or an automatic upgrade.
+			if (settings.contextWindowPreset === defaultPreset) return;
+			defaultPreset = settings.contextWindowPreset;
 			if (!currentContext) return;
-			stateFor(currentContext).preset = settings.contextWindowPreset;
+			stateFor(currentContext).preset = defaultPreset;
 			stateFor(currentContext).upgradedPreset = undefined;
 			await apply(currentContext);
 		},

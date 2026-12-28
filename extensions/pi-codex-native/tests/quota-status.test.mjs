@@ -50,13 +50,19 @@ async function fixture(t) {
     }
     await flush();
   }
-  return { emit, ctx, auth, fetch, statuses };
+  return { emit, ctx, auth, fetch, statuses, commands: loaded.extensions[0].commands };
 }
 
 test('Native quota status uses usage only, throttles turns, picks Spark and stops on reload', async t => {
-  const { emit, ctx, fetch, statuses } = await fixture(t);
+  const { emit, ctx, fetch, statuses, commands } = await fixture(t);
   await emit('session_start', 'startup');
   assert.deepEqual(statuses, ['Codex 5h 75% · 7d 0% left']);
+  ctx.getContextUsage = () => ({ tokens: null, contextWindow: 272000, percent: null });
+  const notices = [];
+  ctx.ui.notify = text => notices.push(text);
+  await commands.get("status").handler("", ctx);
+  assert.match(notices[0], /Context: unknown \/ 272,000/);
+  assert.match(notices[0], /Codex 5h 75% · 7d 0% left/);
   await emit('model_select');
   await emit('turn_end');
   assert.equal(fetch.mock.callCount(), 1);
@@ -66,6 +72,8 @@ test('Native quota status uses usage only, throttles turns, picks Spark and stop
   ctx.model = { ...model, id: 'gpt-5.3-codex-spark' };
   await emit('model_select');
   assert.equal(statuses.at(-1), undefined);
+  await commands.get("codex").handler("status", ctx);
+  assert.doesNotMatch(notices.at(-1), /5h 75%/);
   t.mock.timers.tick(15000);
   await flush();
   assert.equal(statuses.at(-1), 'Spark 7d 92% left');

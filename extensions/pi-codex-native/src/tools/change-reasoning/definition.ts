@@ -1,12 +1,15 @@
-import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getCodexNativeSettings } from "../../settings.ts";
 import { reasoningPresentation } from "./presentation.ts";
 import { modelToolAvailability } from "../model-availability.ts";
+import { supportsAutoReasoning } from "../../provider/conversation-policy.ts";
 
 type Level = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 const levels: readonly Level[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const parameters = Type.Object({ level: StringEnum(["low", "medium", "high"] as const) });
+const parameters = Type.Object({
+	level: Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")]),
+}, { additionalProperties: false });
 export interface ReasoningDetails {
 	version: 1;
 	tool: "change_reasoning";
@@ -21,14 +24,15 @@ export function autoReasoningAvailable(ctx: ExtensionContext): boolean {
 		settings.reasoningMode === "pi" &&
 		ctx.model?.provider === "openai-codex" &&
 		ctx.model.api === "openai-codex-responses" &&
-		ctx.model.id === "gpt-6-astra"
+		supportsAutoReasoning(ctx.model.id, ctx.model.compat)
 	);
 }
-export function registerAutoReasoning(pi: ExtensionAPI): void {
+export function registerAutoReasoning(pi: ExtensionAPI) {
 	let baseline: { level: Level; model: string; session: string } | undefined;
 	let applied: Level | undefined;
 	const matches = (ctx: ExtensionContext) =>
-		baseline?.model === ctx.model?.id && baseline?.session === ctx.sessionManager.getSessionId();
+		ctx.model?.provider === "openai-codex" &&
+		baseline?.model === ctx.model.id && baseline?.session === ctx.sessionManager.getSessionId();
 	const begin = (ctx: ExtensionContext) => {
 		if (!autoReasoningAvailable(ctx) || !ctx.model) return;
 		if (!matches(ctx)) {
@@ -79,14 +83,16 @@ export function registerAutoReasoning(pi: ExtensionAPI): void {
 	pi.registerTool(tool);
 	pi.on("session_start", (_event, ctx) => refresh(ctx));
 	pi.on("model_select", (_event, ctx) => {
-		baseline = undefined;
-		applied = undefined;
+		// A context-window adjustment reselects the same model mid-run.
+		if (!matches(ctx)) settle(ctx);
 		refresh(ctx);
 	});
+	pi.on("session_tree", (_event, ctx) => refresh(ctx));
 	pi.on("before_agent_start", (_event, ctx) => {
 		refresh(ctx);
 		begin(ctx);
 	});
 	pi.on("agent_settled", (_event, ctx) => settle(ctx));
 	pi.on("session_shutdown", (_event, ctx) => settle(ctx));
+	return refresh;
 }

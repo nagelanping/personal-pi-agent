@@ -193,9 +193,26 @@ test("literal U+FFFD survives hashline reads before and after a patch, but inval
 
   const invalid = join(h.cwd, "invalid.txt");
   await writeFile(invalid, Buffer.from([0xff]));
-  await expect(h.patch(`*** Delete File: ${path}\n*** Delete File: invalid.txt`)).rejects.toThrow();
+  await expect(h.patch(`*** Delete File: ${path}\n*** Delete File: invalid.txt`)).rejects.toThrow(/Invalid UTF-8 in .*invalid\.txt/);
   expect(await h.get(path)).toBe("literal \uFFFD\n");
   expect(await readFile(invalid)).toEqual(Buffer.from([0xff]));
+});
+
+test("a large span diff serves the edited row through the active reader without printing unchanged regions", async () => {
+  const h = await harness();
+  const lines = Array.from({ length: 2500 }, (_, index) => `row ${index}`);
+  await h.put("many.txt", lines.join("\n") + "\n");
+  const result = await h.patch("*** Update File: many.txt\n@@\n-row 1430\n+important");
+  const text = result.content[0]!.text;
+  const anchor = /\+([a-z]{5})│important/.exec(text)?.[1];
+  expect(anchor).toBeDefined();
+  expect(text).not.toContain("row 1400");
+  expect(text).toContain("row 1429");
+  expect(text).toContain("row 1431");
+  expect((await h.ctx.executeTool("replace", {
+    remove_from: anchor, remove_to: anchor, text: "again",
+  })).isError).toBe(false);
+  expect((await h.get("many.txt")).split("\n")[1430]).toBe("again");
 });
 
 test("a read-only SDK allowlist excludes patch and undo after model selection", async () => {
@@ -274,6 +291,7 @@ test("a registered outer apply_patch call runs nested reads and returns usable a
   expect(edited.isError).toBe(false);
   expect(await h.get("sample.txt")).toBe("next\nkeep\n");
 });
+
 
 test("invalid patch arguments fail before permission hooks; coerced null fails parsing without writing", async () => {
   const calls: ToolCallEvent[] = [];

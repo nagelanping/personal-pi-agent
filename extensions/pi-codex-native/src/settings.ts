@@ -3,6 +3,7 @@ import type { TuiForegroundColor } from "@luan.sh/pi-libtui";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ContextWindowPreset } from "./protocol/context-window.ts";
+import { validReminderInterval } from "./provider/conversation-policy.ts";
 
 export const CODEX_NATIVE_SETTINGS_FILENAME = "pi-codex-native.json";
 export const SESSION_SETTINGS_ENTRY_TYPE = "pi-codex-native/session-settings/v1";
@@ -65,14 +66,14 @@ export type CodexNativeSettingDefinition =
 	| EnumSettingDefinition<string>;
 
 function validateNonNegativeIntString(value: string): string | undefined {
-	if (!/^\d+$/.test(value.trim())) return "Must be a non-negative integer (seconds).";
+	if (!validReminderInterval(value.trim())) return "Must be a non-negative integer up to 18446744073709551615 (seconds).";
 	return undefined;
 }
 
 export const CODEX_NATIVE_SETTING_DEFINITIONS = {
 	contextWindowPreset: {
 		label: "Context window",
-		description: "Default context window for GPT-5.6 and GPT-6 Astra Codex models.",
+		description: "Default context window for Codex and compatible routes.",
 		category: "behavior",
 		type: "enum",
 		default: "balanced",
@@ -277,8 +278,8 @@ export const CODEX_NATIVE_SETTING_DEFINITIONS = {
 		],
 	},
 	sendMessageToUserAsync: {
-		label: "Async messages",
-		description: "Enable async user messages even when the model catalog does not advertise them. Root agents only.",
+		label: "Async messages and questions",
+		description: "Let the main Codex agent show messages and supported questions in the TUI without stopping work.",
 		category: "tools",
 		type: "boolean",
 		default: true,

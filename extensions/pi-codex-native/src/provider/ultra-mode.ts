@@ -23,8 +23,12 @@ Proactive multi-agent delegation is active. Respect user preferences and tool pe
 Use the subagent tool for independent parallel work when it saves time or improves quality. Keep simple tasks local and avoid recursive delegation.
 </multi_agent_mode>`;
 
+export function ultraEffort(model: string) {
+	return ultraEfforts.get(model.split("/").at(-1)!);
+}
+
 export function ultraRequest(body: ResponsesBody, subagentAvailable: boolean): ResponsesBody {
-	const effort = ultraEfforts.get(body.model.split("/").at(-1)!);
+	const effort = ultraEffort(body.model);
 	if (!effort) return body;
 	// Keep the policy in the request prefix, not the saved conversation or the persistent-mode history.
 	const delegate = subagentAvailable && body.tool_choice !== "none" &&

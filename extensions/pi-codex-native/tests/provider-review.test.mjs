@@ -98,6 +98,54 @@ const toResponse = (...events) => new Response(events.map(encode).join(""));
 const run = (options) => createCodexTransportStream(model, { messages: [] }, { ...defaults, ...options }, {
   prepareRequestBody: async () => ({ model: model.id, input: [] }),
 });
+
+test("clock tools added mid-turn use one namespace on the wire, in the stream and on replay", async () => {
+  const tool = name => ({ name, description: name, parameters: { type: "object", properties: {} } });
+  const messages = [
+    { role: "system", content: "", toolsAdded: [tool("clock__curr_time")] },
+    { role: "user", content: "wait" },
+    { role: "system", content: "", toolsAdded: [tool("clock__sleep"), tool("read")] },
+  ];
+  const item = { type: "function_call", id: "fc_s", call_id: "c_s", namespace: "clock", name: "sleep", arguments: '{"duration_ms":5}' };
+  const assistant = await run({ fetch: async () => toResponse(
+    { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+    { type: "response.output_item.done", output_index: 0, item }, completed,
+  ) }).result();
+  assert.equal(assistant.content[0].name, "clock__sleep");
+  messages.push(assistant, { role: "toolResult", toolName: "clock__sleep", toolCallId: "c_s|fc_s", content: [{ type: "text", text: "ok" }] });
+  for (const key of ["supportsAdditionalTools", "supportsToolSearch"]) {
+    const compat = { [key]: true, supportsMidConvoSystemMessages: true };
+    const { tools, input } = buildRequestBody({ ...model, compat }, { messages });
+    assert.deepEqual(tools.map(t => [t.type, t.name]), [["namespace", "clock"]]);
+    assert.deepEqual(tools[0].tools.map(t => t.name), ["curr_time", "sleep"]);
+    assert.deepEqual(tools[0].tools[0].output_schema.required, ["current_time"]);
+    assert.deepEqual(input.flatMap(t => t.tools?.map(tool => tool.name) ?? []), ["read"]);
+    assert.deepEqual(input.find(t => t.type === "function_call"), { ...item, status: "completed" });
+  }
+});
+
+test("Astra 6.3 pins effort and replays configuration updates across tool turns, but respects a route opt-out", async (t) => {
+  const sent = [];
+  const runtime = new CodexProviderRuntime({ getSettings: () => ({ reasoningMode: "pi" }) });
+  t.after(() => runtime.shutdown());
+  const fetch = async (_url, { headers, body }) => {
+    sent.push(JSON.parse(headers.get("content-encoding") === "zstd" ? zstdDecompressSync(body) : body));
+    return toResponse(completed);
+  };
+  const messages = [{ role: "user", content: "one" }];
+  const astra = { ...model, id: "gpt-6.3-astra" };
+  for (const [level, compat] of [["medium"], ["high"], ["low", { supportsMidConvoEffort: false }]]) {
+    const result = await runtime.stream({ ...astra, compat }, { messages }, {
+      ...defaults, sessionId: "effort-6.3", fetch, reasoningEffort: level,
+    }).result();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    messages.push({ role: "user", content: level });
+  }
+  assert.deepEqual(sent.map(s => s.reasoning.effort), ["medium", "medium", "low"]);
+  assert.deepEqual(sent[1].input.at(-1), { type: "configuration_update", reasoning: { effort: "high" } });
+  assert.ok(!sent[2].input.some(item => item.type === "configuration_update"));
+});
+
 const collect = async (events) => {
   const collected = [];
   for await (const event of events) collected.push(event);

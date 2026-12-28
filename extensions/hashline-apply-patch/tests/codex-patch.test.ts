@@ -308,6 +308,82 @@ test("first matching context wins; invalid later hunks preflight before any writ
   expect(await h.get("sample.txt")).toBe("changed\nsame\n");
 });
 
+test("matching handles overlapping repeated prefixes without preferring earlier loose matches", async () => {
+  const h = await harness();
+  await h.put("file", " x\n x\n y\nx\nx\nx\ny\n");
+  await h.patch("*** Update File: file\n@@\n x\n x\n-y\n+changed");
+  expect(await h.get("file")).toBe(" x\n x\n y\nx\nx\nx\nchanged\n");
+  await h.patch("*** Update File: file\n@@\n-x\n-x\n-y\n+early");
+  expect(await h.get("file")).toBe("early\nx\nx\nx\nchanged\n");
+});
+
+test("large edits preserve gaps, mixed endings and stable append order", async () => {
+  const { applyChunks } = await import("../patch.ts");
+  const pieces = Array.from({ length: 1500 }, (_, i) => `row ${i}\r\nkeep ${i}\n`);
+  const edits = pieces.map((_, i) => `@@\n-row ${i}\n+edit ${i}`).join("\n");
+  const patch = `*** Begin Patch\n*** Update File: file\n@@\n+a\n${edits}\n@@\n+b\n*** End Patch`;
+  expect(applyChunks(pieces.join(""), "file", parsePatch(patch)[0]!.chunks))
+    .toBe(pieces.join("").replaceAll("row ", "edit ") + "a\r\nb\r\n");
+});
+
+test("mismatch identifies the failing chunk, bounds the pattern and does not expose unserved text", async () => {
+  const h = await harness();
+  await h.put("sample", "keep\nprivate line\n");
+  const huge = "x".repeat(64 * 1024);
+  const error = await h.patch(`*** Update File: sample\n@@\n keep\n@@\n-abcde│${huge}\n+ok\n*** End of File`)
+    .then(() => undefined, (error: Error) => error);
+  expect(error?.message).toContain("chunk 2, from line 2, EOF only");
+  expect(error?.message).toContain("omit the hashline prefixes");
+  expect(error?.message).not.toContain("private line");
+  expect(error!.message.length).toBeLessThan(1024);
+  expect(await h.get("sample")).toBe("keep\nprivate line\n");
+});
+
+test("single-line edits reuse the first read and detect an inconsistent nested anchor before writing", async () => {
+  const h = await harness();
+  await h.put("file", "old\n");
+  let reads = 0;
+  let corrupt = false;
+  const run = h.ctx.executeTool.bind(h.ctx);
+  h.ctx.executeTool = async (name, args, options) => {
+    const outcome = await run(name, args, options);
+    if (name === "read") {
+      reads++;
+      if (corrupt) {
+        const rows = (outcome.result.structuredContent as { lines: { anchor: string }[] }).lines;
+        rows[0]!.anchor = rows[0]!.anchor === "aaaaa" ? "bbbbb" : "aaaaa";
+      }
+    }
+    return outcome;
+  };
+  await h.patch("*** Update File: file\n@@\n-old\n+new");
+  expect(reads).toBe(2);
+  corrupt = true;
+  await expect(h.patch("*** Update File: file\n@@\n-new\n+invalid")).rejects.toThrow(/original snapshot/);
+  expect(await h.get("file")).toBe("new\n");
+  corrupt = false;
+  await h.undo("file");
+  expect(await h.get("file")).toBe("old\n");
+});
+
+test("TUI summaries are relative, expanded rows retain anchors, failures keep recovery information", async () => {
+  const h = await harness();
+  const result = await h.patch("*** Add File: 子目录/new.txt\n+added\u001b[2J");
+  const tool = h.tools.get("apply_patch")!;
+  const theme = { fg: (_color: string, text: string) => text } as never;
+  const render = (expanded: boolean, isError = false) => tool.renderResult!(
+    result, { expanded, isPartial: false }, theme,
+    { cwd: h.cwd, isError, keyHint: () => "show diff" } as never,
+  ).render(100).join("\n");
+  expect(render(false)).toContain(`A ${join("子目录", "new.txt")}`);
+  expect(render(false)).not.toContain(h.cwd);
+  expect(render(true)).toMatch(/\+[a-z]{5}│added/);
+  expect(render(true)).not.toContain("\u001b");
+  expect(await h.get("子目录/new.txt")).toBe("added\u001b[2J\n");
+  result.content[0]!.text = "Partial failure\nCompleted operations (not rolled back):\nA file";
+  expect(render(false, true)).toContain("Completed operations (not rolled back)");
+});
+
 test("binary files are rejected before writes", async () => {
   const h = await harness();
   await h.put("binary", "\0binary");

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesBody } from "./types.ts";
+import { supportsEffortUpdates } from "./conversation-policy.ts";
 
 export const REASONING_ENTRY = "pi-codex-native/reasoning/v1";
 const efforts = ["low", "medium", "high", "xhigh", "max", "disabled"] as const;
@@ -58,20 +59,19 @@ function configurationEffort(value: WireValue): NativeEffort | undefined {
 		throw new Error("Invalid native reasoning update");
 	return value.reasoning.effort;
 }
-export function normalizeConfigurationUpdates(body: ResponsesBody): ResponsesBody {
+export function normalizeConfigurationUpdates(body: ResponsesBody, supported = supportsEffortUpdates(body.model)): ResponsesBody {
 	if (!body.input.some((item) => configurationEffort(item) !== undefined)) return body;
-	const astra = body.model.split("/").at(-1) === "gpt-6-astra";
 	if (
-		astra &&
+		supported &&
 		(body.truncation === "auto" || (Array.isArray(body.context_management) && body.context_management.length))
 	)
 		throw new Error(
-			"Astra reasoning updates require explicit compaction; automatic truncation and server compaction are incompatible",
+			"Codex reasoning updates require explicit compaction; automatic truncation and server compaction are incompatible",
 		);
 	const input: ResponsesBody["input"] = [];
 	for (const item of body.input) {
 		if (configurationEffort(item) !== undefined) {
-			if (!astra) continue;
+			if (!supported) continue;
 			if (configurationEffort(input.at(-1)) !== undefined) input.pop();
 		}
 		input.push(item);
@@ -88,25 +88,35 @@ export function reasoningRequest(
 	body: ResponsesBody,
 	previous: readonly ReasoningEntry[],
 	epoch: string,
+	supported = supportsEffortUpdates(body.model),
 ): {
 	body: ResponsesBody;
 	entries: ReasoningEntry[];
 	added?: ReasoningEntry;
 } {
 	const effort = body.reasoning?.effort;
-	if (body.model.split("/").at(-1) !== "gpt-6-astra" || !isEffort(effort))
-		return { body: normalizeConfigurationUpdates(body), entries: [...previous] };
+	if (!supported || !isEffort(effort))
+		return { body: normalizeConfigurationUpdates(body, supported), entries: [...previous] };
 	const hash = createHash("sha256");
-	const prefixes = [hash.copy().digest("hex")];
+	let count = 0;
+	let next = 0;
+	let reset = previous.some(entry => entry.model !== body.model || entry.epoch !== epoch);
+	const verify = () => {
+		if (reset || previous[next]?.at !== count) return;
+		const prefix = hash.copy().digest("hex");
+		while (previous[next]?.at === count) {
+			if (previous[next++]!.prefix !== prefix) reset = true;
+		}
+	};
+	verify();
 	for (const item of body.input) {
 		// Current developer context may change without rewriting the conversation (for example a notes reminder).
 		if (!anchorsEffort(item)) continue;
 		hash.update(JSON.stringify(item) ?? "null").update("\n");
-		prefixes.push(hash.copy().digest("hex"));
+		count++;
+		verify();
 	}
-	const reset = previous.some(
-		(entry) => entry.model !== body.model || entry.epoch !== epoch || prefixes[entry.at] !== entry.prefix,
-	);
+	reset ||= next !== previous.length;
 	const entries = reset ? [] : [...previous];
 	const last = entries.at(-1);
 	const added: ReasoningEntry | undefined =
@@ -115,27 +125,27 @@ export function reasoningRequest(
 					version: 1,
 					model: body.model,
 					epoch,
-					at: prefixes.length - 1,
-					prefix: prefixes.at(-1)!,
+					at: count,
+					prefix: hash.digest("hex"),
 					initial: entries[0]?.initial ?? effort,
 					effort,
 					...(reset ? { reset: true as const } : {}),
 				}
 			: undefined;
 	if (added) entries.push(added);
+	if (entries.length === 1) return { body: normalizeConfigurationUpdates(body, supported), entries, added };
 	const input: ResponsesBody["input"] = [];
 	let at = 0;
+	next = 1;
 	const insert = (position: number) => {
-		for (const entry of entries.slice(1))
-			if (entry.at === position) input.push({ type: "configuration_update", reasoning: { effort: entry.effort } });
+		while (entries[next]?.at === position)
+			input.push({ type: "configuration_update", reasoning: { effort: entries[next++]!.effort } });
 	};
 	for (const item of body.input) {
-		if (anchorsEffort(item) && at === 0) insert(0);
+		// A prior request ended with its developer reminders, then its
+		// effort update. Preserve that order when the next item arrives.
+		if (anchorsEffort(item)) insert(at++);
 		input.push(item);
-		if (anchorsEffort(item)) {
-			at++;
-			if (at < prefixes.length - 1) insert(at);
-		}
 	}
 	insert(at);
 	return {
@@ -143,7 +153,7 @@ export function reasoningRequest(
 			...body,
 			input,
 			reasoning: { ...body.reasoning, effort: entries[0]!.initial },
-		}),
+		}, supported),
 		entries,
 		...(added ? { added } : {}),
 	};

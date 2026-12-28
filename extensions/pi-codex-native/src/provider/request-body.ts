@@ -66,6 +66,16 @@ export function buildRequestBody<TApi extends Api>(
 			? new Set([...CODEX_TOOL_CALL_PROVIDERS, model.provider])
 			: CODEX_TOOL_CALL_PROVIDERS;
 	const toolPlacement = splitDeferredTools(context, deferredToolsMode !== undefined);
+	// Enabling reminders or sleep mid-session can add only part of `clock`.
+	// Declare the complete namespace once; a flat additional_tools declaration
+	// would disagree with the namespaced function_call on the next replay.
+	for (const name of ["clock__curr_time", "clock__sleep"]) {
+		const clock = toolPlacement.deferred.get(name);
+		if (clock) {
+			toolPlacement.immediate.push(clock);
+			toolPlacement.deferred.delete(name);
+		}
+	}
 	const messages = convertResponsesMessages(model, context, allowedToolCallProviders, {
 		includeSystemPrompt: false,
 		grammarToolInputProperties,
