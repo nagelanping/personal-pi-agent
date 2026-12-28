@@ -116,6 +116,32 @@ test("SDK session: literal edits reach mock stream, survive reopen, branch and r
     assert.ok(edited.has(second) && !edited.has(first));
   }));
 
+test("Codex replay freezes only the retained prefix on the checkpoint branch", () =>
+  withTempSession(async (ctx) => {
+    const sm = ctx.sm;
+    const id = sm.appendMessage(user("old"));
+    assert.equal(await commit(ctx, targets(ctx)[0], "corrected"), "saved");
+    const before = sm.getLeafId();
+    sm.appendCompaction("portable summary", id, 9, {
+      strategy: "openai-responses-compaction-v2",
+      compactedWindow: [{ type: "compaction", encrypted_content: "fixture" }],
+    }, true);
+    sm.appendMessage(user("tail"));
+    const [prefix, tail] = targets(ctx);
+    assert.match(prefix.readonlyReason, /Codex/);
+    assert.equal(await commit(ctx, prefix, "old"), "conflict");
+    assert.equal(await commit(ctx, tail, "new tail"), "saved");
+    const owner = Symbol();
+    bindDisplayHook(owner, ctx);
+    try {
+      assert.equal(sm.buildContextEntries().find(e => e.id === id).message.content, "corrected");
+    } finally {
+      unbindDisplayHook(owner);
+    }
+    sm.branch(before);
+    assert.equal(await commit(ctx, targets(ctx)[0], "branch edit"), "saved");
+  }));
+
 test("projection filters and latest unknown edits", () =>
   withTempSession(async (ctx) => {
     const sm = ctx.sm;

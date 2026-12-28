@@ -39,7 +39,7 @@ function displayEntries(sm: RuntimeSM, entries: SessionEntry[]): SessionEntry[] 
     for (const e of entries) if (e.type === "context_edit") edits.set(e.targetId, e);
     if (![...edits.values()].some((e) => (e as { source?: unknown }).source === source)) return entries;
     const changed = new Map(
-      targets({ sessionManager: sm })
+      targets({ sessionManager: sm }, "display")
         .filter((t) => t.revisionId && !t.readonlyReason)
         .map((t) => [t.targetId, t]),
     );

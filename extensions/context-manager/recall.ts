@@ -226,7 +226,8 @@ function sessionMessages(projection: SessionProjection, sessionId: string, leafI
     const start = alignStart(text, Math.max(0, at - 24));
     const end = alignEnd(text, start + 96);
     const preview = (start ? "…" : "") + text.slice(start, end) + (end < text.length || message.truncated ? "…" : "");
-    matches.push({ entryId: id, preview, ref: quoteRef(sessionId, leafId, message) });
+    // An ellipsis can mean just a short preview. Flag actual delivery truncation before dispatch.
+    matches.push({ entryId: id, preview, ...(message.truncated && { truncated: true }), ref: quoteRef(sessionId, leafId, message) });
   }
   return matches.reverse();
 }

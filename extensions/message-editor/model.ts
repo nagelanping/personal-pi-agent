@@ -6,7 +6,7 @@ type Message = UserMessage | AssistantMessage;
 export type Context = Pick<ExtensionCommandContext, "sessionManager" | "isIdle" | "hasPendingMessages">;
 export type SessionReader = Pick<
   Context["sessionManager"],
-  "getSessionId" | "getSessionFile" | "getLeafId" | "buildSessionProjection"
+  "getSessionId" | "getSessionFile" | "getLeafId" | "getBranch" | "buildSessionProjection"
 >;
 export const source = "message-editor/v1";
 
@@ -65,10 +65,19 @@ export function replace(content: Message["content"], text: string): Message["con
   return copy;
 }
 
-export function targets(ctx: { sessionManager: SessionReader }): Target[] {
+export function targets(ctx: { sessionManager: SessionReader }, purpose: "edit" | "display" = "edit"): Target[] {
   const sm = ctx.sessionManager;
   const scope = { sessionId: sm.getSessionId(), sessionFile: sm.getSessionFile(), leafId: sm.getLeafId() };
   const { entries } = sm.buildSessionProjection();
+  // Pi puts the latest checkpoint first. Codex replays its frozen window instead
+  // of the retained prefix; existing revisions still belong in the chat view.
+  const head = entries[0]?.sourceEntry;
+  const details = head?.type === "compaction" ? head.details : undefined;
+  const frozen = purpose === "edit" && head && details && typeof details === "object" &&
+    "strategy" in details && details.strategy === "openai-responses-compaction-v2" &&
+    "compactedWindow" in details && Array.isArray(details.compactedWindow) && details.compactedWindow.length
+    ? new Set(sm.getBranch(head.id).map(e => e.id))
+    : undefined;
   const edits = new Map<string, ContextEditEntry>();
   const ids = new Set<string>();
   for (const { sourceEntry: entry } of entries) {
@@ -97,6 +106,7 @@ export function targets(ctx: { sessionManager: SessionReader }): Target[] {
         : !isDeepStrictEqual(raw.content, current.content)
     )
       readonlyReason = "修订结构不一致";
+    if (frozen?.has(entry.id)) readonlyReason = "已纳入 Codex 检查点，请另发更正";
     rows.push({
       ...scope,
       targetId: entry.id,

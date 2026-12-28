@@ -252,8 +252,9 @@ test("session handoff bounds previews and searches only what the reader can retu
   const messages = async extra => (await run({ ...params, ...extra })).details.messages;
   assert.deepEqual((await messages()).map(m => m.entryId), ["u2", "u3", "u4", "u5", "long"]);
   assert.deepEqual((await messages({ query: "TEXT", maxHits: 1 })).map(m => m.entryId), ["u5"]);
-  const [{ entryId, preview }] = await messages({ query: "pi.*" });
+  const [{ entryId, preview, truncated }] = await messages({ query: "pi.*" });
   assert.equal(entryId, "long");
+  assert.equal(truncated, true);
   assert.match(preview, /^…😀+Pi\.\*x+…$/u);
   assert.ok(preview.length < 100);
   assert.deepEqual(await messages({ query: "past cutoff" }), []);
