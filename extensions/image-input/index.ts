@@ -1,19 +1,28 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { CustomEditor, formatDimensionNote, resizeImage, type ExtensionAPI, type ExtensionContext, type InputEvent, type InputEventResult } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, formatDimensionNote, getAgentDir, type ExtensionAPI, type ExtensionContext, type InputEvent, type InputEventResult } from "@earendil-works/pi-coding-agent";
 import { Container, getImageDimensions, Image, type ImageDimensions, TruncatedText, truncateToWidth } from "@earendil-works/pi-tui";
 import { imageFromBytes, maxBytes, maxPixels, readClipboard } from "./clipboard.ts";
+import { encodeAttachment } from "./encode.ts";
+import { isPreviewKey, rememberPreview, restorePreviews } from "./history.ts";
 import { imagePaths } from "./paths.ts";
+import { createImageStore } from "./store.ts";
 
-const marker = /\[(小图|原图)#([a-f0-9]{12})\]/g;
+// Recognize expired legacy markers too: never submit them as a new attachment.
+const marker = /\[(路径|高清|小图|原图)#([a-f0-9]{12})\]/g;
 const pasteStart = "\x1b[200~", pasteEnd = "\x1b[201~";
 const cacheLimit = 64 * 1024 * 1024;
 const previewKey = "image-input-preview";
-const small = { maxWidth: 1024, maxHeight: 1024, maxBytes: 1024 * 1024, jpegQuality: 80 };
-type Draft = ImageContent & {
-  dimensions: ImageDimensions;
+const draftId = () => randomBytes(6).toString("hex");
+type Source = ImageContent & { dimensions: ImageDimensions };
+type Draft = {
+  image?: Source;
+  file?: string;
+  savedPath?: string;
   submitted?: boolean;
+  delivery?: "路径" | "高清" | "小图";
   scale?: { slot: number; promptLength: number; originalWidth: number; originalHeight: number; width: number; height: number };
 };
 
@@ -23,13 +32,25 @@ function isCommand(text: string) {
   return /^(?:!|\/[\p{L}\p{N}_:-]+(?:\s|$))/u.test(text.trimStart());
 }
 
-function load(path: string) {
-  const stat = statSync(path);
-  if (!stat.isFile() || stat.size > maxBytes) throw new Error();
-  return imageFromBytes(readFileSync(path));
+function snapshot(source: string | ImageContent): Draft {
+  const file = typeof source === "string" ? source : undefined;
+  if (file) {
+    const stat = statSync(file);
+    if (!stat.isFile()) throw Error("图片路径不是普通文件。");
+    if (stat.size > maxBytes) return { file };
+  }
+  const image = typeof source === "string" ? imageFromBytes(readFileSync(source)) : source;
+  const dimensions = getImageDimensions(image.data, image.mimeType);
+  if (!dimensions?.widthPx || !dimensions.heightPx) throw Error("无法识别图片尺寸。");
+  if (dimensions.widthPx * dimensions.heightPx > maxPixels) {
+    if (file) return { file };
+    throw Error("剪贴板图片超过 4000 万像素。");
+  }
+  return { file, image: { ...image, dimensions } };
 }
 
-export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = resizeImage) {
+export function register(pi: ExtensionAPI, clipboard = readClipboard, encode = encodeAttachment,
+  store = createImageStore(join(getAgentDir(), "image-input"))) {
   let editor: ImageEditor | undefined;
   let factory: ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
   const drafts = new Map<string, Draft>();
@@ -40,26 +61,29 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
 
   // The host rebuilds entries on expansion, but not when /settings changes
   // image visibility or width. Retain Pi's Image widgets between those changes.
-  function previewImages(title: string, color: (s: string) => string, source: Draft | string, expanded = false) {
+  function previewImages(title: string, color: (s: string) => string, source: Source | string, expanded = false) {
     let view: Container | undefined;
     let lastLayout: number | "hidden" | "collapsed" | undefined;
+    let lastImages: ImageContent[] | undefined;
+    const draft = typeof source === "string" ? undefined : [source];
     return {
       render(width: number) {
         const sent = typeof source === "string";
-        const images = sent ? previews.get(source) : [source];
+        const images = sent ? previews.get(source) : draft;
         if (!images || !editor) {
-          view = undefined;
+          view = lastImages = undefined;
           return [];
         }
         const terminal = pi.getSettings().terminal;
         const layout = terminal?.showImages === false ? "hidden"
           : sent && expanded === invertPreviews ? "collapsed"
           : Math.max(1, Math.floor(terminal?.imageWidthCells ?? 60));
-        if (!view || lastLayout !== layout) {
+        if (!view || lastLayout !== layout || (typeof layout === "number" && lastImages !== images)) {
           lastLayout = layout;
+          lastImages = typeof layout === "number" ? images : undefined;
           view = new Container();
           const hint = sent && layout !== "hidden" ? ` · F9 ${layout === "collapsed" ? "展开" : "收起"}` : "";
-          view.addChild(new TruncatedText(color(title + hint)));
+          view.addChild(new TruncatedText(color((sent ? `图片 × ${images.length}` : title) + hint)));
           if (typeof layout === "number") {
             for (const image of images) {
               view.addChild(new Image(image.data, image.mimeType, { fallbackColor: color }, {
@@ -70,14 +94,14 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
         }
         return view.render(width);
       },
-      invalidate() { view = undefined; },
+      invalidate() { view = lastImages = undefined; },
     };
   }
 
   function reserve(text: string, submitted = true) {
     for (const [, , id] of text.matchAll(marker)) {
       const image = drafts.get(id);
-      if (image) image.submitted = submitted;
+      if (image && !image.delivery) image.submitted = submitted;
     }
   }
 
@@ -100,26 +124,23 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
         if (sources.length > 12) throw new Error();
         const text = this.getExpandedText();
         const current = [...text.matchAll(marker)];
-        const mode = current[0]?.[1] ?? "小图";
+        const mode = current[0]?.[1] ?? (typeof sources[0] === "string" ? "路径" : "高清");
         let total = 0;
         const batch = sources.map(source => {
-          const image = typeof source === "string" ? load(source) : source;
-          const dimensions = getImageDimensions(image.data, image.mimeType);
-          total += image.data.length;
-          if (total > cacheLimit || !dimensions?.widthPx || !dimensions.heightPx ||
-            dimensions.widthPx * dimensions.heightPx > maxPixels) throw new Error();
-          const key = randomBytes(6).toString("hex");
-          return { key, attachment: { ...image, dimensions } };
+          const attachment = snapshot(source);
+          total += attachment.image?.data.length ?? 0;
+          if (total > cacheLimit) throw Error("附件合计超过 64 MiB。");
+          return { key: draftId(), attachment };
         });
         // Reclaim abandoned drafts under pressure, never evict pending input.
-        for (const image of drafts.values()) total += image.data.length;
+        for (const draft of drafts.values()) total += draft.image?.data.length ?? 0;
         const keep = new Set(current.map(m => m[2]));
         const full = () => total > cacheLimit || drafts.size + batch.length > 64;
-        for (const [key, image] of drafts) {
+        for (const [key, draft] of drafts) {
           if (!full()) break;
-          if (image.submitted || keep.has(key)) continue;
+          if (draft.submitted || keep.has(key)) continue;
           drafts.delete(key);
-          total -= image.data.length;
+          total -= draft.image?.data.length ?? 0;
         }
         if (full()) return this.ui.notify("未附图：草稿和待发附件合计最多 64 张、编码后 64 MiB。", "warning");
         for (const { key, attachment } of batch) drafts.set(key, attachment);
@@ -127,6 +148,8 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
         if (prefix === undefined) this.insertTextAtCursor(tokens);
         else this.setText(prefix + tokens);
         this.preview();
+        if (mode === "路径" && typeof sources[0] !== "string") this.warnClipboardPath();
+        if (batch.some(item => !item.attachment.image)) this.ui.notify("大文件仅支持路径模式（超过 24 MiB 或 4000 万像素）。", "info");
         return true;
       } catch {
         this.ui.notify("未附图：请检查文件、格式及大小（单图 ≤24 MiB、4000 万像素，每次 ≤12 张）。", "warning");
@@ -145,21 +168,28 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
       const text = this.getExpandedText();
       const first = [...text.matchAll(marker)][0];
       if (!first) return this.ui.notify("先粘贴或拖入图片，若只出现路径请按 F8。", "info");
-      const mode = first[1] === "小图" ? "原图" : "小图";
+      const mode = first[1] === "路径" ? "高清" : first[1] === "高清" ? "小图" : "路径";
       this.setText(text.replace(marker, `[${mode}#$2]`));
-      if (mode === "原图") this.ui.notify("原图按附件字节预检（剪贴板可能已转码）；后续换模、扩展或服务端仍可能处理。", "info");
+      if (mode === "路径" && [...text.matchAll(marker)].some(m => !drafts.get(m[2])?.file)) this.warnClipboardPath();
+    }
+
+    private warnClipboardPath() {
+      this.ui.notify("路径模式会在提交时将剪贴板图片保存到 Pi 的本地缓存，只发送路径。", "info");
     }
 
     private preview() {
       const { line, col } = this.getCursor();
       const hit = [...this.getLines()[line].matchAll(marker)].find(m => m.index <= col && col <= m.index + m[0].length);
-      const image = hit && drafts.get(hit[2]);
-      const token = image && hit?.[0];
+      const draft = hit && drafts.get(hit[2]);
+      const token = draft && hit?.[0];
       if (this.shown === token) return;
       this.shown = token;
-      this.ui.setWidget(previewKey, image && token ? (_tui, theme) => previewImages(
-        `${token}  ${image.dimensions.widthPx} × ${image.dimensions.heightPx}`, s => theme.fg("accent", s), image,
-      ) : undefined);
+      const image = draft?.image;
+      const path = hit?.[1] === "路径" ? draft?.file ?? "剪贴板 · 提交时保存" : "";
+      if (!image || !token) return this.ui.setWidget(previewKey, draft?.file ? [draft.file] : undefined);
+      this.ui.setWidget(previewKey, (_tui, theme) => previewImages(
+        `${token}  ${image.dimensions.widthPx} × ${image.dimensions.heightPx}  ${path}`, s => theme.fg("accent", s), image,
+      ));
     }
 
     cancelPaste() {
@@ -171,7 +201,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
     get pasting() { return !!this.pending || this.drop !== undefined; }
 
     togglePreviews() {
-      if (!previews.size) return this.ui.notify("本次会话没有可预览的已发送图片。", "info");
+      if (!previews.size) return this.ui.notify("当前分支没有可预览的图片附件。", "info");
       if (pi.getSettings().terminal?.showImages === false) return this.ui.notify("请在 /settings 中开启图片显示。", "info");
       invertPreviews = !invertPreviews;
       this.tui.requestRender();
@@ -295,8 +325,10 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
       if (this.pending && !hidden) return this.borderColor(truncateToWidth("─ 正在粘贴… " + "─".repeat(width), width, ""));
       const tags = [...this.getText().matchAll(marker)];
       if (!tags.length || hidden) return super.renderBottomBorder(width, hidden);
-      const mode = tags.some(m => !drafts.has(m[2])) ? "附件失效" : tags[0][1];
-      return this.borderColor(truncateToWidth(`─ ${mode} × ${tags.length} · F7 切换全部 · F8 末行路径转图片 ` + "─".repeat(width), width, ""));
+      const mode = tags.some(m => !drafts.has(m[2])) ? "附件失效"
+        : tags.some(m => m[1] !== tags[0][1]) ? "模式不同" : tags[0][1];
+      const count = new Set(tags.map(m => m[2])).size;
+      return this.borderColor(truncateToWidth(`─ ${mode} × ${count} · F7 路径 / 高清 / 小图 · F8 末行路径 ` + "─".repeat(width), width, ""));
     }
   }
 
@@ -310,19 +342,25 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
     editor?.ui.setWidget(previewKey, undefined);
   }
   pi.on("session_tree", ({ oldLeafId, newLeafId }, ctx) => {
+    if (!editor) return;
     // /edit refreshes the same branch by navigating to its new revision.
     const next = newLeafId && ctx.sessionManager.getEntry(newLeafId);
-    if (next && next.type === "context_edit" && next.parentId === oldLeafId) return;
-    reset();
+    if (!next || next.type !== "context_edit" || next.parentId !== oldLeafId) reset();
+    restorePreviews(ctx.sessionManager, previews);
+  });
+  pi.on("session_compact", (_event, ctx) => {
+    if (editor) restorePreviews(ctx.sessionManager, previews);
   });
   pi.on("session_shutdown", (_event, ctx) => {
     reset();
+    store.release();
     if (factory && ctx.ui.getEditorComponent() === factory) ctx.ui.setEditorComponent(undefined);
     editor = factory = undefined;
   });
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
     if (ctx.ui.getEditorComponent()) return ctx.ui.notify("已有自定义编辑器，图片输入未启用。", "warning");
+    restorePreviews(ctx.sessionManager, previews);
     factory = (tui, theme, kb) => {
       editor = new ImageEditor(tui, theme, kb, { embedWorkingStatus: true });
       editor.ui = ctx.ui;
@@ -333,7 +371,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
     ctx.ui.setEditorComponent(factory);
   });
   for (const [key, description, method] of [
-    ["f7", "切换本条消息全部附件：小图 / 原图", "toggle"],
+    ["f7", "切换本条消息全部图片：路径 / 高清 / 小图", "toggle"],
     ["f8", "将末行图片路径转为附件", "convert"],
     ["f9", "展开或收起已发送的图片预览", "togglePreviews"],
   ] as const) pi.registerShortcut(key, { description, handler: async ctx => {
@@ -365,54 +403,103 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
       return { action: "handled" as const };
     };
     if (isCommand(event.text)) return stop("请在普通消息中附图。");
-    const original = tags[0][1] === "原图";
-    const model = ctx.model;
-    if (pi.getSettings().images?.blockImages) return stop("Pi 已禁用图片输入，请检查 /settings。");
-    if (!model?.input.includes("image")) return stop("请选择支持图片的模型。");
-    if (original && (model.api === "pi-virtual" || event.streamingBehavior || !ctx.isIdle())) return stop("原图仅支持空闲时的非路由模型。可按 F7 切换小图。");
-    const images = [...(event.images ?? [])];
-    const seen = new Set<string>();
-    try {
-      for (const [, mode, id] of tags) {
-        if (mode !== tags[0][1]) return stop("图片模式不同，请按 F7 统一。");
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const source = drafts.get(id);
-        if (!source) return stop("附件已失效，请删除标记并重新附图。");
-        const limits = model.inputLimits?.images?.resize;
-        const result = await resize(Buffer.from(source.data, "base64"), source.mimeType, original ? limits : small);
-        if (epoch !== generation) return { action: "handled" };
-        if (!result) return stop("图片解码或缩放失败。");
-        if (original && (result.wasResized || result.data !== source.data || result.mimeType !== source.mimeType)) {
-          return stop("当前模型下 Pi 会修改原图，请按 F7 切换小图。");
+    const mode = tags[0][1];
+    if (mode !== "路径" && mode !== "高清" && mode !== "小图") return stop("旧版原图标记已失效，请重新附图。");
+    const selected = new Map<string, Draft>();
+    for (const [, label, id] of tags) {
+      if (label !== mode) return stop("图片模式不同，请按 F7 统一。");
+      const draft = drafts.get(id);
+      if (!draft) return stop("附件已失效。要编辑排队的图片，请先撤回消息；否则请重新附图。");
+      if (!draft.image && mode !== "路径") return stop("大文件仅支持路径模式，请按 F7 切换。");
+      selected.set(id, draft);
+    }
+
+    // Pi puts the original text in ↑ history, but restores the transformed text
+    // on dequeue. Rotate markers on submission so history cannot change the
+    // delivery mode of an earlier submission, even during compaction.
+    const ready = (images?: ImageContent[]): InputEventResult => {
+      const queued = new Map<string, string>();
+      for (const [id, draft] of selected) {
+        draft.delivery = mode;
+        const next = draftId();
+        drafts.delete(id);
+        drafts.set(next, draft);
+        queued.set(id, next);
+      }
+      const text = event.text.replace(marker, (_, label, id) => `[${label}#${queued.get(id)}]`);
+      return { action: "transform", text, images };
+    };
+
+    // Keep paths out of the editable queue. Expand only at final delivery.
+    if (mode === "路径") {
+      try {
+        for (const draft of selected.values()) {
+          if (!draft.file && !draft.savedPath && draft.image) draft.savedPath = await store.save(draft.image);
+          if (epoch !== generation) return { action: "handled" };
+          const path = draft.file ?? draft.savedPath;
+          if (!path || !statSync(path).isFile()) return stop("本地图片不存在或不是普通文件。");
+          draft.scale = undefined;
         }
+      } catch {
+        return stop("无法访问图片文件或写入剪贴板缓存，请检查文件和目录权限。");
+      }
+      return ready(event.images);
+    }
+
+    const model = ctx.model;
+    if (pi.getSettings().images?.blockImages) return stop("Pi 已禁用图片输入，请检查 /settings 或按 F7 改发路径。");
+    if (!model?.input.includes("image")) return stop("请选择支持图片的模型，或按 F7 改发路径。");
+    const images = [...(event.images ?? [])];
+    const limits = model.inputLimits?.images;
+    const maxImages = Math.min(limits?.maxPerMessage ?? Infinity, limits?.maxPerRequest ?? Infinity);
+    if (images.length + selected.size > maxImages) return stop(`当前模型本条最多可附 ${maxImages} 张图，请减少图片或改发路径。`);
+    const warnings = new Set<string>();
+    try {
+      for (const draft of selected.values()) {
+        const result = await encode(draft.image!, mode, limits?.resize);
+        if (epoch !== generation) return { action: "handled" };
+        if (result.warning) warnings.add(result.warning);
         const { originalWidth, originalHeight, width, height } = result;
-        source.scale = result.wasResized ? {
+        draft.scale = result.wasResized ? {
           slot: images.length, promptLength: event.text.length, originalWidth, originalHeight, width, height,
         } : undefined;
         images.push({ type: "image", mimeType: result.mimeType, data: result.data });
       }
-    } catch { return stop("图片处理失败。"); }
-    if (ctx.model !== model || (original && !ctx.isIdle())) return stop("模型或运行状态已变化，请重试。");
-    for (const id of seen) if (!drafts.has(id)) return stop("附件已发送，请重新附图。");
-    return { action: "transform", text: event.text, images };
+    } catch (error) { return stop(error instanceof Error ? error.message : "图片处理失败。"); }
+    if (ctx.model !== model) return stop("模型已变化，请重试。");
+    for (const id of selected.keys()) if (!drafts.has(id)) return stop("附件已发送，请重新附图。");
+    for (const warning of warnings) ctx.ui.notify(warning, "warning");
+    return ready(images);
   }
 
   // Preview actual normalized blocks, including queued input. Only a random
   // lookup key persists; no extra image, path or custom user message in context.
   pi.on("message_end", ({ message }, ctx) => {
     if (ctx.mode !== "tui" || message.role !== "user") return;
-    if (typeof message.content === "string") {
-      for (const [, , id] of message.content.matchAll(marker)) drafts.delete(id);
-      return;
-    }
-    const tokens = message.content.filter(p => p.type === "text").flatMap(p => [...p.text.matchAll(marker)]);
-    if (!tokens.length) return;
-    const images = message.content.filter(p => p.type === "image");
-    // Pi normalizes queued images on delivery. Keep the editable queue free of
-    // generated notes, especially when the user dequeues and switches to original.
+    const blocks = typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
+    const tokens = blocks.filter(p => p.type === "text").flatMap(p => [...p.text.matchAll(marker)]);
+    // addToHistory reserves memory for queued text; it does not authorize path expansion.
+    if (!tokens.length || tokens.some(([, mode, id]) => drafts.get(id)?.delivery !== mode)) return;
     const ids = [...new Set(tokens.map(m => m[2]))];
-    const [first, ...rest] = message.content;
+    if (tokens.every(m => m[1] === "路径")) {
+      const paths = new Map<string, string>();
+      for (const id of ids) {
+        const draft = drafts.get(id);
+        const path = draft?.file ?? draft?.savedPath;
+        if (!path) return;
+        paths.set(id, path);
+      }
+      for (const id of ids) drafts.delete(id);
+      const expand = (text: string) => text.replace(marker, (_tag, _mode, id) =>
+        `[本地图片，按需读取：${JSON.stringify(paths.get(id))}]`);
+      const content = typeof message.content === "string" ? expand(message.content)
+        : blocks.map(p => p.type === "text" ? { ...p, text: expand(p.text) } : p);
+      return { message: { ...message, content } };
+    }
+    const images = blocks.filter(p => p.type === "image");
+    // Pi normalizes queued images on delivery. Keep the editable queue free of
+    // generated notes, especially when the user dequeues and switches modes.
+    const [first, ...rest] = blocks;
     let text = first?.type === "text" ? first.text : "";
     const notes: string[] = [];
     ids.forEach((id, index) => {
@@ -441,24 +528,16 @@ export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = r
     const replacement = notes.length && first?.type === "text" ? {
       message: { ...message, content: [{ ...first, text: `${text}\n\n${notes.join("\n")}` }, ...rest] },
     } : undefined;
-    let count = images.length;
-    if (!count || count > 64) return replacement;
-    let total = images.reduce((sum, image) => sum + image.data.length, 0);
-    if (total > cacheLimit) return replacement;
-    for (const [key, batch] of [...previews].reverse()) {
-      total += batch.reduce((sum, image) => sum + image.data.length, 0);
-      count += batch.length;
-      if (total > cacheLimit || count > 64) previews.delete(key);
-    }
     const key = randomBytes(8).toString("hex");
-    previews.set(key, images);
-    pi.appendEntry(previewKey, key);
+    rememberPreview(previews, key, images);
+    if (previews.has(key)) pi.appendEntry(previewKey, key);
     return replacement;
   });
   pi.registerEntryRenderer<string>(previewKey, (entry, { expanded }, theme) => {
-    if (!entry.data) return;
-    const images = previews.get(entry.data);
-    if (images) return previewImages(`图片 × ${images.length}`, s => theme.fg("muted", s), entry.data, expanded);
+    // On reload Pi builds the transcript before session_start restores the cache.
+    if (isPreviewKey(entry.data) && (!editor || previews.has(entry.data))) {
+      return previewImages("", s => theme.fg("muted", s), entry.data, expanded);
+    }
   });
 }
 

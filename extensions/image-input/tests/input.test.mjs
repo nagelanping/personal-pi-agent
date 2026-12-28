@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import { imagePaths } from '../paths.ts';
@@ -16,6 +16,7 @@ registerHooks({ resolve(name, context, next) {
 const { register } = await import('../index.ts');
 const { readClipboard, imageFromBytes, maxBytes } = await import('../clipboard.ts');
 const { getImageDimensions, visibleWidth } = await import('@earendil-works/pi-tui');
+const { formatDimensionNote } = await import('@earendil-works/pi-coding-agent');
 
 function png(width) {
   const chunk = (type, data) => {
@@ -32,10 +33,10 @@ function png(width) {
 }
 const block = width => ({ type: 'image', mimeType: 'image/png', data: png(width).toString('base64') });
 const theme = { borderColor: s => s, fg: (_, s) => s };
-function setup({ cwd = process.cwd(), resize, clipboard, mode = 'tui', settings = {} } = {}) {
+function setup({ cwd = process.cwd(), encode, store, clipboard, mode = 'tui', settings = {} } = {}) {
   const handlers = {}, shortcuts = {}, notices = [], entries = [];
   let factory, editor, widget;
-  const ctx = { cwd, mode, model: { input: ['image'] }, isIdle: () => true, ui: {
+  const ctx = { cwd, mode, model: { input: ['image'] }, sessionManager: { buildSessionProjection: () => ({ entries: [] }) }, ui: {
     getEditorComponent: () => factory,
     setEditorComponent(f) {
       factory = f;
@@ -48,12 +49,12 @@ function setup({ cwd = process.cwd(), resize, clipboard, mode = 'tui', settings 
       if (editor) editor.focused = true;
     },
     getEditorText: () => editor.getExpandedText(), setEditorText: t => editor.setText(t),
-    notify: text => notices.push(text), setWidget: (_, f) => { widget = f?.({}, theme); },
+    notify: text => notices.push(text), setWidget: (_, f) => { widget = typeof f === 'function' ? f({}, theme) : f; },
   } };
   register({ on: (name, h) => { handlers[name] = h; }, registerShortcut: (k, v) => { shortcuts[k] = v.handler; },
     appendEntry: (_, data) => entries.push({ data }), registerEntryRenderer: (_, render) => { handlers.render = render; },
     getSettings: () => settings,
-  }, clipboard ?? (async () => block(1230)), resize);
+  }, clipboard ?? (async () => block(1230)), encode, store ?? { save: () => assert.fail('unexpected cache write'), release() {} });
   handlers.session_start({}, ctx);
   return { handlers, ctx, editor, notices, entries, widget: () => widget,
     key: k => shortcuts[k](ctx), paste: text => editor.handleInput(`\x1b[200~${text}\x1b[201~`),
@@ -72,6 +73,9 @@ test('whole paths only: quoted Windows drives, URI, shell escapes, reject prose 
   assert.deepEqual(imagePaths(path, '', false, true), [path]);
   for (const s of ["'C:\\a.png", 'file:///C:/a.png?x', 'file:///C:/a.png#x']) assert.equal(imagePaths(s, '', true, true), undefined);
   assert.deepEqual(imagePaths("'/a a.png' /b\\ b.webp", '', false, false), ['/a a.png', '/b b.webp']);
+  assert.equal(imagePaths('a.png', '/bad\x1bdir', true, false), undefined);
+  assert.equal(imagePaths('bad\x1b/../a.png', '/tmp', true, false), undefined);
+  assert.equal(imagePaths('a.png', '\\\\share\\dir', true, true), undefined);
   for (const s of ['see /a.png', '/a.png and /b.png', 'foo.png', 'file://remote/a.png', '//server/foo.png', 'https://a/b.png', '/a.txt']) assert.equal(imagePaths(s, ''), undefined);
 });
 
@@ -94,7 +98,7 @@ test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing 
   editor.handleInput('\x1b[200~');
   editor.handleInput(`"${path}"\x1b[201~`);
   const a = editor.getText();
-  assert.match(a, /小图/);
+  assert.match(a, /路径/);
   assert.ok(widget().render(80).join('').includes(a));
   for (const command of ['!cat', '/codex']) {
     editor.setText(`${command} ${a}`);
@@ -109,7 +113,7 @@ test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing 
   assert.notEqual(a, b);
   editor.setText(`看${b}和${a}${a}`);
   await key('f7');
-  assert.match(editor.getText(), /原图/);
+  assert.match(editor.getText(), /高清/);
   assert.ok(editor.render(24).every(line => visibleWidth(line) <= 24));
   const result = await send({ images: [block(36)] });
   assert.equal(result.action, 'transform');
@@ -123,8 +127,135 @@ test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing 
   assert.equal((await send({ text: result.text })).action, 'handled');
 });
 
-test('real Pi resize: compaction queue, dequeue and retry, refused original with stricter limits', async () => {
-  const { editor, key, send, ctx, notices, handlers } = setup();
+function fileFixture(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-image-file-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const path = join(cwd, '新 图.png');
+  writeFileSync(path, png(40));
+  return { cwd, path };
+}
+
+test('F8 paths stay editable in the queue and reach a text-only model without sending image bytes', async t => {
+  const { cwd, path } = fileFixture(t);
+  const { editor, handlers, key, send, ctx, entries } = setup({ cwd, settings: { images: { blockImages: true } } });
+  ctx.model.input = ['text'];
+  editor.setText('看这里\n"新 图.png"');
+  await key('f8');
+  const text = editor.getText();
+  assert.match(text, /^看这里\n\[路径#[a-f0-9]{12}\]$/);
+  const end = content => handlers.message_end({ message: { role: 'user', content } }, ctx);
+  editor.addToHistory(text);
+  assert.equal(end(text), undefined, 'history alone must not expose the local path');
+  const queued = await send({ streamingBehavior: 'followUp' });
+  assert.match(queued.text, /^看这里\n\[路径#[a-f0-9]{12}\]$/);
+  assert.notEqual(queued.text, text);
+  assert.equal(queued.images, undefined);
+  assert.equal((await send({ text: text.replace('路径', '高清'), streamingBehavior: 'steer' })).action, 'handled');
+  assert.equal((await send({ text, streamingBehavior: 'steer' })).action, 'handled');
+  assert.equal(end(queued.text).message.content, `看这里\n[本地图片，按需读取：${JSON.stringify(path)}]`);
+  assert.equal(end(queued.text), undefined);
+  assert.equal(entries.length, 0);
+  assert.equal((await send({ text })).action, 'handled');
+});
+
+test('file then clipboard share the current mode; switching to attachments avoids a cache write and path disclosure', async t => {
+  const { cwd, path } = fileFixture(t);
+  const { editor, handlers, paste, key, send, ctx, notices, entries } = setup({ cwd });
+  paste(`"${path}"`);
+  await editor.handleInput('\x16');
+  const paths = editor.getText();
+  assert.equal(paths.match(/路径#/g).length, 2);
+  assert.match(notices.at(-1), /提交时/);
+  await key('f7');
+  const result = await send();
+  assert.deepEqual(result.images, [block(40), block(1230)]);
+  assert.equal(result.text.includes(path), false);
+  assert.equal(handlers.message_end({ message: { role: 'user', content: paths } }, ctx), undefined);
+  handlers.message_end({ message: { role: 'user', content: [{ type: 'text', text: result.text }, ...result.images] } }, ctx);
+  assert.equal(entries.length, 1);
+});
+
+test('clipboard path saves once on submission, not on F7; dequeue can switch back without sending the path', async t => {
+  const { cwd } = fileFixture(t);
+  const path = join(cwd, 'temporary.png');
+  let writes = 0;
+  const store = { save: async image => { writes++; writeFileSync(path, Buffer.from(image.data, 'base64')); return path; }, release() {} };
+  const { editor, handlers, key, send, ctx } = setup({ cwd, store });
+  await editor.handleInput('\x16');
+  await key('f7');
+  assert.match(editor.getText(), /小图#/);
+  await key('f7');
+  assert.match(editor.getText(), /路径#/);
+  assert.equal(writes, 0);
+  const queued = await send({ streamingBehavior: 'steer' });
+  assert.equal(writes, 1);
+  editor.setText(queued.text);
+  const retry = await send();
+  assert.equal(writes, 1);
+  editor.setText(retry.text);
+  await key('f7');
+  const result = await send();
+  assert.deepEqual(result.images, [block(1230)]);
+  assert.equal(handlers.message_end({ message: { role: 'user', content: queued.text } }, ctx), undefined);
+  assert.match(result.text, /^\[高清#[a-f0-9]{12}\]$/);
+});
+
+test('removed paths fail without leaking filesystem errors; the attachment snapshot still works', async t => {
+  const { cwd, path } = fileFixture(t);
+  const { paste, editor, key, send, notices } = setup({ cwd });
+  paste(`"${path}"`);
+  rmSync(path);
+  assert.equal((await send()).action, 'handled');
+  assert.ok(!notices.at(-1).includes(cwd));
+  assert.match(editor.getText(), /路径#/);
+  await key('f7');
+  assert.deepEqual((await send()).images, [block(40)]);
+});
+
+test('oversize files remain path-only and preserve pre-existing Pi image blocks; legacy originals cannot be resent', async t => {
+  const { cwd, path } = fileFixture(t);
+  truncateSync(path, maxBytes + 1);
+  const { handlers, ctx, paste, key, send, notices, widget } = setup({ cwd });
+  paste(`"${path}"`);
+  assert.deepEqual(widget(), [path]);
+  await key('f7');
+  assert.equal((await send()).action, 'handled');
+  assert.match(notices.at(-1), /仅支持路径/);
+  await key('f7');
+  await key('f7');
+  const result = await send({ images: [block(8)] });
+  const message = { role: 'user', content: [{ type: 'text', text: result.text }, ...result.images] };
+  const { content } = handlers.message_end({ message }, ctx).message;
+  assert.ok(content[0].text.includes(JSON.stringify(path)));
+  assert.deepEqual(content[1], block(8));
+  assert.equal((await send({ text: '[原图#0123456789ab]' })).action, 'handled');
+  assert.match(notices.at(-1), /旧版/);
+});
+
+test('repeated fallback notices are shown once per batch', async () => {
+  const { editor, send, notices } = setup({ encode: async () => ({ ...block(42), warning: 'fallback' }) });
+  await editor.handleInput('\x16');
+  await editor.handleInput('\x16');
+  assert.deepEqual((await send()).images, [block(42), block(42)]);
+  assert.deepEqual(notices, ['fallback']);
+});
+
+test('model image-count limits include Pi attachments and count repeated markers only once', async () => {
+  for (const key of ['maxPerMessage', 'maxPerRequest']) {
+    const { editor, ctx, send, notices } = setup();
+    await editor.handleInput('\x16');
+    const tag = editor.getText();
+    ctx.model.inputLimits = { images: { [key]: 1 } };
+    assert.equal((await send({ images: [block(123)] })).action, 'handled');
+    assert.match(notices.at(-1), /最多可附 1 张/);
+    const single = await send({ text: tag + tag });
+    assert.deepEqual(single.images, [block(1230)]);
+    assert.equal(single.text.slice(0, tag.length), single.text.slice(tag.length));
+  }
+});
+
+test('compaction queue, dequeue and retry keep the original high-definition snapshots', async () => {
+  const { editor, send, ctx, handlers } = setup();
   await editor.handleInput('\x1bv');
   const pending = editor.getText();
   editor.addToHistory(pending);
@@ -136,35 +267,36 @@ test('real Pi resize: compaction queue, dequeue and retry, refused original with
       .then(result => { order.push(text); return result; })));
   assert.deepEqual(order, [pending, 'correction']);
   assert.equal(queued.action, 'transform');
+  assert.match(queued.text, /高清/);
   editor.setText(`${queued.text}\n\n${editor.getText()}`);
-  await key('f7');
   const original = await send();
   assert.deepEqual(original.images, [block(1230), block(1230)]);
   const message = { role: 'user', content: [{ type: 'text', text: original.text }, ...original.images] };
-  assert.equal(handlers.message_end({ message }, ctx), undefined, 'F7 must clear scale hints on a dequeued draft');
+  assert.equal(handlers.message_end({ message }, ctx), undefined);
+});
+
+test('high-definition honors stricter model limits and replaces Pi’s intermediate scale hint', async () => {
+  const { editor, send, ctx, handlers } = setup();
   await editor.handleInput('\x16');
-  await key('f7');
   ctx.model.inputLimits = { images: { resize: { maxWidth: 800 } } };
-  assert.equal((await send()).action, 'handled');
-  assert.match(notices.at(-1), /修改原图/);
-  assert.match(editor.getText(), /原图/);
-  await key('f7');
   const result = await send({ streamingBehavior: 'steer' });
   const [image] = result.images;
-  assert.equal(getImageDimensions(image.data, image.mimeType).widthPx, 1024);
-  const intermediate = '[Image: original 1024x7, displayed at 800x8. Multiply coordinates by 1.28 to map to original image.]';
-  const delivered = { role: 'user', content: [{ type: 'text', text: `${result.text}\n\n${intermediate}` }, block(800)] };
+  const { widthPx, heightPx } = getImageDimensions(image.data, image.mimeType);
+  assert.equal(widthPx, 800);
+  const intermediate = formatDimensionNote({ ...block(640), originalWidth: widthPx, originalHeight: heightPx,
+    wasResized: true, width: 640, height: 8 });
+  const delivered = { role: 'user', content: [{ type: 'text', text: `${result.text}\n\n${intermediate}` }, block(640)] };
   const final = handlers.message_end({ message: delivered }, ctx);
-  assert.match(final.message.content[0].text, /Image 1:.*original 1230x8, displayed at 800x/);
+  assert.match(final.message.content[0].text, /Image 1:.*original 1230x8, displayed at 640x/);
   assert.ok(!final.message.content[0].text.includes(intermediate));
 });
 
 test('only the finalized message explains the scale of each resized screenshot', async () => {
   const { editor, handlers, ctx, send } = setup();
+  ctx.model.inputLimits = { images: { resize: { maxWidth: 1024 } } };
   await editor.handleInput('\x16');
-  const tag = editor.getText();
   const queued = await send({ streamingBehavior: 'steer', images: [block(6)] });
-  assert.equal(queued.text, tag, 'dequeue must restore the editable draft without generated hints');
+  assert.match(queued.text, /^\[高清#[a-f0-9]{12}\]$/, 'dequeue must restore the editable draft without generated hints');
   const message = { role: 'user', content: [{ type: 'text', text: queued.text }, ...queued.images] };
   const result = handlers.message_end({ message }, ctx);
   assert.match(result.message.content[0].text, /Image 2:.*original 1230x8, displayed at 1024x/);
@@ -190,9 +322,9 @@ test('non-interactive input, prose, expired drafts and plain text models', async
   const text = editor.getText();
   for (const source of ['rpc','extension']) assert.equal((await send({ text, source })).action, 'continue');
   assert.equal((await send({ text: '看 /a.png [#image 1]' })).action, 'continue');
-  assert.equal((await send({ text, streamingBehavior: 'followUp' })).action, 'handled');
+  assert.equal((await send({ text: text + text.replace('小图', '高清'), streamingBehavior: 'followUp' })).action, 'handled');
   ctx.model.input = ['text'];
-  assert.equal((await send()).action, 'handled');
+  assert.equal((await send({ text })).action, 'handled');
   ctx.model.input = ['image'];
   handlers.session_tree({ newLeafId: null }, ctx);
   assert.equal((await send()).action, 'handled');
@@ -202,7 +334,7 @@ test('non-interactive input, prose, expired drafts and plain text models', async
 
 test('failed preflight never sends partial input or overwrites a newer draft; shutdown invalidates in-flight work', async () => {
   for (const shutdown of [true, false]) {
-    const { editor, handlers, key, send, ctx } = setup({ resize: async () => ({...block(6), wasResized: false}) });
+    const { editor, handlers, key, send, ctx } = setup({ encode: async () => { throw Error('encode failed'); } });
     await editor.handleInput('\x16');
     await key('f7');
     const result = send();
@@ -330,7 +462,7 @@ test('slow paste preserves subsequent keys and submits the image before starting
   assert.equal(submitted, undefined);
   clip.resolve(block(43));
   await pending;
-  assert.match(submitted, /^前\[小图#\w+\]后$/);
+  assert.match(submitted, /^前\[高清#\w+\]后$/);
   assert.equal(editor.getText(), '新');
   assert.deepEqual((await handlers.input({ text: submitted, source: 'interactive' }, ctx)).images, [block(43)]);
 });
@@ -385,7 +517,7 @@ test('Pi preferences and extension shortcuts take precedence over preview, submi
   assert.equal(widget().render(80).length, 1);
   assert.equal((await send()).action, 'handled');
   assert.match(notices.at(-1), /禁用图片/);
-  assert.match(editor.getText(), /小图/);
+  assert.match(editor.getText(), /高清/);
 });
 
 test('a custom Ctrl+V page binding keeps precedence while autocomplete is open', () => {
@@ -410,7 +542,7 @@ test('fullscreen cursor clicks show and hide the draft preview without changing 
   click(1);
   assert.equal(widget(), undefined);
   click(10);
-  assert.match(widget().render(80)[0], /小图/);
+  assert.match(widget().render(80)[0], /高清/);
   assert.equal(editor.getText(), text);
 });
 
@@ -438,7 +570,7 @@ test('failed preflight does not erase a second paste or its buffered keys', asyn
   let first = true;
   const { editor, send } = setup({
     clipboard() { if (!first) return clip.promise; first = false; return block(8); },
-    resize: async () => null,
+    encode: async () => { throw Error('encode failed'); },
   });
   await editor.handleInput('\x16');
   const old = editor.getText();
@@ -448,7 +580,7 @@ test('failed preflight does not erase a second paste or its buffered keys', asyn
   assert.equal((await failed).action, 'handled');
   clip.resolve(block(34));
   await pending;
-  assert.match(editor.getText(), /^\[小图#\w+\]B$/);
+  assert.match(editor.getText(), /^\[高清#\w+\]B$/);
   assert.ok(!editor.getText().includes(old));
 });
 
@@ -458,7 +590,7 @@ test('coalesced paste and Enter are replayed as distinct events', async () => {
   let text;
   editor.onSubmit = value => { text = value; };
   await editor.handleInput('\x16' + frame);
-  assert.match(text, /^\[小图#\w+\]正文$/);
+  assert.match(text, /^\[高清#\w+\]正文$/);
   const plain = setup({ clipboard: async () => '文字' });
   plain.editor.onSubmit = () => assert.fail('text submitted without confirmation');
   const pending = plain.editor.handleInput('\x16');
@@ -472,7 +604,8 @@ test('F9 operates independently of Ctrl+O and a same-branch /edit keeps the prev
   const { editor, ctx, handlers, entries, send, key } = setup({ settings });
   await editor.handleInput('\x16');
   const queued = await send();
-  handlers.message_end({ message: { role: 'user', content: [{ type: 'text', text: queued.text }, ...queued.images] } }, ctx);
+  const message = { role: 'user', content: [{ type: 'text', text: queued.text }, ...queued.images] };
+  handlers.message_end({ message }, ctx);
   const render = () => handlers.render(entries[0], { expanded: false }, theme);
   const mounted = render();
   assert.equal(mounted.render(80).length, 1);
@@ -485,11 +618,27 @@ test('F9 operates independently of Ctrl+O and a same-branch /edit keeps the prev
   settings.terminal.showImages = false;
   assert.equal(mounted.render(80).length, 1);
   settings.terminal.showImages = true;
-  ctx.sessionManager = { getEntry: () => ({ type: 'context_edit', parentId: 'base' }) };
+  ctx.sessionManager = {
+    getEntry: () => ({ type: 'context_edit', parentId: 'base' }),
+    buildSessionProjection: () => ({ entries: [
+      { sourceEntry: { id: 'key', type: 'custom', customType: 'image-input-preview', data: entries[0].data }, messages: [] },
+      { sourceEntry: { type: 'message', parentId: 'key', message }, messages: [message] },
+    ] }),
+  };
   handlers.session_tree({ newLeafId: 'edit', oldLeafId: 'base' }, ctx);
   assert.ok(render().render(80).length > 1);
   await key('f9');
   assert.equal(mounted.render(80).length, 1);
+  handlers.session_shutdown({}, ctx);
+  const beforeStart = render();
+  assert.deepEqual(beforeStart.render(80), []);
+  handlers.session_start({}, ctx);
+  assert.match(beforeStart.render(80)[0], /F9 展开/);
+  await key('f9');
+  assert.match(beforeStart.render(80)[0], /F9 收起/);
+  ctx.sessionManager.buildSessionProjection = () => ({ entries: [] });
+  handlers.session_compact({}, ctx);
+  assert.deepEqual(mounted.render(80), []);
   handlers.session_tree({ newLeafId: 'other', oldLeafId: 'edit' }, ctx);
   assert.equal(render(), undefined);
   assert.deepEqual(mounted.render(80), []);
@@ -497,7 +646,7 @@ test('F9 operates independently of Ctrl+O and a same-branch /edit keeps the prev
 
 test('scale notes use EXIF-oriented source dimensions and preserve matching prompt text', async () => {
   const { editor, handlers, ctx, send } = setup({
-    resize: async () => ({ ...block(512), wasResized: true, originalWidth: 800, originalHeight: 1600, width: 512, height: 1024 }),
+    encode: async () => ({ ...block(512), wasResized: true, originalWidth: 800, originalHeight: 1600, width: 512, height: 1024 }),
   });
   const quote = '[Image: original 512x1024, displayed at 400x8. Multiply coordinates by 1.28 to map to original image.]';
   await editor.handleInput('\x16');

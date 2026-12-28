@@ -13,9 +13,12 @@ export function imagePaths(text: string, cwd: string, explicit = false, windows 
       try { path = fileURLToPath(path, { windows }); } catch { return; }
     }
     if (!/\.(?:png|jpe?g|gif|webp)$/i.test(path) || /\p{Cc}|^[\\/]{2}/u.test(path)) return;
-    if (windows ? /^[a-z]:[\\/]/i.test(path) : posix.isAbsolute(path)) paths.push(path);
-    else if (explicit && !path.includes(":")) paths.push((windows ? win32 : posix).resolve(cwd, path));
-    else return;
+    if (!(windows ? /^[a-z]:[\\/]/i.test(path) : posix.isAbsolute(path))) {
+      if (!explicit || path.includes(":")) return;
+      path = (windows ? win32 : posix).resolve(cwd, path);
+      if (/\p{Cc}|^[\\/]{2}/u.test(path)) return;
+    }
+    paths.push(path);
   }
   return paths.length ? paths : undefined;
 }
