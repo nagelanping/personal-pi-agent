@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { CustomEditor, resizeImage, type ExtensionAPI, type ExtensionContext, type InputEvent, type InputEventResult } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, formatDimensionNote, resizeImage, type ExtensionAPI, type ExtensionContext, type InputEvent, type InputEventResult } from "@earendil-works/pi-coding-agent";
 import { getImageDimensions, truncateToWidth } from "@earendil-works/pi-tui";
 import {
   detectImageMimeType, ImagePreviewMessage, PasteBuffer, readClipboardImage,
@@ -34,7 +34,7 @@ function load(path: string): LoadedImage {
 export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resize = resizeImage) {
   let editor: ImageEditor | undefined;
   let factory: ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
-  const drafts = new Map<string, ImageAttachment & { submitted?: boolean }>();
+  const drafts = new Map<string, ImageAttachment & { submitted?: boolean; resizedIndex?: number }>();
   const previews = new Map<string, ImageAttachment[]>();
   let generation = 0;
   let processing = Promise.resolve();
@@ -132,6 +132,12 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     }
 
     override handleInput(data: string) {
+      // PasteBuffer drops leading keystrokes when both delimiters arrive at once.
+      const start = this.paste.isPending() ? -1 : data.indexOf(PasteBuffer.PASTE_START);
+      if (start > 0) {
+        this.handleInput(data.slice(0, start));
+        data = data.slice(start);
+      }
       const parsed = this.paste.feed(data);
       if (parsed) {
         const paths = !isCommand(this.getExpandedText()) && imagePaths(parsed.content, this.cwd);
@@ -251,6 +257,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
         if (original && (result.wasResized || result.data !== source.data || result.mimeType !== source.mimeType)) {
           return stop("当前模型下 Pi 会修改原图，请按 F7 切换小图。");
         }
+        source.resizedIndex = result.wasResized ? images.length : undefined;
         images.push({ type: "image", mimeType: result.mimeType, data: result.data });
       }
     } catch { return stop("图片处理失败。"); }
@@ -269,12 +276,34 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     }
     const tokens = message.content.filter(p => p.type === "text").flatMap(p => [...p.text.matchAll(marker)]);
     if (!tokens.length) return;
-    for (const [, , id] of tokens) drafts.delete(id);
     const images = message.content.filter(p => p.type === "image");
+    // Pi normalizes queued images on delivery. Keep the editable queue free of
+    // generated notes, especially when the user dequeues and switches to original.
+    const ids = [...new Set(tokens.map(m => m[2]))];
+    const notes: string[] = [];
+    ids.forEach((id, index) => {
+      const source = drafts.get(id);
+      drafts.delete(id);
+      // Pi can resize again or omit an image. Only map known slots to final pixels.
+      const slot = images.length - ids.length + index;
+      if (!source?.dimensions || source.resizedIndex !== slot) return;
+      const image = images[slot];
+      const size = getImageDimensions(image.data, image.mimeType);
+      if (!size?.widthPx || !size.heightPx) return;
+      const note = formatDimensionNote({
+        ...image, wasResized: true, width: size.widthPx, height: size.heightPx,
+        originalWidth: source.dimensions.widthPx, originalHeight: source.dimensions.heightPx,
+      });
+      notes.push(`Image ${slot + 1}: ${note}`);
+    });
+    const [first, ...rest] = message.content;
+    const replacement = notes.length && first?.type === "text" ? {
+      message: { ...message, content: [{ ...first, text: `${first.text}\n\n${notes.join("\n")}` }, ...rest] },
+    } : undefined;
     let count = images.length;
-    if (!count || count > 64) return;
+    if (!count || count > 64) return replacement;
     let total = images.reduce((sum, image) => sum + image.data.length, 0);
-    if (total > cacheLimit) return;
+    if (total > cacheLimit) return replacement;
     for (const [key, batch] of [...previews].reverse()) {
       total += batch.reduce((sum, image) => sum + image.data.length, 0);
       count += batch.length;
@@ -286,6 +315,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       originalPath: "", optimized: false, createdAt: Date.now(),
     })));
     pi.appendEntry(previewKey, key);
+    return replacement;
   });
   pi.registerEntryRenderer<string>(previewKey, (entry, { expanded }, theme) => {
     const images = entry.data && previews.get(entry.data);

@@ -131,7 +131,10 @@ test('real Pi resize: compaction queue, dequeue and retry, refused original with
   assert.equal(queued.action, 'transform');
   editor.setText(`${queued.text}\n\n${editor.getText()}`);
   await key('f7');
-  assert.deepEqual((await send()).images, [block(1230), block(1230)]);
+  const original = await send();
+  assert.deepEqual(original.images, [block(1230), block(1230)]);
+  const message = { role: 'user', content: [{ type: 'text', text: original.text }, ...original.images] };
+  assert.equal(handlers.message_end({ message }, ctx), undefined, 'F7 must clear scale hints on a dequeued draft');
   editor.handleInput('\x16');
   await key('f7');
   ctx.model.inputLimits = { images: { resize: { maxWidth: 800 } } };
@@ -142,6 +145,32 @@ test('real Pi resize: compaction queue, dequeue and retry, refused original with
   const result = await send({ streamingBehavior: 'steer' });
   const [image] = result.images;
   assert.equal(getImageDimensions(image.data, image.mimeType).widthPx, 1024);
+  const delivered = { role: 'user', content: [{ type: 'text', text: result.text }, block(800)] };
+  const final = handlers.message_end({ message: delivered }, ctx);
+  assert.match(final.message.content[0].text, /Image 1:.*original 1230x8, displayed at 800x/);
+});
+
+test('only the finalized message explains the scale of each resized screenshot', async () => {
+  const { editor, handlers, ctx, send } = setup();
+  editor.handleInput('\x16');
+  const tag = editor.getText();
+  const queued = await send({ streamingBehavior: 'steer', images: [block(6)] });
+  assert.equal(queued.text, tag, 'dequeue must restore the editable draft without generated hints');
+  const message = { role: 'user', content: [{ type: 'text', text: queued.text }, ...queued.images] };
+  const result = handlers.message_end({ message }, ctx);
+  assert.match(result.message.content[0].text, /Image 2:.*original 1230x8, displayed at 1024x/);
+  assert.deepEqual(result.message.content.slice(1), queued.images);
+  assert.equal(handlers.message_end({ message }, ctx), undefined);
+});
+
+test('coalesced terminal input keeps the prefix before a paste and respects command mode', () => {
+  const { editor } = setup();
+  editor.handleInput('a\x1b[200~text\x1b[201~b');
+  assert.equal(editor.getText(), 'atextb');
+  editor.setText('');
+  editor.handleInput('!\x1b[200~/tmp/');
+  editor.handleInput('file.png\x1b[201~');
+  assert.equal(editor.getText(), '!/tmp/file.png');
 });
 
 test('non-interactive input, prose, expired drafts and plain text models', async () => {
