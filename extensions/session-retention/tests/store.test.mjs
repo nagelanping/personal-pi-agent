@@ -55,6 +55,23 @@ test('global mtime order includes tasks, protects live families and recent files
   assert.ok(existsSync(recent));
 });
 
+test('resuming through a directory alias protects the real family from other cleaners', t => {
+  const { home, root, add, project } = fixture(t);
+  const parent = add('parent', 60);
+  const child = add('child', 30, join(parent.slice(0, -6), 'tasks'));
+  const alias = join(home, 'alias');
+  symlinkSync(project, alias, 'junction');
+  const cleaner = protect(root, add('cleaner', 0));
+  for (const file of [parent, child]) {
+    const lease = protect(root, join(alias, file.slice(project.length)));
+    assert.equal(lease.main, false);
+    assert.equal(checkStorage(root, 1, cleaner).removed, 0);
+    lease.release();
+  }
+  assert.equal(checkStorage(root, 1, cleaner).removed, 2);
+  cleaner.release();
+});
+
 test('foreign JSONL, invalid headers and links never force eviction of a valid transcript', t => {
   const { root, project, add, home } = fixture(t);
   const valid = add('ok', 9);

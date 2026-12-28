@@ -16,12 +16,19 @@ const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 // A resumed session may have a very old mtime. Protect its whole family across
 // Pi processes without touching the JSONL or keeping file descriptors open.
 export function protect(root: string, file: string) {
-  const parts = relative(root, resolve(file)).split(sep);
-  if (!project.test(parts[0]) || !file.endsWith(".jsonl")) return;
-  const main = parts.length === 2;
-  if (!main && !(parts.length === 4 && parts[2] === "tasks")) return;
-  const stem = main ? basename(file, ".jsonl") : parts[1];
+  // Pi preserves --session aliases. Match an existing transcript to the
+  // physical path seen by inventory; new sessions may not be on disk yet.
+  const logical = relative(root, file);
+  const physical = stat(root)?.isDirectory() && stat(file)
+    ? relative(realpathSync(root), realpathSync(file))
+    : logical;
+  const parts = physical.split(sep);
+  if (!project.test(parts[0]) || !physical.endsWith(".jsonl")) return;
+  if (parts.length !== 2 && !(parts.length === 4 && parts[2] === "tasks")) return;
+  const stem = parts.length === 2 ? basename(physical, ".jsonl") : parts[1];
   if (!session.test(stem)) return;
+  // Aliases receive protection, not additional authority to trigger cleanup.
+  const main = parts.length === 2 && logical === physical;
   if (!stat(root)) mkdirSync(root, { recursive: true, mode: 0o700 });
   if (!stat(root)?.isDirectory()) return;
   // A reload reuses this marker without an unprotected shutdown/start gap.
