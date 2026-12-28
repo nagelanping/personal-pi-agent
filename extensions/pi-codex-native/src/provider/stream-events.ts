@@ -212,10 +212,22 @@ export async function* mapCodexEvents(
 	output?: AssistantMessage,
 	observe?: (event: StreamEventShape) => Promise<void>,
 ): AsyncIterable<StreamEventShape> {
+	const completedCalls = new Set<string>();
 	for await (const event of events) {
 		if (observe) await observe(event);
 		const type = typeof event.type === "string" ? event.type : undefined;
 		if (!type) continue;
+
+		if (
+			type === "response.output_item.done" &&
+			(event.item?.type === "function_call" || event.item?.type === "custom_tool_call")
+		) {
+			// Pi executes every toolCall block; a repeated ID cannot be paired with two results on replay.
+			const id = event.item["call_id"];
+			if (typeof id !== "string" || !id) throw new CodexProtocolError("Missing tool call ID");
+			if (completedCalls.has(id)) throw new CodexProtocolError("Duplicate tool call ID in Codex response");
+			completedCalls.add(id);
+		}
 
 		if (type === "error") {
 			const { code, message } = extractCodexEventError(event);

@@ -601,3 +601,60 @@ test("SSE DONE without completion retries even when the connection stays open", 
     assert.equal(requests, 2);
   } finally { clearTimeout(timer); }
 });
+
+test("SSE header failures and interrupted streams share Pi's retry budget", async () => {
+  for (const failure of [() => { throw new Error("offline"); }, () => new Response("busy", { status: 503 })]) {
+    for (const maxRetries of [0, 1]) {
+      let sends = 0;
+      const result = await run({ maxRetries, fetch: async () => {
+        if (++sends === 1) return failure();
+        return sends === 2 ? new Response("") : toResponse(completed);
+      } }).result();
+      assert.equal(sends, maxRetries + 1);
+      assert.equal(result.stopReason, "error");
+    }
+  }
+});
+
+test("SSE does not resend permanent 4xx failures", async () => {
+  for (const status of [403, 404, 413, 422]) {
+    let sends = 0;
+    const result = await run({ maxRetries: 1, fetch: async () => {
+      sends++;
+      return new Response("rejected", { status });
+    } }).result();
+    assert.equal(sends, 1);
+    assert.match(result.errorMessage, /rejected/);
+  }
+});
+
+test("WebSocket replay keeps updates before pending tool outputs and rejects changed calls", () => {
+  const call = { type: "function_call", call_id: "a", name: "read", arguments: '{"path": "a"}' };
+  const replay = { ...call, id: "fc_a", arguments: '{"path":"a"}' };
+  const notice = { role: "developer", content: "new context" };
+  const output = { type: "function_call_output", call_id: "a", output: "ok" };
+  const cached = { lastRequestBody: { input: [] }, lastResponseItems: [call], lastResponseId: "prev" };
+  assert.deepEqual(buildCachedWebSocketRequestBody(cached, { input: [replay, notice, output] }), {
+    decision: "delta", body: { previous_response_id: "prev", input: [notice, output] },
+  });
+  for (const input of [[notice, replay, output], [{ ...replay, arguments: '{}' }, output]]) {
+    assert.deepEqual(buildCachedWebSocketRequestBody(cached, { input }), {
+      decision: "input_prefix_mismatch", body: { input },
+    });
+  }
+});
+
+test("a repeated tool call ID never produces an executable batch or a resend", async () => {
+  for (const type of ["function_call", "custom_tool_call"]) {
+    const item = { type, id: "item", call_id: "a", name: "write", arguments: "{}", input: "fixture" };
+    const done = { type: "response.output_item.done", output_index: 0, item };
+    let sends = 0;
+    const result = await run({ maxRetries: 1, fetch: async () => {
+      sends++;
+      return toResponse(done, { ...done, output_index: 1 }, completed);
+    } }).result();
+    assert.equal(result.stopReason, "error");
+    assert.match(result.errorMessage, /duplicate tool call/i);
+    assert.equal(sends, 1);
+  }
+});

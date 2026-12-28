@@ -17,12 +17,10 @@ import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	DEFAULT_STREAM_MAX_RETRIES,
 	INITIAL_STREAM_RETRY_DELAY_MS,
-	MAX_SSE_REQUEST_RETRIES,
 	MAX_STREAM_MAX_RETRIES,
 } from "./constants.ts";
 import {
 	createErrorMessage,
-	isRetryableRequestStatus,
 	isRetryableStreamStatus,
 	NonRetryableProviderError,
 	parseErrorResponse,
@@ -202,75 +200,52 @@ async function openCodexSSE<TApi extends Api>(
 	turnState: CodexTurnState | undefined,
 	idleTimeoutMs: number | undefined,
 ): Promise<Response> {
-	let lastError: Error | undefined;
+	// The stream loop owns the retry budget, including failures before headers arrive.
 	const requestFetch = options?.fetch ?? globalThis.fetch;
-	for (let attempt = 0; attempt <= MAX_SSE_REQUEST_RETRIES; attempt++) {
-		if (options?.signal?.aborted) throw new Error("Request was aborted");
-		let response: Response;
-		try {
-			const headerTimeout = createSSEHeaderTimeout(DEFAULT_SSE_HEADER_TIMEOUT_MS);
-			// Only the header deadline ends here; caller cancellation must still reach the body.
-			const signal = options?.signal ? AbortSignal.any([options.signal, headerTimeout.signal]) : headerTimeout.signal;
-			try {
-				response = await requestFetch(resolveCodexUrl(model.baseUrl), {
-					method: "POST",
-					headers: withCodexTurnStateHeader(baseHeaders, turnState),
-					body: toRequestBody(body),
-					signal,
-				});
-			} catch (error) {
-				const timeoutError = headerTimeout.error();
-				throw timeoutError && !options?.signal?.aborted ? timeoutError : error;
-			} finally {
-				headerTimeout.clear();
-			}
-		} catch (error) {
-			if (error instanceof Error && (error.name === "AbortError" || error.message === "Request was aborted")) {
-				throw new Error("Request was aborted");
-			}
-			lastError = error instanceof Error ? error : new Error(String(error));
-			if (attempt < MAX_SSE_REQUEST_RETRIES) {
-				await sleep(codexStreamRetryDelayMs(attempt + 1), options?.signal);
-				continue;
-			}
-			throw lastError;
-		}
-
-		try {
-			options?.signal?.throwIfAborted();
-			if (options?.onResponse) {
-				await awaitWithAbort(options.signal, () =>
-					options.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model),
-				);
-			}
-			options?.signal?.throwIfAborted();
-		} catch (error) {
-			if (response.body) void response.body.cancel().catch(() => {});
-			if (options?.signal?.aborted) throw error;
-			throw new CodexProtocolError(`Codex provider response callback failed: ${error}`, { cause: error });
-		}
-		if (response.ok) {
-			turnState?.capture(response.headers.get(CODEX_TURN_STATE_HEADER));
-			return response;
-		}
-
-		const info = await parseErrorResponse(response, options?.signal, idleTimeoutMs).catch((error: unknown) => {
-			if (options?.signal?.aborted || isRetryableStreamStatus(response.status)) throw error;
-			throw new NonRetryableProviderError(error instanceof Error ? error.message : String(error), { cause: error });
+	options?.signal?.throwIfAborted();
+	let response: Response;
+	const headerTimeout = createSSEHeaderTimeout(DEFAULT_SSE_HEADER_TIMEOUT_MS);
+	// Only the header deadline ends here; caller cancellation must still reach the body.
+	const signal = options?.signal ? AbortSignal.any([options.signal, headerTimeout.signal]) : headerTimeout.signal;
+	try {
+		response = await requestFetch(resolveCodexUrl(model.baseUrl), {
+			method: "POST",
+			headers: withCodexTurnStateHeader(baseHeaders, turnState),
+			body: toRequestBody(body),
+			signal,
 		});
-		const message = info.friendlyMessage || info.message;
-		if (info.code === "server_is_overloaded" || info.code === "slow_down") {
-			throw createCodexHttpError(message, info.code, response.status);
-		}
-		const requestRetryable = isRetryableRequestStatus(response.status);
-		if (requestRetryable && attempt < MAX_SSE_REQUEST_RETRIES) {
-			await sleep(codexStreamRetryDelayMs(attempt + 1), options?.signal);
-			continue;
-		}
-		if (info.code) throw createCodexHttpError(message, info.code, response.status);
-		throw isRetryableStreamStatus(response.status) ? new Error(message) : new NonRetryableProviderError(message);
+	} catch (error) {
+		const timeoutError = headerTimeout.error();
+		throw timeoutError && !options?.signal?.aborted ? timeoutError : error;
+	} finally {
+		headerTimeout.clear();
 	}
-	throw lastError ?? new Error("Failed after retries");
+
+	try {
+		options?.signal?.throwIfAborted();
+		if (options?.onResponse) {
+			await awaitWithAbort(options.signal, () =>
+				options.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model),
+			);
+		}
+		options?.signal?.throwIfAborted();
+	} catch (error) {
+		if (response.body) void response.body.cancel().catch(() => {});
+		if (options?.signal?.aborted) throw error;
+		throw new CodexProtocolError(`Codex provider response callback failed: ${error}`, { cause: error });
+	}
+	if (response.ok) {
+		turnState?.capture(response.headers.get(CODEX_TURN_STATE_HEADER));
+		return response;
+	}
+
+	const info = await parseErrorResponse(response, options?.signal, idleTimeoutMs).catch((error: unknown) => {
+		if (options?.signal?.aborted || isRetryableStreamStatus(response.status)) throw error;
+		throw new NonRetryableProviderError(error instanceof Error ? error.message : String(error), { cause: error });
+	});
+	const message = info.friendlyMessage || info.message;
+	if (info.code) throw createCodexHttpError(message, info.code, response.status);
+	throw isRetryableStreamStatus(response.status) ? new Error(message) : new NonRetryableProviderError(message);
 }
 
 export function createCodexTransportStream<TApi extends Api>(

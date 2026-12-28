@@ -58,46 +58,28 @@ function requestBodiesMatchExceptInput(a: ResponsesBody, b: ResponsesBody): bool
 	);
 }
 
-function getFunctionCallId(item: unknown): string | undefined {
-	return item &&
-		typeof item === "object" &&
-		((item as { type?: unknown }).type === "function_call" ||
-			(item as { type?: unknown }).type === "custom_tool_call") &&
-		typeof (item as { call_id?: unknown }).call_id === "string"
-		? (item as { call_id: string }).call_id
-		: undefined;
-}
-
-function getFunctionCallOutputId(item: unknown): string | undefined {
-	return item &&
-		typeof item === "object" &&
-		((item as { type?: unknown }).type === "function_call_output" ||
-			(item as { type?: unknown }).type === "custom_tool_call_output") &&
-		typeof (item as { call_id?: unknown }).call_id === "string"
-		? (item as { call_id: string }).call_id
-		: undefined;
-}
-
-function getPendingToolOutputDelta(
-	body: ResponsesBody,
-	continuation: CachedWebSocketContinuationState,
-): unknown[] | undefined {
-	const pendingCallIds = continuation.lastResponseItems
-		.map(getFunctionCallId)
-		.filter((id): id is string => id !== undefined);
-	if (pendingCallIds.length === 0) return undefined;
-
-	const pending = new Set(pendingCallIds);
-	const currentInput = body.input ?? [];
-	let firstOutputIndex: number | undefined;
-	for (const [index, item] of currentInput.entries()) {
-		const callId = getFunctionCallOutputId(item);
-		if (!callId || !pending.has(callId)) continue;
-		firstOutputIndex ??= index;
-		pending.delete(callId);
+// Pi reserializes function arguments and may regenerate item IDs. The call ID,
+// tool and input must still match before we reuse the server's copy.
+function replayValue(item: unknown): unknown {
+	if (!item || typeof item !== "object" || !("type" in item)) return item;
+	if (item.type !== "function_call" && item.type !== "custom_tool_call") return item;
+	const { id: _id, ...call } = item as Record<string, unknown>;
+	if (item.type === "function_call" && typeof call["arguments"] === "string") {
+		try {
+			call["arguments"] = JSON.stringify(JSON.parse(call["arguments"]));
+		} catch {
+			// Compare malformed input verbatim.
+		}
 	}
+	return call;
+}
 
-	return pending.size === 0 && firstOutputIndex !== undefined ? currentInput.slice(firstOutputIndex) : undefined;
+function toolId(item: unknown, output: boolean): string | undefined {
+	if (!item || typeof item !== "object" || !("type" in item) || !("call_id" in item)) return;
+	const expected = output
+		? item.type === "function_call_output" || item.type === "custom_tool_call_output"
+		: item.type === "function_call" || item.type === "custom_tool_call";
+	return expected && typeof item.call_id === "string" ? item.call_id : undefined;
 }
 
 function getCachedWebSocketInputDelta(
@@ -119,15 +101,25 @@ function getCachedWebSocketInputDelta(
 	if (!responseInputsEqual(currentInput.slice(0, history.length), history)) {
 		return { decision: "input_prefix_mismatch" };
 	}
-	if (!responseInputsEqual(currentInput.slice(history.length, baselineLength), continuation.lastResponseItems)) {
-		const pendingToolOutputDelta = getPendingToolOutputDelta(body, continuation);
-		if (pendingToolOutputDelta) {
-			return { delta: pendingToolOutputDelta, decision: "delta" };
+	const replay = currentInput.slice(history.length, baselineLength);
+	// Keep the entire suffix, including system/tool updates before the first output.
+	const delta = currentInput.slice(baselineLength);
+	if (!responseInputsEqual(replay, continuation.lastResponseItems)) {
+		const pending = new Set<string>();
+		for (const item of continuation.lastResponseItems) {
+			const id = toolId(item, false);
+			if (id) pending.add(id);
 		}
-		return { decision: "input_prefix_mismatch" };
+		if (!pending.size) return { decision: "input_prefix_mismatch" };
+		for (const item of delta) {
+			const id = toolId(item, true);
+			if (id) pending.delete(id);
+		}
+		if (pending.size || !responseInputsEqual(replay.map(replayValue), continuation.lastResponseItems.map(replayValue))) {
+			return { decision: "input_prefix_mismatch" };
+		}
 	}
-
-	return { delta: currentInput.slice(baselineLength), decision: "delta" };
+	return { delta, decision: "delta" };
 }
 
 export function buildCachedWebSocketRequestBody(
