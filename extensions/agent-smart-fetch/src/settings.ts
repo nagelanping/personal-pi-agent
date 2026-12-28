@@ -45,13 +45,13 @@ function readBoolean(
   return undefined;
 }
 
-function readPositiveNumber(
+function readPositiveInteger(
   source: Record<string, unknown>,
   keys: string[],
 ): number | undefined {
   for (const key of keys) {
     const value = source[key];
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
       return value;
     }
   }
@@ -114,11 +114,11 @@ function normalizePiSmartFetchSettings(input: unknown): PiSmartFetchSettings {
       "smartFetchVerboseByDefault",
       "webFetchVerboseByDefault",
     ]),
-    smartFetchDefaultMaxChars: readPositiveNumber(source, [
+    smartFetchDefaultMaxChars: readPositiveInteger(source, [
       "smartFetchDefaultMaxChars",
       "webFetchDefaultMaxChars",
     ]),
-    smartFetchDefaultTimeoutMs: readPositiveNumber(source, [
+    smartFetchDefaultTimeoutMs: readPositiveInteger(source, [
       "smartFetchDefaultTimeoutMs",
     ]),
     smartFetchDefaultBrowser: readNonEmptyString(source, [
@@ -131,7 +131,7 @@ function normalizePiSmartFetchSettings(input: unknown): PiSmartFetchSettings {
     smartFetchDefaultIncludeReplies: readIncludeReplies(source, [
       "smartFetchDefaultIncludeReplies",
     ]),
-    smartFetchDefaultBatchConcurrency: readPositiveNumber(source, [
+    smartFetchDefaultBatchConcurrency: readPositiveInteger(source, [
       "smartFetchDefaultBatchConcurrency",
       "webFetchDefaultBatchConcurrency",
     ]),

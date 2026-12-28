@@ -1227,6 +1227,18 @@ export function createDefuddleFetch(dependencies?: FetchDependencies) {
     });
     if (signal?.aborted) return cancelled();
 
+    for (const [name, value] of Object.entries({ maxChars, timeoutMs })) {
+      if (!Number.isSafeInteger(value) || value < 1) {
+        return {
+          error: `${name} must be a positive safe integer.`,
+          code: "invalid_option",
+          phase: "validation",
+          retryable: false,
+          url: opts.url,
+        };
+      }
+    }
+
     let parsed: URL;
     try {
       parsed = new URL(opts.url);

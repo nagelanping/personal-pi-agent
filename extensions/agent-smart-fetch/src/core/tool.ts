@@ -72,12 +72,14 @@ export function createBaseFetchToolParameterProperties(
       }),
     ),
     maxChars: Type.Optional(
-      Type.Number({
-        description: `Character limit for the response body. Uses smartFetchDefaultMaxChars or ${defaults.maxChars}.`,
+      Type.Integer({
+        minimum: 1,
+        description: `Output character limit per page, not a download limit. Uses smartFetchDefaultMaxChars or ${defaults.maxChars}.`,
       }),
     ),
     timeoutMs: Type.Optional(
-      Type.Number({
+      Type.Integer({
+        minimum: 1,
         description: `Request timeout in milliseconds. Uses smartFetchDefaultTimeoutMs or ${defaults.timeoutMs}.`,
       }),
     ),

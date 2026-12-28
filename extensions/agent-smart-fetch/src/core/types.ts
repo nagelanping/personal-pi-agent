@@ -56,6 +56,7 @@ export interface FileFetchResult extends BaseFetchResult {
 export type FetchResult = ContentFetchResult | FileFetchResult;
 
 export type FetchErrorCode =
+  | "invalid_option"
   | "invalid_url"
   | "unsupported_protocol"
   | "http_error"

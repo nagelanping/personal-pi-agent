@@ -178,6 +178,31 @@ test("transient retries capped; HTTP, transport, parser and native errors stay p
   assert.equal(calls.length, 15);
 });
 
+test("long Retry-After stops automatic replay and releases the response", async () => {
+  let cancelled = false;
+  reply = () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+    status: 429, headers: { "retry-after": "60" },
+  });
+  const result = await run(api.search, { query: "q" });
+  assert.equal(result.isError, true);
+  assert.match(text(result), /429.*60s/);
+  assert.equal(calls.length, 1);
+  assert.equal(cancelled, true);
+});
+
+test("local timeouts before or after headers never replay a potentially billed POST", async (t) => {
+  let deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  reply = () => { deadline.abort(); throw Error(key); };
+  const search = await run(api.search, { query: "q" });
+  assert.match(text(search), /timed out.*Billing status unknown/);
+  deadline = new AbortController();
+  reply = () => ({ status: 200, json: async () => { deadline.abort(); throw Error(key); } });
+  const page = await run(api.fetch, { url });
+  assert.match(text(page), /timed out.*Billing status unknown/);
+  assert.equal(calls.length, 2);
+});
+
 test("search rejects invalid sources and strips terminal controls before previewing links", async () => {
   for (const source of ["", "file:///invalid", "https://user:password@a.org"]) {
     reply = () => Response.json({ results: [{ title: "source", url: source }] });

@@ -96,10 +96,10 @@ export function validateFetchUrl(url: string): void {
 function retryDelay(response: Response, attempt: number): number {
   const value = response.headers.get("retry-after");
   const seconds = value === null ? NaN : Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 5000);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
   if (value) {
     const date = Date.parse(value);
-    if (Number.isFinite(date)) return Math.min(Math.max(date - Date.now(), 0), 5000);
+    if (Number.isFinite(date)) return Math.max(date - Date.now(), 0);
   }
   return 500 * 2 ** attempt;
 }
@@ -127,25 +127,29 @@ async function postJson<T>(
         body: JSON.stringify(body),
         signal: requestSignal,
       });
+      if (response.status === 200) {
+        const data = await response.json();
+        requestSignal.throwIfAborted();
+        if (data?.error) throw new ToolError(`DeepSeek ${path} API returned an error.`);
+        return data as T;
+      }
+      await response.body?.cancel();
     } catch (error) {
-      if (!signal?.aborted && timeout.aborted && attempt < MAX_ATTEMPTS - 1) {
-        await delay(500 * 2 ** attempt, undefined, { signal });
-        continue;
+      // A local timeout does not tell us whether this POST was already billed.
+      if (!signal?.aborted && timeout.aborted) {
+        throw new ToolError(`DeepSeek ${path} timed out after ${REQUEST_TIMEOUT_MS / 1000}s. Billing status unknown; not retried.`);
       }
       throw error;
     }
-    if (response.status === 200) {
-      const data = await response.json();
-      requestSignal.throwIfAborted();
-      if (data?.error) throw new ToolError(`DeepSeek ${path} API returned an error.`);
-      return data as T;
-    }
-    await response.body?.cancel();
     if (
       (response.status === 408 || response.status === 429 || response.status >= 500) &&
       attempt < MAX_ATTEMPTS - 1
     ) {
-      await delay(retryDelay(response, attempt), undefined, { signal });
+      const wait = retryDelay(response, attempt);
+      if (wait > 5000) {
+        throw new ToolError(`DeepSeek ${path} API HTTP ${response.status}. Retry after ${Math.ceil(wait / 1000)}s.`);
+      }
+      await delay(wait, undefined, { signal });
       continue;
     }
     throw new ToolError(`DeepSeek ${path} API HTTP ${response.status}`);

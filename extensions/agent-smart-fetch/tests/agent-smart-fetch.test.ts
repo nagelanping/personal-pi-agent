@@ -231,13 +231,22 @@ test("Pi loadExtensions & discoverAndLoadExtensions load agent-smart-fetch clean
 
     const failedBatch = await smartBatch.execute(
       "call-2",
-      { requests: [{ url: "not a URL" }] },
+      { requests: [{ url: "not a URL", headers: { Authorization: "mock-header" }, proxy: "http://mock-proxy" }] },
       undefined,
       undefined,
       { cwd: temp },
     );
     assert.equal(failedBatch.isError, true);
     assert.match(failedBatch.content[0]?.text ?? "", /> Failed: 1/);
+    assert.doesNotMatch(JSON.stringify(failedBatch), /mock-header|mock-proxy/);
+    assert.match(smartBatch.renderResult(failedBatch, { expanded: true }, stubTheme)
+      .render(100).join("\n"), /not a URL/);
+    for (const schema of [smartFetch.parameters, smartBatch.parameters.properties.requests.items]) {
+      for (const name of ["maxChars", "timeoutMs"]) {
+        assert.equal(schema.properties[name].type, "integer");
+        assert.equal(schema.properties[name].minimum, 1);
+      }
+    }
   } finally {
     if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousDir;
@@ -329,6 +338,21 @@ test("runtime dependencies resolve exclusively from extensions/agent-smart-fetch
   assert.equal(typeof runtimeDeps.fetch, "function");
   assert.equal(typeof runtimeDeps.defuddle, "function");
   assert.ok(runtimeDeps.getProfiles().some((p) => p.startsWith("chrome_")));
+});
+
+test("invalid output limits and timeouts fail before dispatch", async () => {
+  const core = await loadCore();
+  const calls: string[] = [];
+  const fetch = await offlineHtml(core, "<p>example</p>", calls);
+  for (const name of ["maxChars", "timeoutMs"]) {
+    for (const value of [-1, 0, 1.5, Infinity]) {
+      const result = await fetch({ url: "https://example.org/", [name]: value });
+      if (!core.isError(result)) assert.fail("expected validation failure");
+      assert.equal(result.phase, "validation");
+      assert.match(result.error, new RegExp(name));
+    }
+  }
+  assert.deepEqual(calls, []);
 });
 
 test("offline article formats and mixed batch output", async (t) => {
@@ -483,6 +507,9 @@ test("BOM settings honor project overrides, legacy keys and home paths", async (
   assert.equal(settings.verboseByDefault, true);
   assert.equal(settings.os, "linux");
   assert.equal(settings.maxChars, 12000);
+  assert.equal(resolvePiSmartFetchSettings(
+    { smartFetchDefaultMaxChars: 40000 }, { smartFetchDefaultMaxChars: 0.5 },
+  ).maxChars, 40000);
   assert.equal(
     resolvePiSmartFetchSettings(
       { smartFetchTempDir: "~/smart-fetch-downloads" },

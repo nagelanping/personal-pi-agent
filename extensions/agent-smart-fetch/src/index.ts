@@ -8,7 +8,6 @@ import { Type } from "@sinclair/typebox";
 import type {
   BatchFetchItemProgress,
   BatchFetchProgressSnapshot,
-  BatchFetchResult,
   FetchResult,
   OutputFormat,
 } from "./core/index";
@@ -69,7 +68,6 @@ type WebFetchRenderDetails = {
 type BatchRenderDetails = {
   verbose?: boolean;
   batchProgress?: BatchFetchProgressSnapshot;
-  batchResult?: BatchFetchResult;
   started?: boolean;
   spinnerTick?: number;
 };
@@ -596,7 +594,7 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
           details: {
             verbose,
             format: latestDetails.format,
-            maxChars: runtimeDefaults.maxChars,
+            maxChars: (params.maxChars as number | undefined) ?? runtimeDefaults.maxChars,
             fetchResult: result,
             started: true,
             status: "done",
@@ -770,8 +768,8 @@ export default function piSmartFetchExtension(pi: ExtensionAPI) {
           details: {
             verbose,
             started: true,
+            // Only progress is rendered. The full batch also holds request headers and proxy credentials.
             batchProgress: finalProgress,
-            batchResult,
             spinnerTick,
           } satisfies BatchRenderDetails,
         };
