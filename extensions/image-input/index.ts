@@ -1,18 +1,21 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { CustomEditor, formatDimensionNote, resizeImage, type ExtensionAPI, type ExtensionContext, type InputEvent, type InputEventResult } from "@earendil-works/pi-coding-agent";
-import { getImageDimensions, truncateToWidth } from "@earendil-works/pi-tui";
-import {
-  detectImageMimeType, ImagePreviewMessage, PasteBuffer, readClipboardImage,
-  type ImageAttachment, type LoadedImage,
-} from "../../npm/node_modules/pi-image-paste/dist/index.js";
+import { Container, getImageDimensions, Image, type ImageDimensions, TruncatedText, truncateToWidth } from "@earendil-works/pi-tui";
+import { imageFromBytes, maxBytes, maxPixels, readClipboard } from "./clipboard.ts";
 import { imagePaths } from "./paths.ts";
 
 const marker = /\[(小图|原图)#([a-f0-9]{12})\]/g;
-const maxBytes = 24 * 1024 * 1024;
+const pasteStart = "\x1b[200~", pasteEnd = "\x1b[201~";
 const cacheLimit = 64 * 1024 * 1024;
 const previewKey = "image-input-preview";
 const small = { maxWidth: 1024, maxHeight: 1024, maxBytes: 1024 * 1024, jpegQuality: 80 };
+type Draft = ImageContent & {
+  dimensions: ImageDimensions;
+  submitted?: boolean;
+  scale?: { slot: number; promptLength: number; originalWidth: number; originalHeight: number; width: number; height: number };
+};
 
 // Pi can consume commands before input hooks run. A Unix path like /tmp/a.png
 // or /a.png is not a slash command.
@@ -20,24 +23,56 @@ function isCommand(text: string) {
   return /^(?:!|\/[\p{L}\p{N}_:-]+(?:\s|$))/u.test(text.trimStart());
 }
 
-function load(path: string): LoadedImage {
+function load(path: string) {
   const stat = statSync(path);
   if (!stat.isFile() || stat.size > maxBytes) throw new Error();
-  const bytes = readFileSync(path);
-  const mimeType = detectImageMimeType(bytes);
-  if (!mimeType || bytes.length > maxBytes) throw new Error();
-  return { data: bytes.toString("base64"), mimeType, originalPath: "文件" };
+  return imageFromBytes(readFileSync(path));
 }
 
-// Keep the original bytes immutable until input. pi-image-paste's path editor
-// also scans prose and asynchronously replaces the bytes with its own resize.
-export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resize = resizeImage) {
+export function register(pi: ExtensionAPI, clipboard = readClipboard, resize = resizeImage) {
   let editor: ImageEditor | undefined;
   let factory: ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
-  const drafts = new Map<string, ImageAttachment & { submitted?: boolean; resizedIndex?: number }>();
-  const previews = new Map<string, ImageAttachment[]>();
+  const drafts = new Map<string, Draft>();
+  const previews = new Map<string, ImageContent[]>();
+  let invertPreviews = false;
   let generation = 0;
   let processing = Promise.resolve();
+
+  // The host rebuilds entries on expansion, but not when /settings changes
+  // image visibility or width. Retain Pi's Image widgets between those changes.
+  function previewImages(title: string, color: (s: string) => string, source: Draft | string, expanded = false) {
+    let view: Container | undefined;
+    let lastLayout: number | "hidden" | "collapsed" | undefined;
+    return {
+      render(width: number) {
+        const sent = typeof source === "string";
+        const images = sent ? previews.get(source) : [source];
+        if (!images || !editor) {
+          view = undefined;
+          return [];
+        }
+        const terminal = pi.getSettings().terminal;
+        const layout = terminal?.showImages === false ? "hidden"
+          : sent && expanded === invertPreviews ? "collapsed"
+          : Math.max(1, Math.floor(terminal?.imageWidthCells ?? 60));
+        if (!view || lastLayout !== layout) {
+          lastLayout = layout;
+          view = new Container();
+          const hint = sent && layout !== "hidden" ? ` · F9 ${layout === "collapsed" ? "展开" : "收起"}` : "";
+          view.addChild(new TruncatedText(color(title + hint)));
+          if (typeof layout === "number") {
+            for (const image of images) {
+              view.addChild(new Image(image.data, image.mimeType, { fallbackColor: color }, {
+                maxWidthCells: layout, maxHeightCells: 16,
+              }));
+            }
+          }
+        }
+        return view.render(width);
+      },
+      invalidate() { view = undefined; },
+    };
+  }
 
   function reserve(text: string, submitted = true) {
     for (const [, , id] of text.matchAll(marker)) {
@@ -47,7 +82,8 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
   }
 
   class ImageEditor extends CustomEditor {
-    private paste = new PasteBuffer();
+    private drop?: string;
+    private pending?: { abort: AbortController; keys: string[] };
     private shown?: string;
     ui!: ExtensionContext["ui"];
     cwd!: string;
@@ -59,22 +95,21 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       super.addToHistory(text);
     }
 
-    private attach(sources: string[] | LoadedImage[], prefix?: string) {
+    private attach(sources: string[] | ImageContent[], prefix?: string) {
       try {
         if (sources.length > 12) throw new Error();
         const text = this.getExpandedText();
         const current = [...text.matchAll(marker)];
         const mode = current[0]?.[1] ?? "小图";
         let total = 0;
-        const batch = sources.map((source, id) => {
+        const batch = sources.map(source => {
           const image = typeof source === "string" ? load(source) : source;
           const dimensions = getImageDimensions(image.data, image.mimeType);
           total += image.data.length;
           if (total > cacheLimit || !dimensions?.widthPx || !dimensions.heightPx ||
-            dimensions.widthPx * dimensions.heightPx > 40_000_000) throw new Error();
+            dimensions.widthPx * dimensions.heightPx > maxPixels) throw new Error();
           const key = randomBytes(6).toString("hex");
-          const placeholder = `[${mode}#${key}]`;
-          return { key, attachment: { ...image, dimensions, id, placeholder, optimized: false, createdAt: Date.now() } };
+          return { key, attachment: { ...image, dimensions } };
         });
         // Reclaim abandoned drafts under pressure, never evict pending input.
         for (const image of drafts.values()) total += image.data.length;
@@ -88,10 +123,11 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
         }
         if (full()) return this.ui.notify("未附图：草稿和待发附件合计最多 64 张、编码后 64 MiB。", "warning");
         for (const { key, attachment } of batch) drafts.set(key, attachment);
-        const tokens = batch.map(item => item.attachment.placeholder).join(" ");
+        const tokens = batch.map(({ key }) => `[${mode}#${key}]`).join(" ");
         if (prefix === undefined) this.insertTextAtCursor(tokens);
         else this.setText(prefix + tokens);
         this.preview();
+        return true;
       } catch {
         this.ui.notify("未附图：请检查文件、格式及大小（单图 ≤24 MiB、4000 万像素，每次 ≤12 张）。", "warning");
       }
@@ -121,58 +157,142 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       const token = image && hit?.[0];
       if (this.shown === token) return;
       this.shown = token;
-      this.ui.setWidget(previewKey, image && token ? (_tui, theme) => new ImagePreviewMessage(
-        [{ ...image, placeholder: token }], { fallbackColor: s => theme.fg("accent", s) },
+      this.ui.setWidget(previewKey, image && token ? (_tui, theme) => previewImages(
+        `${token}  ${image.dimensions.widthPx} × ${image.dimensions.heightPx}`, s => theme.fg("accent", s), image,
       ) : undefined);
     }
 
+    cancelPaste() {
+      this.pending?.abort.abort();
+      this.pending = undefined;
+      this.drop = undefined;
+    }
+
+    get pasting() { return !!this.pending || this.drop !== undefined; }
+
+    togglePreviews() {
+      if (!previews.size) return this.ui.notify("本次会话没有可预览的已发送图片。", "info");
+      if (pi.getSettings().terminal?.showImages === false) return this.ui.notify("请在 /settings 中开启图片显示。", "info");
+      invertPreviews = !invertPreviews;
+      this.tui.requestRender();
+    }
+
     override setText(text: string) {
+      this.cancelPaste();
       super.setText(text);
       this.preview();
     }
 
-    override handleInput(data: string) {
-      // PasteBuffer drops leading keystrokes when both delimiters arrive at once.
-      const start = this.paste.isPending() ? -1 : data.indexOf(PasteBuffer.PASTE_START);
-      if (start > 0) {
-        this.handleInput(data.slice(0, start));
-        data = data.slice(start);
+    override handleMouse(event: Parameters<CustomEditor["handleMouse"]>[0]) {
+      const result = super.handleMouse(event);
+      if (event.type === "click") this.preview();
+      return result;
+    }
+
+    private submitting(data: string) {
+      return this.keys.matches(data, "tui.input.submit") || this.keys.matches(data, "app.message.followUp");
+    }
+
+    private async pasteClipboard() {
+      const abort = new AbortController();
+      const keys: string[] = [];
+      this.pending = { abort, keys };
+      const active = () => editor === this && this.focused && this.ui.getEditorComponent() === factory;
+      const timer = setTimeout(() => abort.abort(), 5000);
+      let attached = false;
+      try {
+        const result = await Promise.race([
+          clipboard(abort.signal),
+          new Promise<never>((_, reject) => abort.signal.addEventListener("abort", () => reject(Error("读取剪贴板超时。")))),
+        ]);
+        if (this.pending?.abort !== abort || !active()) return;
+        if (result === undefined) this.onPasteImage?.();
+        else if (typeof result === "string") {
+          // Clipboard text is data, not a drop or a source of terminal keystrokes.
+          super.handleInput(pasteStart + result.replaceAll("\x1b", "") + pasteEnd);
+        } else if (result) attached = !!this.attach([result]);
+      } catch (error) {
+        if (this.pending?.abort !== abort || !active()) return;
+        this.ui.notify(`未粘贴：${error instanceof Error ? error.message : "读取剪贴板失败。"}`, "warning");
+      } finally {
+        clearTimeout(timer);
+        if (this.pending?.abort === abort) this.pending = undefined;
       }
-      const parsed = this.paste.feed(data);
-      if (parsed) {
-        const paths = !isCommand(this.getExpandedText()) && imagePaths(parsed.content, this.cwd);
+      // Keep key order, but never submit unseen clipboard text or send without the image.
+      for (const key of keys) {
+        if (!active()) break; // A preceding shortcut may have opened a selector.
+        if (!attached && this.submitting(key)) this.ui.notify("未发送：请确认粘贴内容后再提交。", "warning");
+        else this.dispatch(key);
+      }
+      this.preview();
+      this.tui.requestRender();
+    }
+
+    override handleInput(data: string): void | Promise<void> {
+      // Pi normally delivers a whole bracketed paste. Other input sources can
+      // split it or coalesce adjacent keys. Frame it before queuing any input.
+      let reading: Promise<void> | void = undefined;
+      while (this.drop !== undefined || data.includes(pasteStart)) {
+        if (this.drop === undefined) {
+          const start = data.indexOf(pasteStart);
+          if (start > 0) reading = this.dispatch(data.slice(0, start)) || reading;
+          data = data.slice(start);
+          this.drop = "";
+        }
+        this.drop += data;
+        const end = this.drop.indexOf(pasteEnd);
+        if (end < 0) return reading;
+        const frame = this.drop.slice(0, end + pasteEnd.length);
+        data = this.drop.slice(end + pasteEnd.length);
+        this.drop = undefined;
+        this.dispatch(frame);
+      }
+      return data ? this.dispatch(data) || reading : reading;
+    }
+
+    private dispatch(data: string) {
+      if (this.pending) {
+        if (this.keys.matches(data, "app.interrupt") || this.keys.matches(data, "app.clear")) this.cancelPaste();
+        else {
+          this.pending.keys.push(data);
+          return;
+        }
+      }
+      if (data.startsWith(pasteStart)) {
+        const content = data.slice(pasteStart.length, -pasteEnd.length);
+        const paths = !isCommand(this.getExpandedText()) && imagePaths(content, this.cwd);
         if (paths) this.attach(paths);
-        else super.handleInput(PasteBuffer.PASTE_START + parsed.content + PasteBuffer.PASTE_END);
-        if (parsed.remaining) this.handleInput(parsed.remaining);
-      } else if (!this.paste.isPending()) {
-        if (this.keys.matches(data, "tui.input.submit") || this.keys.matches(data, "app.message.followUp")) {
-          const text = this.getExpandedText();
-          if (isCommand(text) && text.match(marker)) {
-            this.ui.notify("命令不接受图片附件。请移除图片标记，或改用普通消息。", "warning");
-            return;
-          }
-        }
-        // At the end of a draft, undo an attachment in one Backspace. Elsewhere
-        // leave cursor placement and all editing operations to Pi.
-        if (this.shown && this.keys.matches(data, "tui.editor.deleteCharBackward")) {
-          const cursor = this.getCursor();
-          const lines = this.getLines();
-          if (cursor.line === lines.length - 1 && cursor.col === lines[cursor.line].length &&
-            lines[cursor.line].endsWith(this.shown)) {
-            this.setText(this.getExpandedText().slice(0, -this.shown.length));
-            return;
-          }
-        }
-        // Let Pi's own onPasteImage handle text/files if no bitmap was found.
-        const clip = this.keys.matches(data, "app.clipboard.pasteImage") && !isCommand(this.getExpandedText()) && clipboard(maxBytes);
-        if (clip && clip.ok) this.attach([{ ...clip.image, originalPath: "剪贴板" }]);
-        else if (clip && clip.reason === "too-large") this.ui.notify("剪贴板图片超过 24 MiB。", "warning");
         else super.handleInput(data);
+        this.preview();
+        return;
       }
+      if (this.submitting(data)) {
+        const text = this.getExpandedText();
+        if (isCommand(text) && text.match(marker)) {
+          this.ui.notify("命令不接受图片附件。请移除图片标记，或改用普通消息。", "warning");
+          return;
+        }
+      }
+      // At the end of a draft, undo an attachment in one Backspace.
+      if (this.shown && this.keys.matches(data, "tui.editor.deleteCharBackward")) {
+        const cursor = this.getCursor();
+        const lines = this.getLines();
+        if (cursor.line === lines.length - 1 && cursor.col === lines[cursor.line].length &&
+          lines[cursor.line].endsWith(this.shown)) {
+          this.setText(this.getExpandedText().slice(0, -this.shown.length));
+          return;
+        }
+      }
+      const paging = this.isShowingAutocomplete() &&
+        (this.keys.matches(data, "tui.select.pageUp") || this.keys.matches(data, "tui.select.pageDown"));
+      if (!paging && this.keys.matches(data, "app.clipboard.pasteImage") && !isCommand(this.getExpandedText())) {
+        if (!this.onExtensionShortcut?.(data)) return this.pasteClipboard();
+      } else super.handleInput(data);
       this.preview();
     }
 
     protected override renderBottomBorder(width: number, hidden: number) {
+      if (this.pending && !hidden) return this.borderColor(truncateToWidth("─ 正在粘贴… " + "─".repeat(width), width, ""));
       const tags = [...this.getText().matchAll(marker)];
       if (!tags.length || hidden) return super.renderBottomBorder(width, hidden);
       const mode = tags.some(m => !drafts.has(m[2])) ? "附件失效" : tags[0][1];
@@ -182,12 +302,19 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
 
   function reset() {
     generation++;
+    editor?.cancelPaste();
     processing = Promise.resolve();
     drafts.clear();
     previews.clear();
+    invertPreviews = false;
     editor?.ui.setWidget(previewKey, undefined);
   }
-  pi.on("session_tree", reset);
+  pi.on("session_tree", ({ oldLeafId, newLeafId }, ctx) => {
+    // /edit refreshes the same branch by navigating to its new revision.
+    const next = newLeafId && ctx.sessionManager.getEntry(newLeafId);
+    if (next && next.type === "context_edit" && next.parentId === oldLeafId) return;
+    reset();
+  });
   pi.on("session_shutdown", (_event, ctx) => {
     reset();
     if (factory && ctx.ui.getEditorComponent() === factory) ctx.ui.setEditorComponent(undefined);
@@ -208,6 +335,7 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
   for (const [key, description, method] of [
     ["f7", "切换本条消息全部附件：小图 / 原图", "toggle"],
     ["f8", "将末行图片路径转为附件", "convert"],
+    ["f9", "展开或收起已发送的图片预览", "togglePreviews"],
   ] as const) pi.registerShortcut(key, { description, handler: async ctx => {
     if (!editor || ctx.ui.getEditorComponent() !== factory) return ctx.ui.notify("图片编辑器未启用。", "warning");
     editor[method]();
@@ -232,13 +360,14 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       if (epoch === generation) {
         reserve(event.text, false);
         ctx.ui.notify(`未发送：${reason}`, "warning");
-        if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
+        if (!editor?.pasting && !ctx.ui.getEditorText()) ctx.ui.setEditorText(event.text);
       }
       return { action: "handled" as const };
     };
     if (isCommand(event.text)) return stop("请在普通消息中附图。");
     const original = tags[0][1] === "原图";
     const model = ctx.model;
+    if (pi.getSettings().images?.blockImages) return stop("Pi 已禁用图片输入，请检查 /settings。");
     if (!model?.input.includes("image")) return stop("请选择支持图片的模型。");
     if (original && (model.api === "pi-virtual" || event.streamingBehavior || !ctx.isIdle())) return stop("原图仅支持空闲时的非路由模型。可按 F7 切换小图。");
     const images = [...(event.images ?? [])];
@@ -257,7 +386,10 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
         if (original && (result.wasResized || result.data !== source.data || result.mimeType !== source.mimeType)) {
           return stop("当前模型下 Pi 会修改原图，请按 F7 切换小图。");
         }
-        source.resizedIndex = result.wasResized ? images.length : undefined;
+        const { originalWidth, originalHeight, width, height } = result;
+        source.scale = result.wasResized ? {
+          slot: images.length, promptLength: event.text.length, originalWidth, originalHeight, width, height,
+        } : undefined;
         images.push({ type: "image", mimeType: result.mimeType, data: result.data });
       }
     } catch { return stop("图片处理失败。"); }
@@ -280,25 +412,34 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
     // Pi normalizes queued images on delivery. Keep the editable queue free of
     // generated notes, especially when the user dequeues and switches to original.
     const ids = [...new Set(tokens.map(m => m[2]))];
+    const [first, ...rest] = message.content;
+    let text = first?.type === "text" ? first.text : "";
     const notes: string[] = [];
     ids.forEach((id, index) => {
-      const source = drafts.get(id);
+      const scale = drafts.get(id)?.scale;
       drafts.delete(id);
       // Pi can resize again or omit an image. Only map known slots to final pixels.
       const slot = images.length - ids.length + index;
-      if (!source?.dimensions || source.resizedIndex !== slot) return;
+      if (!scale || scale.slot !== slot) return;
       const image = images[slot];
       const size = getImageDimensions(image.data, image.mimeType);
       if (!size?.widthPx || !size.heightPx) return;
-      const note = formatDimensionNote({
-        ...image, wasResized: true, width: size.widthPx, height: size.heightPx,
-        originalWidth: source.dimensions.widthPx, originalHeight: source.dimensions.heightPx,
-      });
-      notes.push(`Image ${slot + 1}: ${note}`);
+      const final = { ...image, wasResized: true, width: size.widthPx, height: size.heightPx };
+      // Remove only Pi's intermediate-to-final hint, not quoted text from the user.
+      const at = text.lastIndexOf("\n\n");
+      if (at >= scale.promptLength) {
+        const intermediate = formatDimensionNote({ ...final, originalWidth: scale.width, originalHeight: scale.height });
+        const hints = text.slice(at + 2).split("\n");
+        const line = intermediate ? hints.lastIndexOf(intermediate) : -1;
+        if (line >= 0) {
+          hints.splice(line, 1);
+          text = text.slice(0, at) + (hints.length ? `\n\n${hints.join("\n")}` : "");
+        }
+      }
+      notes.push(`Image ${slot + 1}: ${formatDimensionNote({ ...scale, ...final })}`);
     });
-    const [first, ...rest] = message.content;
     const replacement = notes.length && first?.type === "text" ? {
-      message: { ...message, content: [{ ...first, text: `${first.text}\n\n${notes.join("\n")}` }, ...rest] },
+      message: { ...message, content: [{ ...first, text: `${text}\n\n${notes.join("\n")}` }, ...rest] },
     } : undefined;
     let count = images.length;
     if (!count || count > 64) return replacement;
@@ -310,16 +451,14 @@ export function register(pi: ExtensionAPI, clipboard = readClipboardImage, resiz
       if (total > cacheLimit || count > 64) previews.delete(key);
     }
     const key = randomBytes(8).toString("hex");
-    previews.set(key, images.map(({ data, mimeType }, id) => ({
-      data, mimeType: mimeType as ImageAttachment["mimeType"], id, placeholder: `图片 ${id + 1}`,
-      originalPath: "", optimized: false, createdAt: Date.now(),
-    })));
+    previews.set(key, images);
     pi.appendEntry(previewKey, key);
     return replacement;
   });
   pi.registerEntryRenderer<string>(previewKey, (entry, { expanded }, theme) => {
-    const images = entry.data && previews.get(entry.data);
-    if (images) return new ImagePreviewMessage(images, { fallbackColor: s => theme.fg("muted", s) }, { style: "collapsible", expanded });
+    if (!entry.data) return;
+    const images = previews.get(entry.data);
+    if (images) return previewImages(`图片 × ${images.length}`, s => theme.fg("muted", s), entry.data, expanded);
   });
 }
 
