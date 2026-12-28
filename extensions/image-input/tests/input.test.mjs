@@ -79,6 +79,14 @@ test('whole paths only: quoted Windows drives, URI, shell escapes, reject prose 
   for (const s of ['see /a.png', '/a.png and /b.png', 'foo.png', 'file://remote/a.png', '//server/foo.png', 'https://a/b.png', '/a.txt']) assert.equal(imagePaths(s, ''), undefined);
 });
 
+test('Windows preserves path separators and decodes apostrophes only in PowerShell single quotes', () => {
+  const path = String.raw`C:\新 图\ 1.png`;
+  assert.deepEqual(imagePaths(`"${path}"`, '', false, true), [path]);
+  assert.equal(imagePaths(String.raw`C:\dir\ 1.png`, '', true, true), undefined);
+  assert.deepEqual(imagePaths(String.raw`'C:\O''Neil\新 图.png'`, '', false, true), [String.raw`C:\O'Neil\新 图.png`]);
+  assert.deepEqual(imagePaths(String.raw`"C:\O''Neil\新 图.png"`, '', false, true), [String.raw`C:\O''Neil\新 图.png`]);
+});
+
 test('split bracketed drop, snapshot, mixed sources, order, duplicate, existing blocks, chat preview and expiry', async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'pi-image-input-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));

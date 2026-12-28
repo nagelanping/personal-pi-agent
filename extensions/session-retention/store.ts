@@ -19,8 +19,10 @@ export function protect(root: string, file: string) {
   // Pi preserves --session aliases. Match an existing transcript to the
   // physical path seen by inventory; new sessions may not be on disk yet.
   const logical = relative(root, file);
+  // On Windows only the native resolver restores on-disk casing (e.g. TASKS or .JSONL aliases).
+  const canonical = process.platform === "win32" ? realpathSync.native : realpathSync;
   const physical = stat(root)?.isDirectory() && stat(file)
-    ? relative(realpathSync(root), realpathSync(file))
+    ? relative(canonical(root), canonical(file))
     : logical;
   const parts = physical.split(sep);
   if (!project.test(parts[0]) || !physical.endsWith(".jsonl")) return;

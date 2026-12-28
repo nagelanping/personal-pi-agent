@@ -68,7 +68,8 @@ export async function collectDiff(cwd: string, signal?: AbortSignal): Promise<st
 			if (path.includes("\uFFFD")) throw new Error("Undecodable path");
 			const info = await lstat(resolve(cwd, path));
 			if (!(info.isFile() || info.isSymbolicLink()) || info.size > remaining) throw new Error("Not a small file");
-			const patch = await git([...diffArgs, "--no-index", "--", "/dev/null", path === "-" ? "./-" : path], true);
+			// Read-only diff: avoid CRLF warnings on stderr masking a valid exit-1 patch.
+			const patch = await git(["-c", "core.safecrlf=false", ...diffArgs, "--no-index", "--", "/dev/null", path === "-" ? "./-" : path], true);
 			remaining -= Buffer.byteLength(patch.text);
 			section("", patch);
 		} catch {

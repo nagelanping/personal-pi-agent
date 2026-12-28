@@ -2,15 +2,20 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 // Resolve once before changing cwd so both runtimes use the same Pi install.
 const expand = (value) => value?.trim().replace(/^~(?=[\\/]|$)/, () => homedir());
 const bunRoot = expand(process.env.BUN_INSTALL) || join(homedir(), ".bun");
+const bunHost = join(bunRoot, "install", "global", "node_modules");
+// pnpm's Pi launcher exposes its dependency directories through NODE_PATH.
+const hostDirs = [bunHost, ...(process.env.NODE_PATH?.split(delimiter) ?? [])];
 process.env.PI_TEST_HOST_ROOT = resolve(
-  expand(process.env.PI_TEST_HOST_ROOT) || join(bunRoot, "install", "global", "node_modules"),
+  expand(process.env.PI_TEST_HOST_ROOT) ||
+  hostDirs.find(dir => dir && existsSync(join(dir, "@earendil-works/pi-coding-agent/dist/index.js"))) ||
+  bunHost,
 );
 const nodeTests = [];
 const bunTests = [];

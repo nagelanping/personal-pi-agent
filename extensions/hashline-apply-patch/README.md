@@ -129,4 +129,4 @@ bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/hashline-apply-p
 bun test "$HOME/.pi/agent/extensions/hashline-apply-patch/tests/windows-path.test.ts"
 ```
 
-Linux 已运行行为、真实 Pi 嵌套工具及故障注入测试。故障注入覆盖了 Move 已写入目标但源文件删除失败的情况，不依赖实际的 Windows ACL 或文件共享设置。Windows 测试跳过 POSIX 权限和需额外权限的 symlink 用例，尚未在 Windows 实机运行。
+Linux 已运行行为、真实 Pi 嵌套工具及故障注入测试。故障注入覆盖了 Move 已写入目标但源文件删除失败的情况，不依赖实际的 Windows ACL 或文件共享设置。Windows 测试跳过 POSIX 权限和需额外权限的 symlink 用例。

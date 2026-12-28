@@ -4,19 +4,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+import { isMainThread, Worker, workerData } from 'node:worker_threads';
 import { importPi } from '../../pi-codex-native/tests/pi-host.mjs';
 
 // Keep this loader test out of Bun's mock.module environment. It needs Pi's
 // actual aliases for the native provider and both copies of the hash store.
-test('Codex FREEFORM input reaches hashline and replays with its original call type', async t => {
-  const cwd = await mkdtemp(join(tmpdir(), 'pi-native-patch-'));
-  const env = { PI_CODING_AGENT_DIR: cwd, PI_HASHLINE_DIR: join(cwd, 'store') };
-  for (const [name, value] of Object.entries(env)) {
-    const previous = process.env[name];
-    process.env[name] = value;
-    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
-  }
-  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 3 }));
+
+if (isMainThread) {
+  test('Codex FREEFORM input reaches hashline and replays with its original call type', async t => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pi-native-patch-'));
+    t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 3 }));
+    // Both loader instances cache SQLite handles. Exit the worker before removing them on Windows.
+    const worker = new Worker(new URL(import.meta.url), {
+      workerData: cwd,
+      env: { ...process.env, PI_CODING_AGENT_DIR: cwd, PI_HASHLINE_DIR: join(cwd, 'store') },
+    });
+    const [code] = await once(worker, 'exit');
+    assert.equal(code, 0);
+  });
+} else {
+  const cwd = workerData;
   const { loadExtensions } = await importPi('dist/core/extensions/loader.js');
   const paths = ['../../../npm/node_modules/pi-hashline-edit-pro/index.ts', '../index.ts', '../../pi-codex-native/src/extension.ts'];
   const loaded = await loadExtensions(paths.map(p => fileURLToPath(new URL(p, import.meta.url))), cwd);
@@ -78,4 +86,4 @@ test('Codex FREEFORM input reaches hashline and replays with its original call t
     assert.equal(output.call_id, item.call_id);
     assert.match(output.output, /\+[a-z]{5}│from Codex/);
   }
-});
+}

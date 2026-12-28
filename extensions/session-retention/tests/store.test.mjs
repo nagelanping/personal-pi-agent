@@ -72,6 +72,22 @@ test('resuming through a directory alias protects the real family from other cle
   cleaner.release();
 });
 
+test('Windows: case aliases protect the on-disk family without authorizing cleanup', { skip: process.platform !== 'win32' }, t => {
+  const { root, add } = fixture(t);
+  const parent = add('parent', 60);
+  const child = add('child', 30, join(parent.slice(0, -6), 'tasks'));
+  const cleaner = protect(root, add('cleaner', 0));
+  for (const alias of [parent.replace(/\.jsonl$/, '.JSONL'), child.replace('\\tasks\\', '\\TASKS\\')]) {
+    assert.ok(existsSync(alias));
+    const lease = protect(root, alias);
+    assert.equal(lease?.main, false);
+    assert.equal(checkStorage(root, 1, cleaner).removed, 0);
+    lease.release();
+  }
+  assert.equal(checkStorage(root, 1, cleaner).removed, 2);
+  cleaner.release();
+});
+
 test('foreign JSONL, invalid headers and links never force eviction of a valid transcript', t => {
   const { root, project, add, home } = fixture(t);
   const valid = add('ok', 9);

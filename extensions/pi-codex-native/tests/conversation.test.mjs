@@ -181,6 +181,8 @@ test('local diff separates staged and unstaged reversals, shows untracked files,
   writeFileSync(join(root, 'ignored'), 'hidden file');
   writeFileSync(join(root, '.gitattributes'), '*.txt filter=mock\n');
   git('config', 'filter.mock.clean', 'echo bad > filter-ran; cat');
+  git('config', 'core.autocrlf', 'true');
+  git('config', 'core.safecrlf', 'warn');
   writeFileSync(join(root, '-文 件.txt'), 'untracked text\x1b[2J\n');
   const before = git('ls-files', '-s');
   const rows = await collectDiff(ctx.cwd);
