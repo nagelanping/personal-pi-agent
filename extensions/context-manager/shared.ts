@@ -309,6 +309,18 @@ export function messageText(message: unknown): string {
   return typeof message.command === "string" ? message.command : "";
 }
 
+// Use the same projected text and length limit for the parent lookup and the
+// standalone reader. A fold can replace a user turn with an agent synopsis.
+export function handoffMessage(entry: Pi.SessionProjection["entries"][number]) {
+  const message = entry.messages.find(m => m.role === "user" || m.role === "assistant");
+  if (!message || entry.sourceEntry.type !== "message") return;
+  const text = typeof message.content === "string" ? message.content :
+    message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+  if (!text.trim() || text.startsWith("[Folded context: synopsis/")) return;
+  const excerpt = text.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+  return { id: entry.sourceEntry.id, role: message.role, text: excerpt, truncated: text.length > excerpt.length };
+}
+
 export function mergeFiles(
   prev: unknown,
   read: Iterable<string>,

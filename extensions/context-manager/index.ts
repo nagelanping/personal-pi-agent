@@ -19,6 +19,7 @@ import { collectCompactedFoldFiles, registerFold } from "./fold.ts";
 import { registerDelivery } from "./delivery.ts";
 import { inventory, registerRecovery } from "./recovery.ts";
 import { registerRecall } from "./recall.ts";
+import { registerQuoteHandoff } from "./handoff.ts";
 import {
   bodyKey,
   decide,
@@ -135,6 +136,7 @@ export default function contextManager(pi: ExtensionAPI): void {
     onCommitted: () => candidates.clear(),
   });
   registerRecall(pi);
+  registerQuoteHandoff(pi);
   registerRecovery(pi);
   registerUsageReminders(pi);
 

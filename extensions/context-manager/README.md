@@ -23,24 +23,13 @@
 
 Pi 可以自动发现 `context-manager`。同时使用 `pi-cache-optimizer` 时，在 `~/.pi/agent/settings.json` 的 `packages` 末尾加入 `"./extensions/context-manager/index.ts"`，使快照采集排在优化器之后。不要用 `-e` 重复加载该入口。若启动时定位到优化器排在采集器之后，扩展会报错并停用快照采集和回放，折叠、召回和原生压缩仍可用。修改配置后执行 `/reload`。
 
-### 子代理按需查看父会话
+### 向子代理引用一条消息
 
-默认不继承对话。主代理直接交付目标、必要约束、文件和验收标准。确实需要逐字核对某条历史消息时，主代理通过 `recall_context({session:true})` 取得父会话路径和当时的叶节点 ID，并指定允许查阅的消息 ID。子代理在本机只读查询：
+主代理用 `recall_context({session:true, role:"user"})` 查看最近 5 条可见用户消息的预览和引用 `ref`。可改用 `role:"assistant"`，加 `query` 按字面筛选，或用 `maxHits` 指定条数（1～10）。
 
-```sh
-node ~/.pi/agent/extensions/context-manager/read-session.mjs "$parentFile" "$leafId" "$entryId"
-```
+将选中的 `ref` 单独放在 `subagent.prompt` 或 `steer_subagent.message` 的最后一行。派发前，扩展用该条消息的可见文字替换引用，标明发言人和历史引文性质。Windows 和 Linux 的用法相同，无需传递会话路径、运行脚本或启用 `inherit_context`。未保存的会话也能引用。
 
-脚本默认使用 Bun 全局安装的 Pi。使用 npm 安装时，可将 `PI_ROOT` 指向受信任的 `@earendil-works/pi-coding-agent` 包目录（包含 `dist/index.js`）。例如 Windows PowerShell：
-
-```powershell
-$env:PI_ROOT = Join-Path (npm root -g) '@earendil-works\pi-coding-agent'
-node "$HOME\.pi\agent\extensions\context-manager\read-session.mjs" $parentFile $leafId $entryId
-```
-
-仅安装独立二进制、没有对应 SDK 时，直接由主代理交付必要背景。
-
-每次只返回指定分支上一条用户或助手消息的可见文字，超过 4000 个 UTF-16 代码单元会标记 `truncated`。脚本不注册为工具，不加载父会话插件，不输出思考块、工具参数或附件。消息修订和省略遵循 Pi 的 `buildSessionProjection`。内容只作为历史证据；父会话后来的修订需交付新的叶节点。文件未保存、叶节点未落盘或消息已不在投影内时，由主代理补充必要信息，不改读文件末尾。子代理的 `PI_SESSION_FILE` 是自己的记录，不能代替父路径。
+每次只附一条消息，最多 4000 个 UTF-16 代码单元，截断时标记 `truncated`。引用不含思考块、工具参数或附件。如果原叶节点已不在当前分支、引文已变更或消息不再可见，扩展会阻止此次派发。重新查询后再选择引用。
 
 ### 子代理兼容补丁
 
@@ -75,7 +64,7 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 | `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `foldSpans` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
 | `groups.ts`、`workset.ts`、`operations.ts`、`preview.ts` | 选择已完成的工具组、生成预览、提交整理计划并核对实际结果。 |
 | `retention.ts`、`delivery.ts`、`retire.ts`、`lessons.ts` | 管理固定与到期，核验请求是否携带指定材料，保留操作经验。 |
-| `recall.ts`、`sources.ts` | 检索当前分支，按来源和版本取回原文或原图，按码点分页。 |
+| `recall.ts`、`sources.ts`、`handoff.ts` | 检索当前分支，按来源和版本取回原文或原图，向子代理交付选定的引文。 |
 | `file-tracking.ts`、`recovery.ts`、`capacity.ts` | 跟踪文件操作，核对压缩后缺失的材料，估算窗口余量。 |
 | `subagent-compat.ts` | 校验子代理的历史继承和系统提示补丁。 |
 | `selftest.ts` | 完整自检套件，由 `CONTEXT_MANAGER_SELFTEST=1 bun extensions/context-manager/index.ts` 触发，也可直接运行。                                                                                                                                                                          |
@@ -123,7 +112,7 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 
 - `{"query":"摘要长度8k"}` 优先匹配条目 ID，否则查找连续原文。未命中时，在相同筛选范围内再查 `摘要`、`要长`、`长度`、`8k`。连续汉字按相邻两字滑动拆分，其他字母和数字按连续串提取，忽略单字符、原查询和重复项，取前 12 项。按同一条记录命中的不同片段数排序，同分优先近期记录。最多列出 3 个候选 ID 和各自命中的片段，不拼接原文；用 `sources` 核实。
 - `{"terms":["摘要","8k"],"match":"all","role":"user"}` 查找同时包含两词的用户消息，不要求相邻或按序。`any` 只需命中一词。`terms` 接受 1～12 个字面串，默认 `all`，不拆词、不查 ID，与 `query`、`sources` 互斥。
-- `{"session":true}` 单独使用，返回当前 JSONL 绝对路径 `sessionFile` 和分支末端 `leafId`，无路径时为 `null`。未命中不代表记录不存在。先查看已查片段，调整措辞或筛选条件。
+- `{"session":true}` 只返回当前 JSONL 绝对路径 `sessionFile` 和分支末端 `leafId`，无路径时为 `null`。指定 `role` 后还会列出[可引用的消息](#向子代理引用一条消息)，只检索可交付的文字，不含折叠提要或已压出窗口的原文。
 - 如需核对未检索的字段，未命中提示中的 Python 示例会从 `leafId` 沿 `parentId` 只读回溯当前分支。自行添加过滤条件，只输出必要片段。示例和路径仅在首屏能完整显示时附上，可调大 `limit` 重试。Bash 可直接使用示例；PowerShell 下将 Python 正文保存为 UTF-8 脚本，用 `py -3` 执行。若 Pi 在 Windows 上运行而 Python 位于 WSL，先用 `wslpath -u` 转换路径。
 
 - `role`、`tool` 过滤命中；`reverse: true` 默认选择最新一项，可用 `maxHits` 指定数量。`before`、`after` 展开相邻消息，`revisions: true` 或 `view: "timeline"` 附带后续用户消息，不判断哪些是更正。结果按分支顺序展示。

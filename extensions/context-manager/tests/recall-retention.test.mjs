@@ -27,6 +27,7 @@ function host(...entries) {
     timestamp: "now",
   }));
   const sessionManager = {
+    getSessionId: () => "parent",
     getBranch: () => branch,
     buildSessionProjection: () => buildSessionProjection(branch),
   };
@@ -214,6 +215,53 @@ test("session lookup uses the live path and leaf without requiring a persisted f
   assert.doesNotMatch((await run({ query: "unknown" })).content[0].text, /python3/);
 });
 
+test("session handoff lists only the requested role's visible text at the current leaf", async () => {
+  const run = host(
+    user("old", "compacted"),
+    { id: "c", type: "compaction", firstKeptEntryId: "c", summary: "summary" },
+    user("u", "obsolete"), revision("r", "u", [text("Revised"), image, text("request")]),
+    user("f", "folded"), revision("fold", "f", "[Folded context: synopsis/demo (2 entries, ~300 tokens)]"),
+    user("d", "omitted"), { type: "context_edit", id: "drop", targetId: "d", replacement: null },
+    user("i", [image]),
+    { id: "a", type: "message", message: { role: "assistant", content: [
+      { type: "thinking", thinking: "private" }, text("reply"), { type: "toolCall", arguments: { input: "secret" } },
+    ] } },
+    { id: "t", type: "message", message: { role: "toolResult", content: [text("result")] } },
+  );
+  const params = { session: true, role: "user" };
+  const result = await run(params, { getSessionFile: () => "dir 父/chat.jsonl" });
+  const { messages, handoff, ...location } = JSON.parse(result.content[0].text);
+  assert.deepEqual(location, {
+    sessionFile: resolve("dir 父/chat.jsonl"), leafId: "t", role: "user",
+  });
+  assert.match(handoff, /subagent\.prompt.*steer_subagent\.message/);
+  assert.match(messages[0].ref, /^\[\[pi-quote:t:u:/);
+  assert.deepEqual(messages, [{ entryId: "u", preview: "Revised\nrequest", ref: messages[0].ref }]);
+  const assistant = (await run({ ...params, role: "assistant" })).details;
+  assert.equal(assistant.sessionFile, null);
+  assert.match(assistant.messages[0].ref, /^\[\[pi-quote:t:a:/);
+  assert.deepEqual(assistant.messages, [{ entryId: "a", preview: "reply", ref: assistant.messages[0].ref }]);
+  assert.deepEqual((await run(params, { getLeafId: () => null, buildSessionProjection: assert.fail })).details,
+    { sessionFile: null, leafId: null, role: "user", messages: [] });
+});
+
+test("session handoff bounds previews and searches only what the reader can return", async () => {
+  const run = host(...Array.from({ length: 6 }, (_, i) => user(`u${i}`, `text ${i}`)),
+    user("long", "😀".repeat(100) + "Pi.*" + "x".repeat(4000) + "past cutoff"));
+  const params = { session: true, role: "user" };
+  const messages = async extra => (await run({ ...params, ...extra })).details.messages;
+  assert.deepEqual((await messages()).map(m => m.entryId), ["u2", "u3", "u4", "u5", "long"]);
+  assert.deepEqual((await messages({ query: "TEXT", maxHits: 1 })).map(m => m.entryId), ["u5"]);
+  const [{ entryId, preview }] = await messages({ query: "pi.*" });
+  assert.equal(entryId, "long");
+  assert.match(preview, /^…😀+Pi\.\*x+…$/u);
+  assert.ok(preview.length < 100);
+  assert.deepEqual(await messages({ query: "past cutoff" }), []);
+  for (const extra of [{ role: "toolResult" }, { query: " " }, { maxHits: 11 }, { maxHits: 0 },
+    { sources: ["u1"] }, { view: "original" }, { tool: "bash" }, { reverse: true }, { session: false }])
+    assert.equal((await run({ ...params, ...extra })).isError, true);
+});
+
 test("short miss pages never splice moving leaf IDs or Python templates", async () => {
   const run = host(user("a", "sample"));
   const page = async (leaf, cursor) => (await run(
@@ -270,7 +318,7 @@ test("explicit terms are literal, unordered and entry-local", async () => {
   assert.deepEqual(await ids({ terms: [".*"] }), ["a"]);
   assert.deepEqual(await ids({ terms: ["摘要", "8k"], match: "any", reverse: true, maxHits: 2 }), ["b", "c"]);
   assert.deepEqual(await ids({ terms: ["a"] }), []);
-  for (const args of [{ terms: [] }, { terms: ["x"], query: "x" }, { match: "all" }, { session: true, role: "user" }])
+  for (const args of [{ terms: [] }, { terms: ["x"], query: "x" }, { match: "all" }, { session: true, terms: ["x"] }])
     assert.match((await run(args)).content[0].text, /terms|alone/);
 });
 

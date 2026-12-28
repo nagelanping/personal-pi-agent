@@ -5,6 +5,7 @@ import { preflightCapacity } from "./recovery.ts";
 import type {
   ExtensionAPI,
   SessionEntry,
+  SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import {
   RECALL_DEFAULT_LIMIT,
@@ -15,7 +16,8 @@ import {
   RECALL_SNIPPET_THRESHOLD,
 } from "./config.ts";
 import { projectedTokens, activeBoundaryIndex, collectFoldFiles, listSynopses } from "./fold.ts";
-import { isRecord, toolErr, toolText } from "./shared.ts";
+import { handoffMessage, isRecord, toolErr, toolText } from "./shared.ts";
+import { quoteRef } from "./handoff.ts";
 
 import {
   publicRow,
@@ -210,6 +212,25 @@ export function excerptAroundMatch(
   return `${header ? `${header}\n` : ""}${body}\n[excerpted from ${totalChars} chars; pass query="${entryId}" for full entry]`;
 }
 
+// Only offer text a child can receive, not hidden history from normal recall.
+function sessionMessages(projection: SessionProjection, sessionId: string, leafId: string,
+  role: "user" | "assistant", query: string, count: number) {
+  const matches = [];
+  const pattern = new RegExp(escapeRegex(query), "iu");
+  for (let i = projection.entries.length - 1; i >= 0 && matches.length < count; i--) {
+    const message = handoffMessage(projection.entries[i]);
+    if (!message || message.role !== role) continue;
+    const { id, text } = message;
+    const at = text.search(pattern);
+    if (at < 0) continue;
+    const start = alignStart(text, Math.max(0, at - 24));
+    const end = alignEnd(text, start + 96);
+    const preview = (start ? "…" : "") + text.slice(start, end) + (end < text.length || message.truncated ? "…" : "");
+    matches.push({ entryId: id, preview, ref: quoteRef(sessionId, leafId, message) });
+  }
+  return matches.reverse();
+}
+
 // ───────────────────────── Recall Tool Registration ─────────────────────────
 
 export function registerRecall(pi: ExtensionAPI): void {
@@ -224,7 +245,7 @@ export function registerRecall(pi: ExtensionAPI): void {
       "- Search and later user messages reflect message-editor revisions. Use sources or view: \"original\" for the initial wording.",
       "- {} -> list all folded synopses on this branch.",
       "- { name } -> read notes and, for suspended tasks, later user messages without activating the task.",
-      "- { session: true } alone -> current absolute JSONL path (if available) and branch leaf ID.",
+      '- { session: true } -> current path and leaf. For a subagent quote use { session: true, role: "user" } or role: "assistant" (optional literal query, maxHits 1–10, default 5).',
       "- { query } -> exact entry ID first, else case-insensitive literal substring (like grep -iF on decoded entry text, not lines). On a miss also checks up to 12 distinct overlapping Han pairs and other alphanumeric runs of 2+ characters. Top 3 partial IDs by distinct fragments in one entry, any order, newest ties; verify via sources.",
       '- { terms: ["摘要","8k"], match: "all" | "any" } -> explicit literal substrings in one entry, any order, no splitting or ID lookup. Default all.',
       "In-memory branch search skips management calls/results, hidden fields and details. No regex input, semantic matching, disk grep or Python. A miss is not proof of absence. Change filters or wording, not the same scan. For unsearched fields inspect JSONL read-only; verify ancestry via parentId from leaf.",
@@ -242,7 +263,7 @@ export function registerRecall(pi: ExtensionAPI): void {
     parameters: {
       type: "object",
       properties: {
-        session: { type: "boolean", description: "Use true alone for session location." },
+        session: { type: "boolean", description: "Current location, or add role to get previews and subagent quote refs." },
         terms: {
           type: "array", minItems: 1, maxItems: 12,
           items: { type: "string", minLength: 1, maxLength: 200 },
@@ -332,16 +353,10 @@ export function registerRecall(pi: ExtensionAPI): void {
         const p: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
         const location = () => {
           const file = ctx.sessionManager.getSessionFile?.();
-          const leafId = ctx.sessionManager.getLeafId?.() ?? ctx.sessionManager.getBranch().at(-1)?.id ?? null;
+          const leafId = ctx.sessionManager.getLeafId
+            ? ctx.sessionManager.getLeafId() : ctx.sessionManager.getBranch().at(-1)?.id ?? null;
           return { sessionFile: file ? absolutePath(file) : null, leafId };
         };
-        if (p.session !== undefined) {
-          const definedKeys = Object.keys(p).filter((k) => p[k] !== undefined);
-          if (p.session !== true || definedKeys.length !== 1)
-            throw Error("use {session:true} alone");
-          const details = location();
-          return { content: toolText(JSON.stringify(details)), details };
-        }
         if (
           p.maxHits !== undefined &&
           (typeof p.maxHits !== "number" ||
@@ -349,6 +364,28 @@ export function registerRecall(pi: ExtensionAPI): void {
             p.maxHits < 1)
         )
           throw Error("maxHits must be a positive integer");
+        if (p.session !== undefined) {
+          const keys = Object.keys(p).filter(k => p[k] !== undefined);
+          if (p.session !== true || keys.some(k => !["session", "role", "query", "maxHits"].includes(k)))
+            throw Error('use {session:true} alone or with role, query and maxHits');
+          const loc = location();
+          if (keys.length === 1) return { content: toolText(JSON.stringify(loc)), details: loc };
+          if (p.role !== "user" && p.role !== "assistant")
+            throw Error('session message lookup requires role "user" or "assistant"');
+          if (p.query !== undefined && (typeof p.query !== "string" || !p.query.trim()))
+            throw Error("provide a non-empty literal query");
+          const count = p.maxHits ?? 5;
+          if (count > 10) throw Error("session maxHits must be 1–10");
+          const sm = ctx.sessionManager;
+          const messages = loc.leafId
+            ? sessionMessages(sm.buildSessionProjection(), sm.getSessionId(), loc.leafId, p.role, p.query ?? "", count)
+            : [];
+          const handoff = messages.length
+            ? "Put one selected ref alone on the last line of subagent.prompt or steer_subagent.message. Pi attaches that quote; do not send paths or enable inherit_context."
+            : undefined;
+          const details = { ...loc, role: p.role, messages, ...(handoff && { handoff }) };
+          return { content: toolText(JSON.stringify(details)), details };
+        }
         if (p.terms !== undefined && (
           p.query !== undefined || p.sources !== undefined || !Array.isArray(p.terms) ||
           !p.terms.length || p.terms.length > 12 ||

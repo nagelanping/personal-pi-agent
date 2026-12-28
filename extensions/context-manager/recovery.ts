@@ -160,7 +160,7 @@ export function inventory(branch: readonly SessionEntry[]) {
       ) {
         effectiveBranch.push({
           ...e,
-          message: { ...m, content: edit.replacement.content as typeof m.content },
+          message: { ...m, content: edit.replacement.content } as typeof m,
         });
         selected.push(e.id);
       } else {

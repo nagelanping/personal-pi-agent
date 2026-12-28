@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { handoffMessage } from "./shared.ts";
 
 const root = process.env.PI_ROOT || join(
   process.env.PI_TEST_HOST_ROOT || join(process.env.BUN_INSTALL || join(homedir(), ".bun"), "install/global/node_modules"),
@@ -45,12 +46,9 @@ export async function readMessage(file, leaf, id) {
   if (!entries.has(leaf)) throw Error("Requested leaf is not on disk");
   const projection = buildSessionProjection([...entries.values()], leaf, entries);
   const entry = projection.entries.find(item => item.sourceEntry.id === id);
-  const message = entry?.messages.find(m => m.role === "user" || m.role === "assistant");
-  const text = typeof message?.content === "string" ? message.content :
-    message?.content.filter(part => part.type === "text").map(part => part.text).join("\n");
-  if (!text) throw Error("No visible user or assistant text for requested entry");
-  const excerpt = text.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
-  return { id, role: message.role, text: excerpt, truncated: text.length > excerpt.length };
+  const message = entry && handoffMessage(entry);
+  if (!message) throw Error("No visible user or assistant text for requested entry");
+  return message;
 }
 
 if (import.meta.main) {

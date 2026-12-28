@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readMessage } from "../read-session.mjs";
+import { registerRecall } from "../recall.ts";
+import { hostModuleURL } from "./pi-test-host.mjs";
+const { buildSessionProjection } = await import(hostModuleURL("core/session-manager.js"));
 
 test("read-session only returns selected projected text as of an explicit leaf", async t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-handoff-"));
@@ -24,8 +27,19 @@ test("read-session only returns selected projected text as of an explicit leaf",
   ];
   const contents = rows.map(row => JSON.stringify(row)).join("\n") + "\n";
   writeFileSync(file, contents);
+  let recall;
+  registerRecall({ registerTool(tool) { recall = tool; } });
+  const sessionManager = {
+    getSessionId: () => "parent",
+    getSessionFile: () => file,
+    getLeafId: () => "a",
+    buildSessionProjection: () => buildSessionProjection(rows.slice(1), "a"),
+  };
   for (const [id, role, text] of [["u", "user", "revised"], ["a", "assistant", "reply"]]) {
-    assert.deepEqual(await readMessage(file, "a", id), { id, role, text, truncated: false });
+    const result = await recall.execute("id", { session: true, role }, undefined, undefined, { sessionManager });
+    const { sessionFile, leafId, messages } = JSON.parse(result.content[0].text);
+    assert.deepEqual(messages.map(m => [m.entryId, m.preview]), [[id, text]]);
+    assert.deepEqual(await readMessage(sessionFile, leafId, messages[0].entryId), { id, role, text, truncated: false });
   }
   for (const [leaf, id] of [["a", "sibling"], ["drop", "u"], ["c", "a"], ["missing", "u"]]) {
     await assert.rejects(readMessage(file, leaf, id), /No visible|not on disk/);
