@@ -146,6 +146,21 @@ test("distinct Unicode names keep independent contents in one patch", async () =
   expect(await h.get("Ა.txt")).toBe("two\n");
 });
 
+test("automatic activation does not add a mutator to read-only tool selections", async () => {
+  const h = await harness();
+  h.pi.setActiveTools(["read", "grep"]);
+  for (const event of ["session_start", "session_tree", "model_select", "before_agent_start"]) {
+    await h.event(event, { model: h.ctx.model });
+    expect(h.pi.getActiveTools()).toEqual(["read", "grep"]);
+  }
+  h.pi.setActiveTools(["read", "apply_patch"]);
+  await h.event("before_agent_start");
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
+  h.pi.setActiveTools(["read", "write"]);
+  await h.event("session_tree");
+  expect(h.pi.getActiveTools()).toContain("apply_patch");
+});
+
 test("Codex activation and model switching", async () => {
   const h = await harness();
   await h.event("session_start");

@@ -106,12 +106,14 @@ export default function hashlineApplyPatch(pi: ExtensionAPI): void {
       /(?:^|\/)(?:gpt|deepseek)(?:$|[^a-z0-9])/i.test(model.id) &&
       active.includes("read") &&
       hasHashlineRead(pi.getAllTools());
-    if (eligible && !active.includes(name))
+    // A read-only active selection must stay read-only, including on branch switches.
+    if (eligible && !active.includes(name) && (active.includes("write") || active.includes("replace")))
       pi.setActiveTools([...active, name]);
     else if (!eligible && active.includes(name))
       pi.setActiveTools(active.filter((other) => other !== name));
   };
   pi.on("session_start", (_event, ctx) => sync(ctx));
+  pi.on("session_tree", (_event, ctx) => sync(ctx));
   pi.on("model_select", (event, ctx) => sync(ctx, event.model));
   pi.on("before_agent_start", (_event, ctx) => sync(ctx));
 }
