@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { CodexNativeSettings } from "../settings.ts";
-import { reminderIntervalMilliseconds, timeRemindersEnabled, utcTime } from "./conversation-policy.ts";
+import { PERSISTENT_EFFORT, reminderIntervalMilliseconds, timeRemindersEnabled, utcTime } from "./conversation-policy.ts";
 import type { ResponsesBody } from "./types.ts";
 
 // Pi adaptations of Codex's model instructions and prompts/templates/persistent_mode.md.
@@ -154,7 +154,7 @@ export function persistentRequest(
 			entries.length || enabled
 				? {
 						...body,
-						...(enabled ? { reasoning: { ...body.reasoning, effort: "disabled" } } : {}),
+						...(enabled ? { reasoning: { ...body.reasoning, effort: PERSISTENT_EFFORT } } : {}),
 						input,
 					}
 				: body,

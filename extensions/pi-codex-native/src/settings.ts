@@ -132,8 +132,8 @@ export const CODEX_NATIVE_SETTING_DEFINITIONS = {
 	},
 	reasoningMode: {
 		scope: "session",
-		label: "Reasoning mode (session)",
-		description: "Use Pi's thinking level, Ultra delegation on supported models, or Persistent reasoning.",
+		label: "Reasoning override (branch)",
+		description: "Use Pi's thinking level, override it with Persistent, or select Ultra delegation.",
 		category: "behavior",
 		type: "enum",
 		default: "pi",
@@ -147,7 +147,7 @@ export const CODEX_NATIVE_SETTING_DEFINITIONS = {
 			{
 				value: "persistent",
 				label: "Persistent",
-				description: "Codex Persistent reasoning; async tools remain independent.",
+				description: "Override Pi's thinking level without changing the saved level.",
 			},
 		],
 	},

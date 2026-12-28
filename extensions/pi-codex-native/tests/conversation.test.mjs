@@ -134,7 +134,9 @@ test('branch mode toggles keep the active window, auto reasoning floor, and prio
   branch.pop();
   await emit('session_tree');
   await cmd('status');
-  assert.match(notices.at(-1), /persistent \(Pi: medium\)/);
+  assert.match(notices.at(-1), /Reasoning: persistent · Speed:/);
+  assert.doesNotMatch(notices.at(-1), /Pi: medium/);
+  assert.equal(level(), 'medium');
   await cmd('codex', 'currentTimeReminderIntervalSeconds 18446744073709551616');
   assert.match(notices.at(-1), /Invalid value/);
 });

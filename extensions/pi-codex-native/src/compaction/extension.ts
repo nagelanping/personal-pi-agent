@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { contextRecoveryActive, recoveryWindow } from "../contributions/context-recovery.ts";
 import { type CodexNativeSettings, getCodexNativeSettings } from "../settings.ts";
+import { PERSISTENT_EFFORT } from "../provider/conversation-policy.ts";
 import { type PromptEnvelope, resolveCurrentPromptEnvelope } from "../prompt-envelope.ts";
 import { serializeDeveloperMessage } from "../prompt-payload-adapter.ts";
 import { resolveLatestNativeCompactionEntry } from "./details-store.ts";
@@ -169,7 +170,9 @@ function activeTools(pi: ExtensionAPI) {
 	return (pi.getAllTools?.() ?? []).filter((tool) => active.has(tool.name));
 }
 
-function compactionRequestOptions(pi: ExtensionAPI, model: Model<Api>): NativeCompactionRequestOptions {
+function compactionRequestOptions(pi: ExtensionAPI, model: Model<Api>, settings: CodexNativeSettings): NativeCompactionRequestOptions {
+	// Compaction skips the ordinary prompt injection, but uses the same effective effort.
+	if (settings.reasoningMode === "persistent") return { reasoning: { effort: PERSISTENT_EFFORT, summary: "auto" } };
 	const reasoning = reasoningOptions(pi, model);
 	return {
 		...(reasoning ? { reasoning } : {}),
@@ -254,13 +257,13 @@ async function handleBeforeCompact(
 	ctx: ExtensionContext,
 	pi: ExtensionAPI,
 	hooks?: NativeCompactionRuntimeHooks,
-	getSettings: () => CodexNativeSettings = getCodexNativeSettings,
+	getSettings: (sessionId: string) => CodexNativeSettings = getCodexNativeSettings,
 	windowMessages?: AgentMessage[],
 ) {
 	if (ctx.model?.provider !== "openai-codex" || ctx.model.api !== "openai-codex-responses") return undefined;
 	if (event.signal.aborted) return { cancel: true };
 	if (!windowMessages && contextRecoveryActive(ctx.sessionManager.getSessionId())) return undefined;
-	const settings = getSettings();
+	const settings = getSettings(ctx.sessionManager.getSessionId());
 	const fallbackCompaction = !windowMessages && settings.fallbackCompaction;
 	const portableCompaction = !windowMessages && settings.portableCompaction;
 	const branch = windowMessages && recoveryWindow(ctx.sessionManager.getSessionId()) ? [] : ctx.sessionManager.getBranch();
@@ -335,7 +338,7 @@ async function handleBeforeCompact(
 			modelRegistry: ctx.modelRegistry,
 			context,
 			promptInput: built.request.input,
-			requestOptions: compactionRequestOptions(pi, runtime.currentModel),
+			requestOptions: compactionRequestOptions(pi, runtime.currentModel, settings),
 			tokensBefore: event.preparation?.tokensBefore ?? ctx.getContextUsage()?.tokens ?? 0,
 			sessionId: ctx.sessionManager.getSessionId(),
 			signal: event.signal,
@@ -467,7 +470,7 @@ async function handleBeforeProviderRequest(
 export default function registerNativeCompaction(
 	pi: ExtensionAPI,
 	hooks?: NativeCompactionRuntimeHooks,
-	getSettings: () => CodexNativeSettings = getCodexNativeSettings,
+	getSettings: (sessionId: string) => CodexNativeSettings = getCodexNativeSettings,
 ): void {
 	const sessions = new Set<string>();
 	const bind = (ctx: ExtensionContext) => {

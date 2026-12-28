@@ -77,8 +77,12 @@ test("Astra keeps its adjusted effort through automatic continuation and restore
   assert.equal(thinkingLevel, "medium");
 });
 
-test("Codex publishes only its override and leaves native and CC footers alone", async (t) => {
+test("Persistent replaces the effort in Pi and CC, without adding a second label or replacing the footer", async (t) => {
   const { load } = await loadModules(t);
+  const { FooterComponent, initTheme } = await importPi("dist/index.js");
+  const { theme } = await importPi("dist/modes/interactive/theme/theme.js");
+  const { Container, stripTerminalSequences, truncateToWidth, visibleWidth } = await importPi("../pi-tui/dist/index.js");
+  initTheme("dark");
   const { registerCodexSettingsCommand } = await load("settings-command.ts");
   const { registerReasoningFooter } = await load("ui/reasoning-footer.ts");
   const handlers = new Map(), branch = [], statuses = new Map([["other", "keep"]]);
@@ -90,36 +94,100 @@ test("Codex publishes only its override and leaves native and CC footers alone",
   };
   registerCodexSettingsCommand(pi, {});
   registerReasoningFooter(pi);
-  const model = { id: "gpt-6.3-astra", provider: "openai-codex", api: "openai-codex-responses" };
+  const model = { id: "gpt-6.3-astra", provider: "openai-codex", api: "openai-codex-responses", reasoning: true };
+  const below = new Container(), footer = new Container();
+  const tui = { children: [below, footer], requestRender() {} };
+  const original = footer.render;
+  const session = {
+    state: { model, thinkingLevel: "medium" }, model,
+    modelRuntime: { isUsingSubscription: () => false },
+    sessionManager: {
+      getSessionId: () => "footer", getBranch: () => branch, getEntryCount: () => 0,
+      getLeafId() {}, getCwd: () => process.cwd(), getSessionName: () => "medium", getEntries: () => [],
+    },
+    getContextUsage: () => ({ contextWindow: 600000, percent: 50 }),
+  };
+  footer.addChild(new FooterComponent(session, {
+    getGitBranch: () => "high", getAvailableProviderCount: () => 2, getExtensionStatuses: () => statuses,
+  }));
   const ctx = {
     model, mode: "tui", hasUI: true,
-    sessionManager: { getSessionId: () => "footer", getBranch: () => branch },
+    sessionManager: session.sessionManager,
     ui: {
-      notify() {}, setStatus(key, value) { if (value) statuses.set(key, value); else statuses.delete(key); },
-      setFooter: assert.fail, setWidget: assert.fail, setEditorComponent: assert.fail,
+      theme, notify() {}, setStatus(key, value) { if (value) statuses.set(key, value); else statuses.delete(key); },
+      setFooter: assert.fail, setEditorComponent: assert.fail,
+      setWidget(key, factory, options) {
+        below.clear();
+        if (factory) {
+          assert.equal(options.placement, "belowEditor");
+          below.addChild(factory(tui, theme));
+        }
+      },
     },
   };
   const emit = async name => { for (const fn of handlers.get(name)) await fn({}, ctx); };
   const choose = args => command.handler(args, ctx);
   const mode = () => statuses.get("codex-native-reasoning");
+  const render = (width = 98) => {
+    const rows = footer.render(width);
+    assert.ok(rows.every(row => visibleWidth(row) <= width));
+    return rows.map(stripTerminalSequences);
+  };
   await emit("session_start");
-  assert.equal(mode(), undefined);
+  const ordinary = render();
+  assert.match(ordinary[1], / • medium$/);
   await choose("reasoningMode ultra");
   assert.equal(mode(), "ultra (xhigh)");
   await choose("reasoningMode persistent");
-  assert.equal(mode(), "persistent");
+  assert.equal(mode(), undefined);
+  assert.equal(below.children.length, 0);
+  assert.match(render()[1], /\(openai-codex\) gpt-6\.3-astra • persistent$/);
+  assert.equal(render()[0], ordinary[0]);
+  assert.deepEqual(render().slice(2), ["keep"]);
+  session.state.thinkingLevel = "high";
+  assert.match(render()[1], / • persistent$/);
+  for (let width = 1; width < 100; width++) render(width);
+  await choose("reasoningMode pi");
+  assert.equal(footer.render, original);
+  assert.match(render()[1], / • high$/);
+  await choose("reasoningMode persistent");
+
+  // CC can be enabled after the session starts, or place the chip on another row.
+  footer.clear();
+  let effort;
+  footer.addChild({ render: width => [
+    "project · medium · high",
+    truncateToWidth(`  ${theme.fg("accent", `openai-codex/${model.id}`)}` +
+      (effort ? ` ${theme.getThinkingBorderColor("medium")(effort)}` : "") + " · 23%", width),
+  ] });
+  for (effort of ["○ minimal", "◎ low", "◔ medium", "◕ high", "◉ xhigh", "● max", ""]) {
+    assert.deepEqual(render(), ["project · medium · high", "  openai-codex/gpt-6.3-astra persistent · 23%"]);
+    for (let width = 33; width <= 41; width++) {
+      assert.match(render(width)[1], /astra persistent/);
+    }
+  }
+  effort = "◕ high";
   ctx.model = { ...model, provider: "other" };
   await emit("model_select");
-  assert.equal(mode(), undefined);
+  assert.equal(footer.render, original);
   ctx.model = model;
   await emit("model_select");
-  assert.equal(mode(), "persistent");
+  assert.match(render()[1], /persistent/);
   await choose("reset reasoningMode");
-  assert.equal(mode(), undefined);
+  assert.match(render()[1], /◕ high/);
   branch.pop();
   await emit("session_tree");
-  assert.equal(mode(), "persistent");
+  assert.match(render()[1], /persistent/);
+
+  // Do not take over an unfamiliar footer or undo another extension's later render hook.
+  footer.clear();
+  footer.addChild({ render: () => ["project · high"] });
+  assert.deepEqual(render(), ["project · high"]);
+  const wrapped = footer.render;
+  const foreign = width => wrapped(width);
+  footer.render = foreign;
   await emit("session_shutdown");
+  assert.equal(footer.render, foreign);
   assert.deepEqual([...statuses], [["other", "keep"]]);
 });
 

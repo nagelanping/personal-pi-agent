@@ -304,10 +304,12 @@ test("completed tool args use the final item; unfinished tool calls do not set t
   assert.deepEqual(unfinished.content, []);
 });
 
-test("native compaction keeps canonical reasoning context with the current thinking level", async (t) => {
+for (const [reasoningMode, effort] of [["pi", "high"], ["persistent", "disabled"]])
+test(`native compaction and prewarm use the effective ${reasoningMode} effort`, async (t) => {
   const { default: registerNativeCompaction } = await source("compaction/extension");
-  const runtime = new CodexProviderRuntime({ getSettings: () => ({}) });
-  const sessionId = "provider-review-compaction-reasoning";
+  const sessionId = `provider-review-compaction-${reasoningMode}`;
+  const settings = id => ({ reasoningMode: id === sessionId ? reasoningMode : "pi" });
+  const runtime = new CodexProviderRuntime({ getSettings: settings });
   const userMessage = { role: "user", content: "Test compaction", timestamp: Date.now() };
   const branch = [{
     type: "message", id: "user", parentId: null, timestamp: new Date(userMessage.timestamp).toISOString(),
@@ -350,7 +352,7 @@ test("native compaction keeps canonical reasoning context with the current think
     getThinkingLevel: () => "high",
     getActiveTools: () => [],
     getAllTools: () => [],
-  }, { startCompactionPrewarm: ({ body }) => prewarmed.push(body) }, () => ({}));
+  }, { startCompactionPrewarm: ({ body }) => prewarmed.push(body) }, settings);
   t.after(() => {
     handlers.get("session_shutdown")({}, ctx);
     runtime.shutdownSession(ctx);
@@ -366,7 +368,8 @@ test("native compaction keeps canonical reasoning context with the current think
   assert.deepEqual(result.compaction.details.compactedWindow.at(-1), compactionItem);
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[1].input.at(-1), { type: "compaction_trigger" });
-  assert.deepEqual(sent[1].reasoning, { effort: "high", summary: "auto", context: "all_turns" });
+  assert.equal(sent[0].reasoning.effort, reasoningMode === "persistent" ? "disabled" : "low");
+  assert.deepEqual(sent[1].reasoning, { effort, summary: "auto", context: "all_turns" });
   assert.deepEqual(prewarmed[0].reasoning, sent[1].reasoning);
 });
 

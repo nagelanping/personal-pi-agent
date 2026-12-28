@@ -1,5 +1,8 @@
 import type { CodexNativeSettings } from "../settings.ts";
 
+// Codex serializes Persistent as "disabled", not Pi's "off" or a literal "persistent".
+export const PERSISTENT_EFFORT = "disabled";
+
 // codex-rs/models-manager/models.json @ 966b4b19. Do not infer capabilities
 // from an arbitrary future model's major version or a provider prefix.
 const asyncQuestions = new Set(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);

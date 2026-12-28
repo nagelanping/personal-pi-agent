@@ -52,7 +52,7 @@ function showStatus(pi: ExtensionAPI, actions: CodexCommandActions, ctx: Extensi
 		const settings = getCodexNativeSettings(ctx.sessionManager.getSessionId());
 		const active = new Set(pi.getActiveTools());
 		const effort = ultraEffort(model.id);
-		const mode = settings.reasoningMode === "persistent" ? `persistent (Pi: ${thinking})`
+		const mode = settings.reasoningMode === "persistent" ? "persistent"
 			: settings.reasoningMode === "ultra" ? (effort ? `ultra (${effort})` : `${thinking} (ultra unavailable)`)
 			: `${thinking}${active.has("change_reasoning") ? " · auto" : ""}`;
 		lines.push(
@@ -97,7 +97,7 @@ async function persistent(pi: ExtensionAPI, args: string, ctx: ExtensionContext)
 	const result = await setCodexNativeSetting("reasoningMode", mode, { sessionId });
 	if (!result.ok) return ctx.ui.notify(result.error, "warning");
 	persistSessionSetting(pi, "reasoningMode", mode);
-	ctx.ui.notify(`Reasoning: ${mode} (this branch, next request)`, "info");
+	ctx.ui.notify(`Reasoning: ${mode === "pi" ? pi.getThinkingLevel() : mode} (this branch, next request)`, "info");
 }
 
 function restoreSessionSettingsFromBranch(ctx: ExtensionContext): void {
@@ -201,7 +201,7 @@ function formatHelp(): string {
 		"  /codex reset [key]           Reset one or all settings to defaults",
 		"  /fast or /ultrafast [on|off|status]  Toggle or inspect speed (also /codex fast or /codex ultrafast)",
 		"  /codex context [preset]      Cycle or set context window (smart|balanced|enhanced|large|max)",
-		"  /persistent [on|off|status]  Toggle Persistent; off restores the previous mode",
+		"  /persistent [on|off|status]  Override reasoning effort; off restores the previous selection",
 		"  /status                      Show current settings, context and cached allowance",
 		"  /diff                        Browse local staged, unstaged and untracked changes",
 		"  /usage or /codex usage       Open Codex usage and reset credits",
@@ -246,7 +246,7 @@ export function registerCodexSettingsCommand(pi: ExtensionAPI, actions: CodexCom
 		});
 	}
 	pi.registerCommand("persistent", {
-		description: "Toggle Persistent reasoning on this branch",
+		description: "Override this branch's reasoning effort with Persistent",
 		getArgumentCompletions: prefix => PERSISTENT_MODES.filter(value => value.startsWith(prefix.trim()))
 			.map(value => ({ value, label: value })),
 		handler: (args, ctx) => persistent(pi, args, ctx),

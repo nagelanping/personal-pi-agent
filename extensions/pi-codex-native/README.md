@@ -9,7 +9,7 @@ Run `/reload`, select `openai-codex/gpt-6.3-astra`, then use `/status` to check 
 | Command | Action |
 | --- | --- |
 | `/diff` | Browse staged, unstaged and untracked Git changes from the worktree root. Nothing is sent to the model. |
-| `/persistent` | Toggle Persistent on this branch. `on` and `off` are idempotent. `off` restores Pi or Ultra, whichever was active before Persistent. `status` only reports the current selection. |
+| `/persistent` | Toggle the reasoning override on this branch. `off` restores the previous Pi or Ultra selection. `status` checks the override without changing it. |
 | `/codex context large` | Use a 600k local window for this session. Other presets: `smart` 180k, `balanced` 272k, `enhanced` 400k and `max` 1M. A preset cannot raise a server-side limit. |
 | `/codex` | Open settings. `/codex get` prints the values, and `/codex help` lists commands. |
 
@@ -47,7 +47,7 @@ Native video input is unavailable.
 
 In Pi mode, `change_reasoning` lets supported Astra models raise effort for a phase of work. The user's level is the floor. Pi restores it when the run settles, unless the user has selected another level. Disable this with `/codex autoReasoning off`. Routes that explicitly disable `supportsMidConvoEffort` use request-level effort instead of `configuration_update` items.
 
-The host footer shows Pi's thinking level and context usage. A separate `codex-native-reasoning` status shows the Codex override, such as `persistent` or `ultra (xhigh)`. Use `/status` if your footer hides extension statuses.
+`/persistent on` overrides the reasoning level on this branch. In the Pi 1.12 and `pi-cc-extensions` footers, `persistent` takes the place of the normal level. `/thinking` still sets the underlying Pi level. For example, if you select `high` while Persistent is active, the footer continues to show `persistent` until you return to Pi reasoning. `/status` reports the effective level even with an unsupported footer layout.
 
 ## Switch Codex speed
 
