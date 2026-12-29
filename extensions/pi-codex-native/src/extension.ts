@@ -15,6 +15,7 @@ import { registerOpenAICodexProvider } from "./provider/provider.ts";
 import type { CodexProviderRuntime } from "./provider/runtime.ts";
 import { registerTextVerbosity } from "./provider/text-verbosity.ts";
 import { createWebRunTool, supportsWebRun } from "./tools/web-run/definition.ts";
+import { registerWebRunStartup } from "./tools/web-run/startup.ts";
 import { modelToolAvailability } from "./tools/model-availability.ts";
 import { registerWebCitations } from "./ui/web-citations.ts";
 import { registerReasoningFooter } from "./ui/reasoning-footer.ts";
@@ -115,6 +116,7 @@ export default function codexNativeExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", applyModelCompatibility);
 	const diagnostics = createCodexDiagnosticsController(runtime);
 	pi.registerTool(webRunTool);
+	registerWebRunStartup(pi);
 	modelToolAvailability(pi, ctx => ({ [webRunTool.name]: supportsWebRun(ctx.model) }));
 	const contextWindow = registerContextWindow(pi);
 	registerNativeCompaction(pi, {

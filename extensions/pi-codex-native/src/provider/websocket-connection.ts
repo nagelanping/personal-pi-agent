@@ -87,16 +87,16 @@ function withScopedProxyEnv<T>(env: ProviderEnv | undefined, run: () => T): T {
 	if (scoped.size === 0) return run();
 
 	const previous = new Map<string, string | undefined>();
-	for (const [key, value] of scoped.entries()) {
-		const upper = key.toUpperCase();
-		previous.set(key, process.env[key]);
-		previous.set(upper, process.env[upper]);
-		delete process.env[key];
-		delete process.env[upper];
-		process.env[key] = value;
-	}
-
 	try {
+		for (const [key, value] of scoped) {
+			const upper = key.toUpperCase();
+			// Snapshot both before writing: Windows aliases the two names and
+			// preserves the original spelling only when updated in place.
+			previous.set(key, process.env[key]);
+			previous.set(upper, process.env[upper]);
+			process.env[key] = value;
+			process.env[upper] = value;
+		}
 		return run();
 	} finally {
 		for (const [key, value] of previous.entries()) {

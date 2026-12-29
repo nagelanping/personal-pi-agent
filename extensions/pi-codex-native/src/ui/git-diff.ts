@@ -32,7 +32,7 @@ export async function collectDiff(cwd: string, signal?: AbortSignal): Promise<st
 
 	const root = await git(["rev-parse", "--show-toplevel"]);
 	if (root.truncated || root.text.includes("\uFFFD")) throw new Error("Cannot decode Git worktree root.");
-	cwd = root.text.replace(/\n$/, "");
+	cwd = root.text.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
 	// Git can otherwise execute clean/process filters while reading a worktree,
 	// even with --no-ext-diff. Disable each driver for this invocation only.
 	const filters = await git(["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process)$"], true);
@@ -49,7 +49,7 @@ export async function collectDiff(cwd: string, signal?: AbortSignal): Promise<st
 	function section(label: string, result: typeof staged) {
 		if (!result.text && !result.truncated) return;
 		if (label) rows.push(label);
-		for (const row of result.text.replace(/\n$/, "").split("\n")) {
+		for (const row of result.text.replace(/\r?\n$/, "").split(/\r?\n/)) {
 			if (rows.length >= 16000) break;
 			rows.push(replaceControlCharacters(row.replaceAll("\t", "    ")));
 		}

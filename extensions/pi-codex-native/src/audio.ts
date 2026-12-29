@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, extname, resolve, sep } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { expandLocalPath } from "./local-path.ts";
 import { modelToolAvailability } from "./tools/model-availability.ts";
 
 const formats = new Map(Object.entries({
@@ -65,8 +65,7 @@ export function registerAudio(pi: ExtensionAPI) {
 	let generation = 0;
 	let used = 0;
 	async function attach(name: string, cwd: string, question?: string, signal?: AbortSignal) {
-		const fromHome = name.startsWith("~/") || name.startsWith(`~${sep}`);
-		const path = fromHome ? resolve(homedir(), `.${name.slice(1)}`) : resolve(cwd, name);
+		const path = resolve(cwd, expandLocalPath(name));
 		const started = generation;
 		const { key, mime, bytes } = await snapshot(path, signal);
 		signal?.throwIfAborted();

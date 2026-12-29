@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { registerAudio } from '../src/audio.ts';
 
 test('audio is scoped to the original prompt, provider and live session', async t => {
@@ -60,6 +61,21 @@ test('audio accepts Pi @ references outside quotes and preserves literal @ insid
   await command.handler('"@录音 a.wav" Listen', ctx);
   assert.match(prompts[0], /: 录音 a\.wav\]\nListen$/);
   assert.match(prompts[1], /: @录音 a\.wav\]\nListen$/);
+});
+
+test('audio resolves local file URLs and Windows shell paths before opening the file', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pi-audio-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const file = join(cwd, '录音 1#%.WAV');
+  await writeFile(file, 'RIFF0000WAVE');
+  const listen = registerAudio({on() {}, registerCommand() {}});
+  const ctx = {cwd, model:{provider:'openai-codex', id:'gpt-6.3-astra'}};
+  const paths = [file, pathToFileURL(file).href];
+  if (process.platform === 'win32' && /^[a-z]:/i.test(file)) {
+    const path = '/' + file[0].toLowerCase() + file.slice(2).replaceAll('\\', '/');
+    paths.push(path, '/mnt' + path, '/cygdrive' + path);
+  }
+  for (const path of paths) assert.match(await listen(ctx, path), /: 录音 1#%\.WAV\]$/);
 });
 
 test('rejects mislabeled, empty and cancelled audio before attachment', async t => {

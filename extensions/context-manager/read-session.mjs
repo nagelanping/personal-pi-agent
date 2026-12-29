@@ -1,15 +1,12 @@
 // Explicit, read-only handoff. Not a Pi extension: nothing runs when starting a child.
 import { createReadStream } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { handoffMessage } from "./shared.ts";
+import { piHostRoot } from "./pi-host.mjs";
 
-const root = process.env.PI_ROOT || join(
-  process.env.PI_TEST_HOST_ROOT || join(process.env.BUN_INSTALL || join(homedir(), ".bun"), "install/global/node_modules"),
-  "@earendil-works/pi-coding-agent",
-);
+const root = piHostRoot();
 const { buildSessionProjection, CURRENT_SESSION_VERSION } = await import(pathToFileURL(join(root, "dist/index.js")).href);
 
 export async function readMessage(file, leaf, id) {
@@ -19,7 +16,7 @@ export async function readMessage(file, leaf, id) {
   for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
     let entry;
     try {
-      entry = JSON.parse(line);
+      entry = JSON.parse(header ? line : line.replace(/^\uFEFF/, ""));
     } catch {
       throw Error("Invalid or incomplete session entry");
     }

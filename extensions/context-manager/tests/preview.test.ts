@@ -35,6 +35,15 @@ const log = `=== build.log ===\n${rows.join("\n")}`;
 const metrics = { files: 1, matches: 500, truncated: false };
 const hits = { ...result, toolName: "grep", content: content(log), details: { metrics } };
 
+test("T3: CRLF listings produce the same previews without changing saved text", () => {
+  for (const [tool, saved] of [[call, result], [grep, hits]] as const) {
+    const crlf = saved.content[0].text.replaceAll("\n", "\r\n");
+    const windows = { ...saved, content: content(crlf) };
+    expect(previewText("e", tool, windows)).toBe(previewText("e", tool, saved));
+    expect(windows.content[0].text).toBe(crlf);
+  }
+});
+
 test("T3: hashline grep counts only verified rows, not inferred build status", () => {
   const text = previewText("g", grep, hits)!;
   expect(text).toContain("build.log");

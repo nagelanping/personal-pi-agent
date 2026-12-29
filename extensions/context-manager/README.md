@@ -253,6 +253,6 @@ native 保留两次尝试：
 
 自动预览和一次性副本自动到期默认关闭。评估是否启用时，应在相同模型、工具版本和输入下比较完整任务的正确率、耗时和费用，计入回读、重试及缓存读写。首轮输入减少不代表整项任务更便宜。若出现调用与结果不配对、跨分支取证、保护项丢失或未决操作被重复执行，应停用对应策略并核查历史记录。
 
-集成测试默认按 `BUN_INSTALL`（未设时回退到用户主目录下的 `.bun`）查找 `install/global/node_modules` 中的 Pi。若 Pi 安装在其他位置，将 `PI_TEST_HOST_ROOT` 设为包含 `@earendil-works/pi-coding-agent` 的 `node_modules` 目录。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
+集成测试和 `read-session.mjs` 默认在 Bun 的全局安装目录（`BUN_INSTALL`，默认 `~/.bun`）下查找 Pi，找不到时再检查 `NODE_PATH`，包括 pnpm 启动 Pi 时设置的目录。若需指定安装位置，可将 `PI_ROOT` 设为 `@earendil-works/pi-coding-agent` 的包目录，或将 `PI_TEST_HOST_ROOT` 设为包含该包的 `node_modules` 目录。两者同时设置时优先使用 `PI_ROOT`。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
 
 在 agent 目录执行 `node extensions/tests/run.mjs context-manager`，由统一入口按运行时分配用例。仅在调试缓存策略时单独启用 `CONTEXT_MANAGER_SELFTEST=1` 并使用 Bun 运行 `extensions/context-manager/index.ts`，分别检查默认环境与 `PI_CACHE_RETENTION=long`。

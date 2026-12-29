@@ -8,13 +8,14 @@ import type { WebRunParameters } from "./schema.ts";
 const MAX_DIAGNOSTIC_CHARS = 8_192;
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 
-export function resolveWebRunBinary(hooks?: { onBuild?(message: string): void }): Promise<string> {
+export function resolveWebRunBinary(hooks?: { onBuild?(message: string): void; signal?: AbortSignal }): Promise<string> {
 	return ensureWebRun({
 		agentDir: getAgentDir(),
 		moduleDir: fileURLToPath(new URL(".", import.meta.url)),
 		override: process.env.PI_CODEX_WEB_RUN_BIN,
 		platform: process.platform,
 		spawn,
+		signal: hooks?.signal,
 	}, hooks?.onBuild);
 }
 
@@ -26,7 +27,11 @@ export function boundedWebRunDiagnostic(value: string): string {
 export function runWebRunBinary(binary: string, input: WebRunParameters, signal?: AbortSignal): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const request = JSON.stringify(input);
-		const child = spawn(binary, ["-"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, signal });
+		const child = spawn(binary, ["-"], {
+			// Without HOME the Rust client otherwise looks for auth.json under the project cwd.
+			env: { ...process.env, PI_CODING_AGENT_DIR: getAgentDir() },
+			stdio: ["pipe", "pipe", "pipe"], windowsHide: true, signal,
+		});
 		let stdout = "";
 		let stdoutBytes = 0;
 		let stderr = "";

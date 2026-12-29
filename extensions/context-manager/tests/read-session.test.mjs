@@ -1,12 +1,28 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { readMessage } from "../read-session.mjs";
+import { piHostRoot } from "../pi-host.mjs";
 import { registerRecall } from "../recall.ts";
 import { hostModuleURL } from "./pi-test-host.mjs";
 const { buildSessionProjection } = await import(hostModuleURL("core/session-manager.js"));
+
+test("standalone Pi lookup prefers explicit and Bun roots before pnpm NODE_PATH", t => {
+  const dir = mkdtempSync(join(tmpdir(), "Pi 测试 #"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pkg = "@earendil-works/pi-coding-agent";
+  const pnpm = join(dir, "pnpm", "node_modules");
+  const env = { BUN_INSTALL: dir, NODE_PATH: ["", join(dir, "missing"), pnpm].join(delimiter) };
+  for (const root of [pnpm, join(dir, "install/global/node_modules")]) {
+    mkdirSync(join(root, pkg, "dist"), { recursive: true });
+    writeFileSync(join(root, pkg, "dist/index.js"), "");
+    assert.equal(piHostRoot(env), join(root, pkg));
+  }
+  assert.equal(piHostRoot({ ...env, PI_TEST_HOST_ROOT: pnpm }), join(pnpm, pkg));
+  assert.equal(piHostRoot({ ...env, PI_TEST_HOST_ROOT: pnpm, PI_ROOT: dir }), dir);
+});
 
 test("read-session only returns selected projected text as of an explicit leaf", async t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-handoff-"));
@@ -48,4 +64,10 @@ test("read-session only returns selected projected text as of an explicit leaf",
   assert.equal(long.truncated, true);
   assert.equal(long.text, "a".repeat(3999));
   assert.equal(readFileSync(file, "utf8"), contents);
+
+  const windows = "\uFEFF" + contents.replaceAll("\n", "\r\n");
+  writeFileSync(file, windows);
+  assert.equal((await readMessage(file, "a", "u")).text, "revised");
+  await assert.rejects(readMessage(file, "a", "sibling"), /No visible/);
+  assert.equal(readFileSync(file, "utf8"), windows);
 });

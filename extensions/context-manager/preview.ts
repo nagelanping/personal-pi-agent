@@ -73,7 +73,7 @@ export function previewText(entryId: string, call: Payload, result: Payload): st
   const { limit = name === "find" ? 1000 : 100 } = args;
   if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 ||
       typeof text !== "string" || text.length < PREVIEW_MIN_CHARS) return;
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
   const listing = name === "find" ? findListing(lines, limit, details) : grepListing(lines, limit, details);
   if (!listing || listing.rows.length < PREVIEW_MIN_ROWS) return;
   const { rows, notice, description } = listing;

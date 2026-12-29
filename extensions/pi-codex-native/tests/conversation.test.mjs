@@ -169,6 +169,7 @@ test('local diff separates staged and unstaged reversals, shows untracked files,
   mkdirSync(ctx.cwd, { recursive: true });
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
   git('init', '--quiet');
+  git('config', 'core.autocrlf', 'false');
   const file = join(root, 'file.txt');
   writeFileSync(file, 'one\n');
   writeFileSync(join(root, '.gitignore'), 'ignored\n');
@@ -179,17 +180,19 @@ test('local diff separates staged and unstaged reversals, shows untracked files,
   git('add', 'file.txt');
   writeFileSync(file, 'one\n');
   writeFileSync(join(root, 'ignored'), 'hidden file');
-  writeFileSync(join(root, '.gitattributes'), '*.txt filter=mock\n');
+  writeFileSync(join(root, '.gitattributes'), '*.txt filter=mock\n*.dat -text\n');
   git('config', 'filter.mock.clean', 'echo bad > filter-ran; cat');
   git('config', 'core.autocrlf', 'true');
   git('config', 'core.safecrlf', 'warn');
   writeFileSync(join(root, '-文 件.txt'), 'untracked text\x1b[2J\n');
+  writeFileSync(join(root, 'windows.dat'), 'one\r\ntwo  \r\n');
   const before = git('ls-files', '-s');
   const rows = await collectDiff(ctx.cwd);
   const text = rows.join('\n');
   assert.match(text, /Staged\n[\s\S]*-one\n\+two\nUnstaged\n[\s\S]*-two\n\+one\nUntracked/);
   assert.match(text, /-文 件\.txt/);
   assert.match(text, /untracked text/);
+  assert.match(text, /\+one\n\+two  (?:\n|$)/);
   assert.doesNotMatch(text, /hidden file|\x1b/);
   assert.equal(git('ls-files', '-s'), before);
   assert.ok(!existsSync(join(root, 'filter-ran')));

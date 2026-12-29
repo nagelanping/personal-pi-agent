@@ -91,11 +91,7 @@ function replaceSync(staging: string, target: string): void {
       !WINDOWS_REPLACE_CODES.has(error.code)
     )
       throw error;
-    try {
-      unlinkSync(target);
-    } catch {
-      /* no previous target to clear */
-    }
+    // A second sharing violation must not cost the previous snapshot or rotated log.
     renameSync(staging, target);
   }
 }

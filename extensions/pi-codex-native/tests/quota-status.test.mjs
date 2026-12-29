@@ -22,8 +22,12 @@ const payload = {
 async function fixture(t) {
   const temp = mkdtempSync(join(tmpdir(), 'pi-quota-'));
   const old = process.env.PI_CODING_AGENT_DIR;
+  const oldWebRun = process.env.PI_CODEX_WEB_RUN_BIN;
+  process.env.PI_CODEX_WEB_RUN_BIN = process.execPath; // Quota tests must never start a Cargo build.
   process.env.PI_CODING_AGENT_DIR = temp;
   t.after(() => {
+    if (oldWebRun === undefined) delete process.env.PI_CODEX_WEB_RUN_BIN;
+    else process.env.PI_CODEX_WEB_RUN_BIN = oldWebRun;
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = old;
     rmSync(temp, { recursive: true, force: true });

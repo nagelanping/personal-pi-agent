@@ -43,6 +43,8 @@ Run `npm ci --omit=dev --legacy-peer-deps --ignore-scripts` from this extension 
 
 Paste a path and ask a question, e.g. `How many voices are in ./meeting.wav?`. On supported Codex models the agent can choose `read_audio` for native listening or an available transcription tool. Mentioning a path alone does not trigger an automatic upload.
 
+On Windows, `/audio`, `read_audio` and `PI_CODEX_WEB_RUN_BIN` accept native paths, `file://` URLs and drive paths such as `/c/`, `/mnt/c/` and `/cygdrive/c/`. On Linux these drive prefixes remain ordinary directories.
+
 With `openai-codex/gpt-6.3-astra` selected, run `/audio "recording.wav" How many speakers are there?` in an idle interactive session. WAV, MP3, M4A, WebM and Ogg recordings go directly to Codex. The extension holds up to 50 MiB of audio in memory per session. Reattach after reload or resume; the saved prompt contains the filename and question, not the recording.
 
 Native video input is unavailable.
@@ -69,7 +71,11 @@ The background check uses only the official usage endpoint. It does not request 
 
 `web__run` needs a standalone `web-run` executable (`web-run.exe` on Windows). To use an existing build, set `PI_CODEX_WEB_RUN_BIN` to its full path before starting Pi. Cargo is not needed to run that executable.
 
-Without an override, the extension checks `<agent-dir>/native/web-run/<revision>/bin/`, then the development checkout, if present. If the checkout exists but has no build, run `cargo build --release -p web-run` there. If neither a managed build nor a checkout exists, the first call uses `cargo` on `PATH` to install `web-run` at the revision pinned in [resolve-binary.ts](src/tools/web-run/resolve-binary.ts).
+At interactive startup and `/reload`, the extension checks the override, then `<agent-dir>/native/web-run/<revision>/bin/`, then the development checkout. If the checkout exists but has no build, run `cargo build --release -p web-run` there. An invalid override produces a warning instead of a fallback install.
+
+With no executable or checkout, Pi checks `cargo` and `rustc` and builds `web-run` in the background using the [pinned revision](src/tools/web-run/resolve-binary.ts) and `--locked`. The first build needs network access unless Cargo has cached the sources. Pi stays usable during the build. A `web__run` call waits for the same build. Non-interactive sessions build only on first use.
+
+If the Rust toolchain is unavailable, Pi shows one warning instead of installing Rust. Install [Rust](https://rustup.rs/) or set `PI_CODEX_WEB_RUN_BIN` and restart Pi. If the environment is already up to date, `/reload` retries the build.
 
 ## Cache diagnostic log permissions
 
@@ -77,6 +83,6 @@ On Windows, new diagnostic logs inherit access permissions from their containing
 
 ## Run the tests
 
-From this extension directory, run `node --test "tests/*.test.mjs"`. The tests default to Pi's Bun global installation under your home directory. To test another installation, set `PI_TEST_HOST_ROOT` to its `node_modules` directory, or set `PI_ROOT` to the `@earendil-works/pi-coding-agent` package directory. `PI_ROOT` takes precedence. The test host must also provide the sibling `pi-ai` and `pi-tui` packages.
+From this extension directory, run `node --test "tests/*.test.mjs"`. The tests look for Pi in Bun's global installation (`BUN_INSTALL`, default `~/.bun`), then in `NODE_PATH` when available, including paths set by pnpm's Pi launcher. To select an installation, set `PI_TEST_HOST_ROOT` to its `node_modules` directory or `PI_ROOT` to the `@earendil-works/pi-coding-agent` package directory. `PI_ROOT` takes precedence. The test host must also provide the sibling `pi-ai` and `pi-tui` packages.
 
 From `~/.pi/agent`, run `node extensions/tests/run.mjs pi-codex-native hashline-apply-patch` to include the offline transport and hashline integration tests.
