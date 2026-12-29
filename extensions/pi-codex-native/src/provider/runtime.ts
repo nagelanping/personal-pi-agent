@@ -13,7 +13,8 @@ import type {
 	SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { assertCompactionReplayAllowed } from "../compaction/request-guard.ts";
+import { guardCompactionReplay } from "../compaction/request-guard.ts";
+import { prepareReplayTranscript } from "../compaction/payload-rewrite.ts";
 import { recoveryWindow, verifyRecoveryRequest } from "../contributions/context-recovery.ts";
 import { getCodexNativeSettings, type CodexNativeSettings } from "../settings.ts";
 import {
@@ -366,7 +367,10 @@ export class CodexProviderRuntime {
 				const nonRoot = isNonRootAgent(entries);
 				const allowed = (tool: { name: string }) =>
 					conversationToolAllowed(tool.name, requestModel.id, nonRoot, settings);
-				const transcript = normalizeContext(requestContext);
+				const normalized = normalizeContext(requestContext);
+				const transcript = requestOptions?.onPayload && !requestOptions.canonicalCompaction
+					? prepareReplayTranscript(normalized, requestModel, entries, window)
+					: normalized;
 				const tools = getCurrentTools(transcript.messages).filter(allowed);
 				let body = buildRequestBody(
 					requestModel,
@@ -383,12 +387,13 @@ export class CodexProviderRuntime {
 					},
 					requestOptions,
 				);
-				const nextBody = requestOptions?.onPayload
-					? await awaitWithAbort(requestOptions.signal, () => requestOptions.onPayload?.(body, requestModel))
-					: undefined;
+				if (requestOptions?.onPayload) {
+					body = await guardCompactionReplay(async () => {
+						const next = await awaitWithAbort(requestOptions.signal, () => requestOptions.onPayload?.(body, requestModel));
+						return next === undefined ? body : next as ResponsesBody;
+					});
+				}
 				requestOptions?.signal?.throwIfAborted();
-				if (nextBody !== undefined) body = nextBody as ResponsesBody;
-				assertCompactionReplayAllowed(body);
 				const history = manager && this.recordReasoningContext
 					? reasoningHistory(entries)
 					: sessionId ? (this.reasoningRequests.get(sessionId) ?? []) : [];

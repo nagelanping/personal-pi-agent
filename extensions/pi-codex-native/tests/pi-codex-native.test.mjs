@@ -1085,6 +1085,74 @@ test("remote compaction failure only permits Pi fallback with a readable prior s
   assert.match(notifications.at(-1), /Pi compaction will run/);
 });
 
+test("only a verified active checkpoint locks the prompt; real history and request controls stay live", async t => {
+  const { handlers, ctx, branch, checkpoint, payload } = await nativeCompactionFixture(t);
+  const { buildSessionProjection } = await importPi("dist/index.js");
+  const { serializeMessagesToResponsesInput } = await importCodexModule("compaction/serializer.ts");
+  const { assertCompactionReplayAllowed } = await importCodexModule("compaction/request-guard.ts");
+  const entry = branch[0];
+  const user = text => ({ role: "user", content: [{ type: "input_text", text }] });
+  const dev = content => ({ role: "developer", content });
+  entry.summary = "[OpenAI native compaction checkpoint]";
+  entry.systemMessage = { role: "system", content: "legacy", sections: { env: "Linux" }, toolsAdded: [{ name: "gone" }] };
+  branch.push({
+    type: "message", id: "tail", parentId: entry.id, timestamp: entry.timestamp,
+    message: { role: "user", content: "<skill>quoted by the user</skill>", timestamp: 5 },
+  });
+  const history = serializeMessagesToResponsesInput(ctx.model, buildSessionProjection(branch).messages);
+  const agents = user("# AGENTS.md instructions for /new\n<INSTRUCTIONS>new</INSTRUCTIONS>");
+  const suffix = dev("live reminder");
+  const request = {
+    ...payload, tools: [{ name: "current" }], reasoning: { effort: "high" },
+    input: [dev("new"), agents, ...history, suffix],
+  };
+  const send = (body = request) => handlers.get("before_provider_request")({ payload: body }, ctx);
+  const legacy = await send();
+  assert.deepEqual(legacy, {
+    ...request, instructions: "legacy\n\nLinux", input: [checkpoint, history.at(-1), suffix],
+  });
+  const lock = { version: 1, instructions: "", leadingInput: [dev("saved"), user("saved context")] };
+  entry.details.promptLock = lock;
+  const next = await send();
+  assert.deepEqual(next, {
+    ...request, instructions: "", input: [...lock.leadingInput, checkpoint, history.at(-1), suffix],
+  });
+  next.input[1].content[0].text = "mutated";
+  assert.equal(lock.leadingInput[1].content[0].text, "saved context");
+  const instructions = "You are a context summarization assistant. Help write summaries.";
+  assert.deepEqual((await send({ ...request, instructions })).input,
+    [...lock.leadingInput, checkpoint, history.at(-1), suffix]);
+  for (const extra of [
+    { previous_response_id: "other" }, { conversation: "other" }, { max_output_tokens: 1 },
+    { instructions }, { client_metadata: { session_id: "other" } },
+  ]) {
+    assert.equal(await send({ ...payload, ...extra }), undefined);
+  }
+  const altered = await send({ ...request, input: [history[0], dev("unknown middle item"), ...history.slice(1)] });
+  assert.throws(() => assertCompactionReplayAllowed(altered), /expected-pi-replay-mismatch/);
+  branch.push({ ...entry, id: "local", parentId: "tail", summary: "Local", details: {} });
+  assert.equal(await send(), undefined);
+  branch.pop();
+  assert.equal((await send()).instructions, "");
+  branch.length = 0;
+  assert.equal(await send(), undefined);
+});
+
+test("invalid prompt locks cannot provide tools or supersede the latest checkpoint", async t => {
+  const { branch } = await nativeCompactionFixture(t);
+  const { resolveLatestNativeCompactionEntry } = await importCodexModule("compaction/details-store.ts");
+  const lock = { version: 1, instructions: "original", leadingInput: [] };
+  branch[0].details.promptLock = lock;
+  for (const bad of [
+    { ...lock, version: 2 }, { ...lock, instructions: null },
+    { ...lock, leadingInput: [{ role: "developer", content: "new", tools: [] }] },
+    { ...lock, leadingInput: [{ role: "user", content: [{ type: "input_image", image_url: "other" }] }] },
+  ]) {
+    const latest = { ...branch[0], id: "bad", parentId: "cmp", details: { ...branch[0].details, promptLock: bad } };
+    assert.equal(resolveLatestNativeCompactionEntry([...branch, latest]).ok, false);
+  }
+});
+
 test("opaque checkpoints block once per entry and preserve late results on retry", async (t) => {
   const { handlers, ctx, branch, payload, notifications } = await nativeCompactionFixture(t);
   const { assertCompactionReplayAllowed } = await importCodexModule("compaction/request-guard.ts");
@@ -1129,6 +1197,13 @@ test("recovery blocks once per window and retries replay after repair", async (t
     ...payload,
     input: [{ role: "user", content: [{ type: "input_text", text: `Current window: ${window.id}` }] }],
   };
+  for (const item of [
+    { type: "function_call_output", output: `Current window: ${window.id}` },
+    { role: "user", content: `Summarize: Current window: ${window.id}` },
+    { role: "user", content: `Current window: ${window.id}-other` },
+  ]) {
+    assert.equal(await handlers.get("before_provider_request")({ payload: { ...payload, input: [item] } }, ctx), undefined);
+  }
   const blocked = await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx);
   assert.throws(() => assertCompactionReplayAllowed(blocked), /Request blocked: recovery window checkpoint/);
   assert.equal(await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx), undefined);
@@ -1143,6 +1218,15 @@ test("recovery blocks once per window and retries replay after repair", async (t
   const replay = await handlers.get("before_provider_request")({ payload: recoveryPayload }, ctx);
   assert.doesNotThrow(() => assertCompactionReplayAllowed(replay));
   assert.deepEqual(replay.input, [checkpoint, ...recoveryPayload.input]);
+
+  const promptLock = { version: 1, instructions: "window prompt", leadingInput: [{ role: "developer", content: "saved" }] };
+  window.providerCheckpoint = JSON.stringify({ ...branch[0].details, promptLock });
+  const changed = { ...recoveryPayload, input: [{ role: "developer", content: "changed" }, ...recoveryPayload.input] };
+  assert.deepEqual(await handlers.get("before_provider_request")({ payload: changed }, ctx), {
+    ...changed, instructions: promptLock.instructions,
+    input: [...promptLock.leadingInput, checkpoint, ...recoveryPayload.input],
+  });
+  assert.equal(await handlers.get("before_provider_request")({ payload }, ctx), undefined);
 });
 
 test("the provider surfaces a blocked replay before SSE or WebSocket can send", async () => {

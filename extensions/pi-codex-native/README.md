@@ -19,6 +19,10 @@ In `/diff`, use the arrow keys to scroll and pan, Page Up/Down to jump, Home/End
 
 ## Working through a long task
 
+After native Codex compaction, Pi saves the system instructions and leading developer and context messages in the session file alongside the checkpoint. `pi --resume`, `pi -c`, `/reload` and subsequent native compactions reuse that prompt on the active branch. Edits to `AGENTS.md` or the system prompt take effect in a new session (`/new`). Available tools, reasoning settings and new messages remain live.
+
+The lock follows the latest compaction on the branch. Returning to a point before it or replacing it with a local summary stops using that checkpoint. For older checkpoints, the extension can recover the text of Pi's saved system message if present, but cannot reconstruct an unsaved provider prompt.
+
 `/persistent on` applies to the next model request. It does not start a background service or keep Pi running after the turn ends. The model can check UTC time with `clock.curr_time` or wait with `clock.sleep` (1 ms to 12 hours). New queued input interrupts the wait without consuming the message. Pi cancellation aborts the tool. `/codex sleepTool off` removes it. Automatic time reminders are separate: `/codex currentTimeReminder off` disables them.
 
 In the main interactive terminal, `send_message_to_user_async` displays a message without pausing the turn. GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol also have `request_user_input_async`. Reply in Pi's editor. Suggested answers are displayed as text, not a modal selector. Delivery does not imply approval. `/codex sendMessageToUserAsync off` disables both tools. They are not offered to headless sessions.

@@ -10,14 +10,18 @@ import {
 	type ExtensionContext,
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
-import { contextRecoveryActive, recoveryWindow } from "../contributions/context-recovery.ts";
+import { contextRecoveryActive, isWindowReminder, recoveryWindow } from "../contributions/context-recovery.ts";
 import { type CodexNativeSettings, getCodexNativeSettings } from "../settings.ts";
 import { PERSISTENT_EFFORT } from "../provider/conversation-policy.ts";
-import { type PromptEnvelope, resolveCurrentPromptEnvelope } from "../prompt-envelope.ts";
+import { ultraEffort } from "../provider/ultra-mode.ts";
+import { resolveCurrentPromptEnvelope } from "../prompt-envelope.ts";
 import { serializeDeveloperMessage } from "../prompt-payload-adapter.ts";
-import { resolveLatestNativeCompactionEntry } from "./details-store.ts";
+import { resolveLatestNativeCompactionEntry, savedPromptLock } from "./details-store.ts";
 import {
 	filterNativeCompactionContextMessages,
+	hasReplaySummary,
+	leadingPromptLength,
+	protectNativePrompt,
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
 } from "./payload-rewrite.ts";
@@ -39,6 +43,7 @@ import {
 	createNativeCompactionDetails,
 	createNativeCompactionShimResult,
 	NATIVE_COMPACTION_SHIM_SUMMARY,
+	type NativePromptLock,
 } from "./types.ts";
 
 const reportedReplayFailures = new Map<string, Set<string>>();
@@ -113,6 +118,13 @@ function cloneWindow(window: readonly unknown[]): ResponsesInputItem[] | undefin
 	return window.map((item) => structuredClone(item) as ResponsesInputItem);
 }
 
+function looksLikeAuxiliaryRequest(payload: Record<string, unknown>): boolean {
+	// Match Pi's summarizer and the small probes ignored by context-manager.
+	if (typeof payload.max_output_tokens === "number" && payload.max_output_tokens <= 16) return true;
+	return typeof payload.instructions === "string" &&
+		/^\s*(?:you are a )?context summarization assistant\b/i.test(payload.instructions);
+}
+
 function requiresNativeReplay(latest: ReturnType<typeof resolveLatestNativeCompactionEntry>): boolean {
 	const entry = latest.ok ? latest.entry : latest.latestCompaction;
 	if (!entry) return false;
@@ -139,22 +151,21 @@ function handleNativeFailure(
 	return undefined;
 }
 
-function responseText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map((item) => (isRecord(item) && item.type === "input_text" && typeof item.text === "string" ? item.text : ""))
-		.join("\n");
-}
-
-function withoutStalePromptEnvelope(input: readonly ResponsesInputItem[]): ResponsesInputItem[] {
-	return input.filter((item) => {
-		if (!isRecord(item)) return true;
-		const record = item as Record<string, unknown>;
-		const text = responseText(record.content);
-		if (record.role === "developer" && text.startsWith('<pi_system_prompt_developer_message id="')) return false;
-		return record.role !== "user" || !text.startsWith("# AGENTS.md instructions for ");
+function currentPrompt(ctx: ExtensionContext, pi: ExtensionAPI): NativePromptLock | undefined {
+	const { serviceAvailable, envelope } = resolveCurrentPromptEnvelope(ctx.sessionManager.getSessionId(), {
+		provider: ctx.model?.provider,
+		activeTools: pi.getActiveTools(),
+		cwd: ctx.cwd,
 	});
+	if (serviceAvailable && !envelope) return undefined;
+	const leadingInput: NativePromptLock["leadingInput"] = [];
+	for (const message of envelope?.developerMessages ?? []) {
+		leadingInput.push({ role: "developer", content: serializeDeveloperMessage(message) });
+	}
+	for (const message of envelope?.contextualUserMessages ?? []) {
+		leadingInput.push({ role: "user", content: [{ type: "input_text", text: message.content }] });
+	}
+	return { version: 1, instructions: envelope?.systemPrompt ?? ctx.getSystemPrompt(), leadingInput };
 }
 
 function reasoningOptions(pi: ExtensionAPI, model: Model<Api>): NativeCompactionRequestOptions["reasoning"] {
@@ -173,6 +184,8 @@ function activeTools(pi: ExtensionAPI) {
 function compactionRequestOptions(pi: ExtensionAPI, model: Model<Api>, settings: CodexNativeSettings): NativeCompactionRequestOptions {
 	// Compaction skips the ordinary prompt injection, but uses the same effective effort.
 	if (settings.reasoningMode === "persistent") return { reasoning: { effort: PERSISTENT_EFFORT, summary: "auto" } };
+	const ultra = settings.reasoningMode === "ultra" && ultraEffort(model.id);
+	if (ultra) return { reasoning: { effort: ultra, summary: "auto" } };
 	const reasoning = reasoningOptions(pi, model);
 	return {
 		...(reasoning ? { reasoning } : {}),
@@ -183,50 +196,30 @@ function compactionInput(
 	ctx: ExtensionContext,
 	runtime: NativeCompactionRuntime,
 	latest: ReturnType<typeof resolveLatestNativeCompactionEntry>,
-	envelope: PromptEnvelope | undefined,
+	instructions: string,
 	windowMessages?: AgentMessage[],
+	windowCheckpoint?: ReturnType<typeof replayWindowCheckpoint>,
 ): { request: NativeCompactionRequestBody; compactedKeptWindow: boolean } | undefined {
-	const instructions = envelope?.systemPrompt ?? ctx.getSystemPrompt();
-	const promptEnvelope: ResponsesInputItem[] = envelope
-		? [
-				...envelope.developerMessages.map((message) => ({
-					role: "developer",
-					content: serializeDeveloperMessage(message),
-				})),
-				...envelope.contextualUserMessages.map((message) => ({
-					role: "user",
-					content: [{ type: "input_text", text: message.content }],
-				})),
-			]
-		: [];
 	if (windowMessages && !latest.ok) {
 		const request = serializeMessagesToCompactRequest({
 			model: runtime.currentModel,
-			messages: windowMessages,
+			messages: filterNativeCompactionContextMessages(windowMessages),
 			instructions,
 		});
 		return {
-			request: {
-				...request,
-				input: replayWindowCheckpoint(
-					recoveryWindow(ctx.sessionManager.getSessionId())?.providerCheckpoint,
-					runtime.currentModel,
-					[...promptEnvelope, ...request.input],
-				),
-			},
+			request: { ...request, input: [...(windowCheckpoint?.compactedWindow ?? []), ...request.input] },
 			compactedKeptWindow: true,
 		};
 	}
 	if (latest.ok) {
 		const compactedWindow = cloneWindow(latest.entry.details?.compactedWindow ?? []);
-		if (!compactedWindow) return undefined;
+		if (!compactedWindow || compactedWindow.filter(canonicalCompactionOutput).length !== 1) return undefined;
 		return {
 			request: {
 				model: runtime.model,
 				instructions,
 				input: [
-					...promptEnvelope,
-					...withoutStalePromptEnvelope(compactedWindow),
+					...compactedWindow,
 					...serializeLiveTailToResponsesInput({
 						model: runtime.currentModel,
 						branchEntries: ctx.sessionManager.getBranch(),
@@ -245,10 +238,7 @@ function compactionInput(
 		messages: filterNativeCompactionContextMessages(session.messages),
 		instructions,
 	});
-	return {
-		request: { ...request, input: [...promptEnvelope, ...request.input] },
-		compactedKeptWindow: true,
-	};
+	return { request, compactedKeptWindow: true };
 }
 
 async function handleBeforeCompact(
@@ -266,7 +256,8 @@ async function handleBeforeCompact(
 	const settings = getSettings(ctx.sessionManager.getSessionId());
 	const fallbackCompaction = !windowMessages && settings.fallbackCompaction;
 	const portableCompaction = !windowMessages && settings.portableCompaction;
-	const branch = windowMessages && recoveryWindow(ctx.sessionManager.getSessionId()) ? [] : ctx.sessionManager.getBranch();
+	const window = windowMessages ? recoveryWindow(ctx.sessionManager.getSessionId()) : undefined;
+	const branch = window ? [] : ctx.sessionManager.getBranch();
 	const prior = resolveLatestNativeCompactionEntry(branch);
 	const resolution = await resolveNativeCompactionEnvironment(ctx, hooks);
 	if (!resolution.ok) {
@@ -289,14 +280,13 @@ async function handleBeforeCompact(
 			prior,
 		);
 	}
-	let envelope: PromptEnvelope | undefined;
+	let prompt: NativePromptLock | undefined;
+	let windowCheckpoint: ReturnType<typeof replayWindowCheckpoint>;
 	try {
-		const currentEnvelope = resolveCurrentPromptEnvelope(ctx.sessionManager.getSessionId(), {
-			provider: ctx.model?.provider,
-			activeTools: pi.getActiveTools(),
-			cwd: ctx.cwd,
-		});
-		if (currentEnvelope.serviceAvailable && !currentEnvelope.envelope) {
+		windowCheckpoint = replayWindowCheckpoint(window?.providerCheckpoint, runtime.currentModel);
+		const saved = latest.ok ? savedPromptLock(latest.entry) : windowCheckpoint?.promptLock;
+		prompt = saved ?? currentPrompt(ctx, pi);
+		if (!prompt) {
 			return handleNativeFailure(
 				ctx,
 				"The current prompt envelope is not available yet.",
@@ -304,21 +294,20 @@ async function handleBeforeCompact(
 				latest,
 			);
 		}
-		envelope = currentEnvelope.envelope;
 	} catch (error) {
 		notify(
 			ctx,
-			`Current prompt envelope could not be built (${error instanceof Error ? error.message : String(error)}); compaction was cancelled.`,
+			`Compaction prompt could not be restored (${error instanceof Error ? error.message : String(error)}); compaction was cancelled.`,
 		);
 		return { cancel: true };
 	}
-	const built = compactionInput(ctx, runtime, latest, envelope, windowMessages);
+	const built = compactionInput(ctx, runtime, latest, prompt.instructions, windowMessages, windowCheckpoint);
 	if (!built || built.request.input.length === 0) {
 		notify(ctx, "Remote compaction had no replayable conversation input; compaction was cancelled.");
 		return { cancel: true };
 	}
 	if (event.customInstructions?.trim()) {
-		notify(ctx, "Remote compaction uses the active system prompt and ignores custom /compact guidance.", "warning");
+		notify(ctx, "Remote compaction ignores custom /compact guidance.", "warning");
 	}
 	// A standalone summary cannot fill a gap left by an earlier opaque-only checkpoint.
 	const portable =
@@ -337,6 +326,7 @@ async function handleBeforeCompact(
 			runtime,
 			modelRegistry: ctx.modelRegistry,
 			context,
+			leadingInput: prompt.leadingInput,
 			promptInput: built.request.input,
 			requestOptions: compactionRequestOptions(pi, runtime.currentModel, settings),
 			tokensBefore: event.preparation?.tokensBefore ?? ctx.getContextUsage()?.tokens ?? 0,
@@ -368,9 +358,8 @@ async function handleBeforeCompact(
 			api: runtime.api,
 			model: runtime.model,
 			baseUrl: runtime.baseUrl,
-			compactedWindow: result.replayBody.input.filter(
-				(item) => !isRecord(item) || item.type !== "configuration_update",
-			),
+			compactedWindow: result.compactedWindow,
+			promptLock: result.promptLock,
 			compactResponseId: result.responseId,
 			createdAt: result.createdAt,
 			usage: result.usage,
@@ -409,16 +398,33 @@ async function handleBeforeProviderRequest(
 	if (ctx.model?.provider !== "openai-codex" || ctx.model.api !== "openai-codex-responses") return undefined;
 	const payload = event.payload;
 	if (!isRecord(payload)) return undefined;
-	const window = recoveryWindow(ctx.sessionManager.getSessionId());
+	// Independent summaries and probes may share the hook chain. They must
+	// neither inherit the checkpoint nor spend the main turn's failure guard.
+	const sessionId = ctx.sessionManager.getSessionId();
+	if (payload.previous_response_id != null || payload.conversation != null) return;
+	const metadata = payload.client_metadata;
+	if (isRecord(metadata) && typeof metadata.session_id === "string" && metadata.session_id !== sessionId) return;
+	const window = recoveryWindow(sessionId);
 	if (window) {
 		if (!window.providerCheckpoint || !Array.isArray(payload.input)) return;
-		// Isolated summarization requests must not inherit the main session's encrypted history.
-		if (!JSON.stringify(payload.input).includes(`Current window: ${window.id}`)) return;
+		const boundary = leadingPromptLength(payload.input, (item) => isWindowReminder(item, window.id));
+		if (!isWindowReminder(payload.input[boundary], window.id)) return;
 		try {
 			if (payload.model !== ctx.model.id) throw new Error("The request model does not match the selected model");
+			const saved = replayWindowCheckpoint(window.providerCheckpoint, ctx.model);
+			if (!saved) return undefined;
+			const { promptLock, compactedWindow } = saved;
+			const prefix = promptLock ? boundary : leadingPromptLength(payload.input);
+			const tail = payload.input.slice(prefix);
+			if (promptLock) protectNativePrompt(ctx.model.id, promptLock, compactedWindow, tail);
 			return {
 				...payload,
-				input: replayWindowCheckpoint(window.providerCheckpoint, ctx.model, payload.input),
+				...(promptLock ? { instructions: promptLock.instructions } : {}),
+				input: [
+					...(promptLock ? structuredClone(promptLock.leadingInput) : payload.input.slice(0, prefix)),
+					...structuredClone(compactedWindow),
+					...tail,
+				],
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -427,6 +433,10 @@ async function handleBeforeProviderRequest(
 	}
 	const branch = ctx.sessionManager.getBranch();
 	const latest = resolveLatestNativeCompactionEntry(branch);
+	// The main agent can itself be a summarizer. Its real history takes
+	// precedence over heuristics; the full parity check still runs below.
+	if (looksLikeAuxiliaryRequest(payload) &&
+		(!latest.ok || !hasReplaySummary(ctx.model, payload.input, latest.entry))) return;
 	const failed = (reason: string) => {
 		const message = `Remote compaction checkpoint could not be replayed (${reason}).`;
 		const entry = latest.ok ? latest.entry : latest.latestCompaction;
@@ -459,7 +469,13 @@ async function handleBeforeProviderRequest(
 			branchEntries: branch,
 			compactionEntry: matching.entry,
 		});
-		if (rewrite.ok) return rewrite.rewrittenPayload;
+		if (rewrite.ok) {
+			const lock = savedPromptLock(matching.entry);
+			if (lock) {
+				protectNativePrompt(runtime.model, lock, matching.entry.details.compactedWindow, rewrite.segments.postCompactionTail.input);
+			}
+			return rewrite.rewrittenPayload;
+		}
 		const detail = rewrite.parity?.mismatches.slice(0, 3).join("; ");
 		return failed(detail ? `${rewrite.reason}: ${detail}` : rewrite.reason);
 	} catch (error) {

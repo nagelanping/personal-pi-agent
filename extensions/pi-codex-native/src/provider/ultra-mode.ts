@@ -30,12 +30,17 @@ export function ultraEffort(model: string) {
 export function ultraRequest(body: ResponsesBody, subagentAvailable: boolean): ResponsesBody {
 	const effort = ultraEffort(body.model);
 	if (!effort) return body;
-	// Keep the policy in the request prefix, not the saved conversation or the persistent-mode history.
+	// The policy is dynamic. Never prepend it to a locked compaction prefix.
 	const delegate = subagentAvailable && body.tool_choice !== "none" &&
 		body.tools?.some((tool) => tool && typeof tool === "object" && "name" in tool && tool.name === "subagent");
+	const input = delegate ? [...body.input] : body.input;
+	if (delegate) {
+		const checkpoint = input.findIndex((item) => item && typeof item === "object" && "type" in item && item.type === "compaction");
+		input.splice(checkpoint + 1, 0, { role: "developer", content: proactive });
+	}
 	return {
 		...body,
 		reasoning: { ...body.reasoning, effort },
-		input: delegate ? [{ role: "developer", content: proactive }, ...body.input] : body.input,
+		input,
 	};
 }

@@ -1,5 +1,16 @@
+import { getSystemMessageText } from "@earendil-works/pi-ai";
 import type { CompactionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { isNativeCompactionEntry, type NativeCompactionEntry, type NativeCompactionIdentity } from "./types.ts";
+import { isNativeCompactionEntry, type NativeCompactionEntry, type NativeCompactionIdentity, type NativePromptLock } from "./types.ts";
+
+export function savedPromptLock(entry: NativeCompactionEntry): NativePromptLock | undefined {
+	if (entry.details?.promptLock) return entry.details.promptLock;
+	// Older Pi checkpoints saved the transcript head, not the provider envelope.
+	// Recover its text only, never the old tool declarations.
+	if (entry.systemMessage) {
+		return { version: 1, instructions: getSystemMessageText(entry.systemMessage), leadingInput: [] };
+	}
+	return undefined;
+}
 
 type NativeCompactionEntryMatch = Partial<NativeCompactionIdentity>;
 

@@ -25,9 +25,21 @@ export type NativeCompactionIdentity = {
 	baseUrl: string;
 };
 
+// Only the static prompt sent to compaction. Never persist a provider request,
+// its credentials, or a tool loadout that may no longer be available.
+export type NativePromptLock = {
+	version: 1;
+	instructions: string;
+	leadingInput: Array<
+		| { role: "developer"; content: string }
+		| { role: "user"; content: [{ type: "input_text"; text: string }] }
+	>;
+};
+
 export type NativeCompactionDetails = NativeCompactionIdentity & {
 	strategy: NativeCompactionStrategy;
 	compactedWindow: unknown[];
+	promptLock?: NativePromptLock;
 	compactResponseId?: string;
 	createdAt: string;
 	requestMeta?: NativeCompactionRequestMeta;
@@ -38,6 +50,7 @@ export type NativeCompactionEntry = CompactionEntry<NativeCompactionDetails>;
 
 type CreateNativeCompactionDetailsInput = NativeCompactionIdentity & {
 	compactedWindow: unknown[];
+	promptLock?: NativePromptLock;
 	compactResponseId?: string;
 	createdAt?: string;
 	requestMeta?: NativeCompactionRequestMeta;
@@ -107,6 +120,17 @@ function isCompactedWindowItem(value: unknown): value is Record<string, unknown>
 	return isRecord(value) && Object.values(value).every(isStructuredValue);
 }
 
+export function isNativePromptLock(value: unknown): value is NativePromptLock {
+	if (!isRecord(value) || value.version !== 1 || typeof value.instructions !== "string") return false;
+	return Array.isArray(value.leadingInput) && value.leadingInput.every((item: unknown) => {
+		if (!isRecord(item) || Object.keys(item).length !== 2) return false;
+		if (item.role === "developer") return typeof item.content === "string";
+		if (item.role !== "user" || !Array.isArray(item.content) || item.content.length !== 1) return false;
+		const part = item.content[0];
+		return isRecord(part) && Object.keys(part).length === 2 && part.type === "input_text" && typeof part.text === "string";
+	});
+}
+
 function isNativeCompactionRequestMeta(value: unknown): value is NativeCompactionRequestMeta {
 	if (!isRecord(value)) {
 		return false;
@@ -150,6 +174,7 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 		isNativeCompactionIdentity(candidate) &&
 		Array.isArray(candidate.compactedWindow) &&
 		candidate.compactedWindow.every(isCompactedWindowItem) &&
+		(candidate.promptLock === undefined || isNativePromptLock(candidate.promptLock)) &&
 		isNonEmptyString(candidate.createdAt) &&
 		(candidate.compactResponseId === undefined || isNonEmptyString(candidate.compactResponseId)) &&
 		(candidate.requestMeta === undefined || isNativeCompactionRequestMeta(candidate.requestMeta)) &&
@@ -169,6 +194,7 @@ export function createNativeCompactionDetails(input: CreateNativeCompactionDetai
 		model: normalizeString(input.model),
 		baseUrl: normalizeString(input.baseUrl),
 		compactedWindow: input.compactedWindow.map((item) => cloneStructuredValue(item)),
+		...(input.promptLock ? { promptLock: structuredClone(input.promptLock) } : {}),
 		compactResponseId: isNonEmptyString(input.compactResponseId) ? normalizeString(input.compactResponseId) : undefined,
 		createdAt: isNonEmptyString(input.createdAt) ? normalizeString(input.createdAt) : new Date().toISOString(),
 		requestMeta: input.requestMeta

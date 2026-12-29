@@ -1,7 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { normalizeBaseUrl } from "./runtime.ts";
 import { canonicalCompactionOutput } from "./remote-v2-history.ts";
-import { isNativeCompactionDetails } from "./types.ts";
+import { isNativeCompactionDetails, type NativePromptLock } from "./types.ts";
 import type { ResponsesInputItem } from "./serializer.ts";
 
 // type-boundary: provider checkpoint JSON stored opaquely by a context manager; isNativeCompactionDetails validates it before replay.
@@ -9,9 +9,8 @@ type StoredCheckpoint = unknown;
 export function replayWindowCheckpoint(
 	checkpoint: string | undefined,
 	model: Model<Api>,
-	input: readonly ResponsesInputItem[],
-): ResponsesInputItem[] {
-	if (!checkpoint) return [...input];
+): { compactedWindow: ResponsesInputItem[]; promptLock?: NativePromptLock } | undefined {
+	if (!checkpoint) return undefined;
 	const details: StoredCheckpoint = JSON.parse(checkpoint);
 	if (!isNativeCompactionDetails(details) || details.compactedWindow.filter(canonicalCompactionOutput).length !== 1)
 		throw new Error("Invalid provider context checkpoint; refusing to drop saved context");
@@ -36,10 +35,5 @@ export function replayWindowCheckpoint(
 					: "";
 		return !(content.trim().startsWith("<context_window>") && content.trim().endsWith("</context_window>"));
 	});
-	let prefix = 0;
-	for (const item of input) {
-		if (!("role" in item) || (item.role !== "developer" && item.role !== "system")) break;
-		prefix++;
-	}
-	return [...input.slice(0, prefix), ...structuredClone(retained), ...input.slice(prefix)];
+	return { compactedWindow: retained, promptLock: details.promptLock };
 }

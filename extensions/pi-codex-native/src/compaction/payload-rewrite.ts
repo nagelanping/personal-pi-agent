@@ -1,10 +1,11 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import { buildSessionProjection, type SessionEntry } from "@earendil-works/pi-coding-agent";
-const AUTO_COMPACT_STOP_MESSAGE =
-	"The previous request exceeded the model context window. The conversation was compacted. Continue from the compacted context.";
-import type { ResponsesCompatibleRequestPayload } from "./runtime.ts";
-import { isContextualUserText } from "./remote-v2-history.ts";
+import { collapseSystemMessages, type Api, type Model, type TranscriptContext } from "@earendil-works/pi-ai";
+import { buildSessionProjection, convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { isWindowReminder } from "../contributions/context-recovery.ts";
+import { resolveLatestNativeCompactionEntry, savedPromptLock } from "./details-store.ts";
+import { protectReplayedPrefix } from "./request-guard.ts";
+import { normalizeBaseUrl, type ResponsesCompatibleRequestPayload } from "./runtime.ts";
+import { canonicalCompactionOutput, isContextualUserText } from "./remote-v2-history.ts";
 import {
 	compareResponsesInputParity,
 	type ResponsesInputContentItem,
@@ -12,7 +13,10 @@ import {
 	type ResponsesInputMessageItem,
 	serializeMessagesToResponsesInput,
 } from "./serializer.ts";
-import type { NativeCompactionEntry } from "./types.ts";
+import type { NativeCompactionEntry, NativePromptLock } from "./types.ts";
+
+const AUTO_COMPACT_STOP_MESSAGE =
+	"The previous request exceeded the model context window. The conversation was compacted. Continue from the compacted context.";
 
 type FreshAuthoritativePreamble = {
 	instructions?: string;
@@ -238,6 +242,8 @@ function areEquivalentReplayItems(left: readonly unknown[], right: readonly unkn
 }
 
 function isNativeCompactionContextMessage(message: AgentMessage): boolean {
+	// The system text and the current tool declarations travel outside history.
+	if (message.role === "system") return false;
 	if (
 		message.role === "custom" &&
 		(message.customType === "codex-web-search-activity" ||
@@ -263,42 +269,71 @@ export function filterNativeCompactionContextMessages(messages: readonly AgentMe
 	return messages.filter(isNativeCompactionContextMessage);
 }
 
-function isPromptEnvelopeItem(item: unknown): item is ResponsesInputMessageItem {
+function isPromptEnvelopeItem(item: unknown, beforeHistory = false): item is ResponsesInputMessageItem {
+	if (!isRecord(item) || (item.type !== undefined && item.type !== "message")) return false;
 	if (!isResponsesInputMessageItem(item)) return false;
-	if (isPreambleRole(item.role)) return true;
-	if (item.role !== "user") return false;
-	if (typeof item.content === "string") return isContextualUserText(item.content);
+	const prompt = isPreambleRole(item.role) || beforeHistory;
+	if (typeof item.content === "string") return prompt || isContextualUserText(item.content);
 	return (
 		item.content.length > 0 &&
-		item.content.every((part) => part.type === "input_text" && isContextualUserText(part.text))
+		item.content.every((part) => part.type === "input_text" && (prompt || isContextualUserText(part.text)))
 	);
+}
+
+// A contextual user message may have no tag and may change completely. Only
+// treat it as a prompt before an independently identified history boundary.
+export function leadingPromptLength(input: readonly unknown[], boundary?: (item: unknown) => boolean): number {
+	let length = 0;
+	while (length < input.length && !boundary?.(input[length]) && isPromptEnvelopeItem(input[length], !!boundary)) length++;
+	return length;
+}
+
+// A later before_provider_request hook can replace instructions or prepend a
+// freshly generated envelope. Restore only that prefix, never the live tail.
+export function protectNativePrompt(
+	model: string,
+	lock: NativePromptLock,
+	window: readonly unknown[],
+	tail: readonly unknown[],
+): void {
+	const checkpoint = (item: unknown) => canonicalCompactionOutput(item) !== undefined;
+	const checkpointIndex = window.findIndex(checkpoint);
+	const history = [...window, ...structuredClone(tail)];
+	protectReplayedPrefix((body) => {
+		const start = body.input.findIndex(checkpoint) - checkpointIndex;
+		const prefix = body.input.slice(0, start);
+		if (
+			body.model !== model || body.previous_response_id != null || body.conversation != null ||
+			checkpointIndex < 0 || start < 0 || body.input.findLastIndex(checkpoint) !== start + checkpointIndex ||
+			!areEquivalentValues(body.input.slice(start, start + history.length), history) ||
+			!prefix.every((item) => isPromptEnvelopeItem(item, true))
+		) {
+			throw new Error("Request blocked: a later payload hook changed the native compaction checkpoint or history.");
+		}
+		if (body.instructions === lock.instructions && areEquivalentValues(prefix, lock.leadingInput)) return body;
+		return {
+			...body,
+			instructions: lock.instructions,
+			input: [...structuredClone(lock.leadingInput), ...body.input.slice(start)],
+		};
+	});
 }
 
 function extractFreshAuthoritativePreamble(
 	payload: ResponsesCompatibleRequestPayload,
+	lock: NativePromptLock | undefined,
+	history: readonly ResponsesInputItem[],
 ): FreshAuthoritativePreamble | undefined {
 	if (payload.instructions !== undefined && typeof payload.instructions !== "string") {
 		return undefined;
 	}
 
-	// Developer/system items in Pi's Responses payload are prompt-level instructions,
-	// not transcript entries from session history. Preserve them in the same leading
-	// or trailing position that Pi authored so provider-added suffix prompts like
-	// GPT-5's trailing developer "# Juice: 0 !important" survive replay unchanged.
-	let leadingBoundary = 0;
-	while (leadingBoundary < payload.input.length && isPromptEnvelopeItem(payload.input[leadingBoundary])) {
-		leadingBoundary += 1;
-	}
-
+	// Pi's summary is the first history item. Do not classify real user
+	// messages inside the expected history as contextual prompt markers.
+	const leadingBoundary = leadingPromptLength(payload.input, lock ? (item) => areEquivalentValues(item, history[0]) : undefined);
 	let trailingBoundary = payload.input.length;
-	while (trailingBoundary > leadingBoundary && isPromptEnvelopeItem(payload.input[trailingBoundary - 1])) {
+	while (trailingBoundary > leadingBoundary + history.length && isPromptEnvelopeItem(payload.input[trailingBoundary - 1])) {
 		trailingBoundary -= 1;
-	}
-
-	for (let index = leadingBoundary; index < trailingBoundary; index++) {
-		if (isPromptEnvelopeItem(payload.input[index])) {
-			return undefined;
-		}
 	}
 
 	try {
@@ -332,6 +367,43 @@ function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry): Agen
 		tokensBefore: entry.tokensBefore,
 		timestamp: new Date(entry.timestamp).getTime(),
 	} as AgentMessage;
+}
+
+export function hasReplaySummary(model: Model<Api>, input: unknown, entry: NativeCompactionEntry): boolean {
+	if (!Array.isArray(input)) return false;
+	const [summary] = serializeMessagesToResponsesInput(model, [createCompactionSummaryAgentMessage(entry)]);
+	return input.some((item) => areEquivalentValues(item, summary));
+}
+
+/** Fold Pi's section/tool deltas before they lose provenance as developer
+ * messages or additional_tools. Only the actual replay can install a lock. */
+export function prepareReplayTranscript(
+	transcript: TranscriptContext,
+	model: Model<Api>,
+	entries: readonly SessionEntry[],
+	window?: { id: string; providerCheckpoint?: string },
+): TranscriptContext {
+	if (!transcript.messages.some((message, index) => index > 0 && message.role === "system")) return transcript;
+	let boundary: (message: unknown) => boolean;
+	if (window?.providerCheckpoint) {
+		boundary = (message) => isWindowReminder(message, window.id);
+	} else {
+		if (window) return transcript;
+		const latest = resolveLatestNativeCompactionEntry(entries, {
+			provider: model.provider,
+			api: model.api,
+			baseUrl: normalizeBaseUrl(model.baseUrl),
+		});
+		if (!latest.ok) return transcript;
+		const [summary] = convertToLlm([createCompactionSummaryAgentMessage(latest.entry)]);
+		boundary = (message) => areEquivalentValues(message, summary);
+	}
+	for (const message of transcript.messages) {
+		if (message.role === "system") continue;
+		if (boundary(message)) return collapseSystemMessages(transcript);
+		if (message.role !== "user" || (Array.isArray(message.content) && message.content.some((part) => part.type !== "text"))) break;
+	}
+	return transcript;
 }
 
 function createReplaySlice(
@@ -395,14 +467,6 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		};
 	}
 
-	const freshPreamble = extractFreshAuthoritativePreamble(args.payload);
-	if (!freshPreamble) {
-		return {
-			ok: false,
-			reason: "unsupported-instructions",
-		};
-	}
-
 	const newerCompactionEntry = args.branchEntries.slice(boundaryIndex + 1).some((entry) => entry.type === "compaction");
 	if (newerCompactionEntry) {
 		return {
@@ -430,6 +494,9 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		...preCompactionKeptMessages,
 		...postCompactionTailMessages,
 	]);
+	const lock = savedPromptLock(args.compactionEntry);
+	const freshPreamble = extractFreshAuthoritativePreamble(args.payload, lock, serializedPiHistoryInput);
+	if (!freshPreamble) return { ok: false, reason: "unsupported-instructions" };
 	const freshPreambleCount = freshPreamble.leadingInput.length;
 	const trailingPreambleCount = freshPreamble.trailingInput.length;
 	const actualHistoryEnd = args.payload.input.length - trailingPreambleCount;
@@ -502,12 +569,15 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		actualPostCompactionTail,
 	);
 
+	const instructions = lock?.instructions ?? freshPreamble.instructions;
+	const leadingInput = lock ? structuredClone(lock.leadingInput) : freshPreamble.leadingInput;
+	const replayInput = [...leadingInput, ...compactedWindow, ...actualPostCompactionTail, ...freshPreamble.trailingInput];
 	return {
 		ok: true,
 		segments: {
 			boundaryIndex,
 			firstKeptEntryIndex,
-			instructions: freshPreamble.instructions,
+			instructions,
 			freshPreamble: freshPreamble.leadingInput,
 			trailingPreamble: freshPreamble.trailingInput,
 			compactionSummary: actualCompactionSummary,
@@ -515,22 +585,12 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 			compactedWindow,
 			postCompactionTail,
 			originalPiReplayInput,
-			replayInput: [
-				...freshPreamble.leadingInput,
-				...compactedWindow,
-				...actualPostCompactionTail,
-				...freshPreamble.trailingInput,
-			],
+			replayInput,
 		},
 		rewrittenPayload: {
 			...args.payload,
-			...(freshPreamble.instructions !== undefined ? { instructions: freshPreamble.instructions } : {}),
-			input: [
-				...freshPreamble.leadingInput,
-				...compactedWindow,
-				...actualPostCompactionTail,
-				...freshPreamble.trailingInput,
-			],
+			...(instructions !== undefined ? { instructions } : {}),
+			input: replayInput,
 		},
 	};
 }

@@ -128,22 +128,29 @@ test("T9: codex handoff only after native replay parity; kept prefix is not proo
     api: "openai-codex-responses",
   });
   const window = [{ type: "compaction", encrypted_content: "opaque" }];
+  const promptLock = {
+    version: 1,
+    instructions: "original\r\nprompt",
+    leadingInput: [{ role: "developer", content: "saved developer message" }],
+  };
   h.compact(
     "native",
-    { strategy: "openai-responses-compaction-v2", compactedWindow: window },
+    { strategy: "openai-responses-compaction-v2", compactedWindow: window, promptLock },
     "spec",
   );
   const before = structuredClone(h.branch);
   const payload = {
     model: "mock",
     stream: true,
-    input: structuredClone(window),
+    instructions: promptLock.instructions,
+    input: structuredClone([...promptLock.leadingInput, ...window]),
   };
   const send = async (p) =>
     (await h.emit("before_provider_request", { payload: p })).payload;
   const output = await send(await send(payload));
-  assert.deepEqual(output.input.slice(0, 1), window);
-  assert.equal(output.input.length, 2);
+  assert.equal(output.instructions, promptLock.instructions);
+  assert.deepEqual(output.input.slice(0, -1), [...promptLock.leadingInput, ...window]);
+  assert.equal(output.input.length, 3);
   const body = JSON.stringify(output);
   assert.match(body, /待取回.*spec/);
   assert.match(body, /migrate/);

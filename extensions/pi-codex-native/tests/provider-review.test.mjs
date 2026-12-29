@@ -304,9 +304,10 @@ test("completed tool args use the final item; unfinished tool calls do not set t
   assert.deepEqual(unfinished.content, []);
 });
 
-for (const [reasoningMode, effort] of [["pi", "high"], ["persistent", "disabled"]])
+for (const [reasoningMode, effort] of [["pi", "high"], ["persistent", "disabled"], ["ultra", "xhigh"]])
 test(`native compaction and prewarm use the effective ${reasoningMode} effort`, async (t) => {
   const { default: registerNativeCompaction } = await source("compaction/extension");
+  const selected = reasoningMode === "ultra" ? { ...model, id: "gpt-6.3-astra" } : model;
   const sessionId = `provider-review-compaction-${reasoningMode}`;
   const settings = id => ({ reasoningMode: id === sessionId ? reasoningMode : "pi" });
   const runtime = new CodexProviderRuntime({ getSettings: settings });
@@ -325,7 +326,7 @@ test(`native compaction and prewarm use the effective ${reasoningMode} effort`, 
       : toResponse(completed);
   };
   const ctx = {
-    model,
+    model: selected,
     cwd: process.cwd(),
     hasUI: true,
     ui: { notify: (message) => assert.fail(message) },
@@ -359,16 +360,17 @@ test(`native compaction and prewarm use the effective ${reasoningMode} effort`, 
   });
 
   // A regular Pi request can add context through before_provider_request via onPayload.
-  const prior = await runtime.streamSimple(model, { messages: [userMessage] }, {
+  const prior = await runtime.streamSimple(selected, { messages: [userMessage] }, {
     ...defaults, sessionId, fetch,
     onPayload: (body) => ({ ...body, reasoning: { effort: "low", summary: "detailed", context: "all_turns" } }),
   }).result();
   assert.equal(prior.stopReason, "stop", prior.errorMessage);
   const result = await handlers.get("session_before_compact")({ signal: new AbortController().signal }, ctx);
   assert.deepEqual(result.compaction.details.compactedWindow.at(-1), compactionItem);
+  assert.deepEqual(result.compaction.details.promptLock, { version: 1, instructions: "Test instructions", leadingInput: [] });
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[1].input.at(-1), { type: "compaction_trigger" });
-  assert.equal(sent[0].reasoning.effort, reasoningMode === "persistent" ? "disabled" : "low");
+  assert.equal(sent[0].reasoning.effort, reasoningMode === "pi" ? "low" : effort);
   assert.deepEqual(sent[1].reasoning, { effort, summary: "auto", context: "all_turns" });
   assert.deepEqual(prewarmed[0].reasoning, sent[1].reasoning);
 });

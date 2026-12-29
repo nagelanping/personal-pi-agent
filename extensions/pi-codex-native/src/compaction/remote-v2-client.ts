@@ -10,6 +10,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { NativeCompactionRuntime } from "./runtime.ts";
+import { isNativePromptLock, type NativePromptLock } from "./types.ts";
 import type { NativeCompactionRequestOptions, NativeCompactionRequestBody, ResponsesInputItem } from "./serializer.ts";
 import { resolveNativeCompactionRequestBudget, shrinkNativeCompactionRequestForEndpoint } from "./request-shrink.ts";
 import {
@@ -38,6 +39,8 @@ export type RemoteCompactionV2Result =
 			compaction: Record<string, unknown>;
 			responseId: string;
 			createdAt: string;
+			promptLock: NativePromptLock;
+			compactedWindow: Record<string, unknown>[];
 			replayBody: ResponsesBody;
 			usage?: RemoteCompactionV2Usage;
 	  }
@@ -52,6 +55,7 @@ export type ExecuteRemoteCompactionV2Options = {
 	runtime: NativeCompactionRuntime;
 	modelRegistry: ModelRegistry;
 	context: Context;
+	leadingInput: NativePromptLock["leadingInput"];
 	promptInput: readonly ResponsesInputItem[];
 	requestOptions: NativeCompactionRequestOptions;
 	tokensBefore: number;
@@ -202,7 +206,7 @@ async function runAttempt(
 			const promptInput = normalizeRemoteCompactionV2PromptInput(options.promptInput) as ResponsesInputItem[];
 			const request: NativeCompactionRequestBody = {
 				model: requestBody.model,
-				input: promptInput,
+				input: [...structuredClone(options.leadingInput), ...promptInput],
 				instructions: typeof requestBody.instructions === "string" ? requestBody.instructions : "",
 			};
 			const shrunk = await shrinkNativeCompactionRequestForEndpoint(request, {
@@ -262,16 +266,29 @@ async function runAttempt(
 			reason: "invalid-output",
 			errorMessage: "Responses compaction v2 did not expose the exact request body",
 		};
-	const sentPromptInput = sentRequestBody.input.slice(0, -1);
+	// The envelope is not conversation history. In particular an arbitrary
+	// context-user message must not be retained again as a real user turn.
+	const prefixLength = options.leadingInput.length;
+	const promptLock = {
+		version: 1,
+		instructions: sentRequestBody.instructions,
+		leadingInput: sentRequestBody.input.slice(0, prefixLength),
+	};
+	if (!isNativePromptLock(promptLock)) {
+		return { ok: false, reason: "invalid-output", errorMessage: "Invalid native compaction prompt" };
+	}
+	const compactedWindow = buildRemoteCompactionV2Window(sentRequestBody.input.slice(prefixLength, -1), compactions[0]!);
 	const replayBody: ResponsesBody = {
-		...structuredClone(sentRequestBody),
-		input: buildRemoteCompactionV2Window(sentPromptInput, compactions[0]!),
+		...sentRequestBody,
+		input: [...promptLock.leadingInput, ...compactedWindow],
 	};
 	return {
 		ok: true,
 		compaction: compactions[0]!,
 		responseId: completed.responseId,
 		createdAt: new Date().toISOString(),
+		promptLock,
+		compactedWindow,
 		replayBody,
 		usage: compactionUsage(completed),
 	};

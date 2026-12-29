@@ -7,7 +7,7 @@
 
 当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时：
 
-- **默认 `/compact`、`/compact -codex`（或 `--codex`）及自动压缩**：交由 `pi-codex-native` 执行服务端压缩。
+- **默认 `/compact`、`/compact -codex`（或 `--codex`）及自动压缩**：交由 `pi-codex-native` 执行服务端压缩。原生检查点随会话保存压缩时的系统提示词和前置上下文。`pi --resume`、`pi -c`、`/reload` 及再次原生压缩均沿用当前分支检查点中的提示词。要使用修改后的 `AGENTS.md`，可用 `/new` 新建会话。
 - **手动 `/compact -c` / `-nc`**：`pi-codex-native` 放行，由 `context-manager` 接管执行普通压缩（`-c` 优先复用已采集的 wire payload 前缀缓存，自动适配 Codex prompt envelope；`-nc` 直接执行原生本地压缩）。
 - **增量折叠（`context_status` / `fold_context` / `recall_context` / `/fold`）**：同样可用（`pi-codex-native` 0.3.13+ 的 replay parity 已基于 `buildSessionProjection` 兼容 `context_edit`）。若最新一条压缩为原生 Codex 服务端压缩，折叠活跃区自动从该压缩条目之后开始，不触碰已进入服务端 `compactedWindow` 的区间。
 

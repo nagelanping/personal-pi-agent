@@ -45,6 +45,20 @@ test('only an available subagent enables proactive delegation', () => {
   }
 });
 
+test('Ultra leaves the native checkpoint and its locked prefix together', () => {
+  const prefix = [
+    { role: 'developer', content: 'locked' },
+    { type: 'message', role: 'user', content: 'retained' },
+    { type: 'compaction', encrypted_content: 'checkpoint' },
+  ];
+  const request = { ...body, input: [...prefix, ...body.input] };
+  const active = ultraRequest(request, true);
+  assert.deepEqual(active.input.slice(0, prefix.length), prefix);
+  assert.match(active.input[prefix.length].content, /multi_agent_mode/);
+  assert.deepEqual(active.input.slice(prefix.length + 1), body.input);
+  assert.deepEqual(ultraRequest(request, false).input, [...prefix, ...body.input]);
+});
+
 test('Astra mode switches use native effort updates without leaking the policy', () => {
   const initial = reasoningRequest(body, [], 'initial');
   const active = reasoningRequest(ultraRequest(body, true), initial.entries, 'initial');
