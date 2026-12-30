@@ -394,7 +394,7 @@ test("context-manager compatibility with installed Pi", async () => {
       "utf8",
     ).replaceAll("\r\n", "\n");
     const patchedContext = installedSource("context.ts");
-    for (const version of ["26.0.2", "27.0.0"]) {
+    for (const version of ["26.0.2", "27.0.0", "27.0.1"]) {
       writeManifest(version);
       writeFileSync(subagentContext, "unpatched context");
       for (const source of ["npm:@gotgenes/pi-subagents", "cli"]) {
@@ -415,7 +415,8 @@ test("context-manager compatibility with installed Pi", async () => {
         writeFileSync(subagentPrompts, "unpatched prompts");
         await start();
         assert.match(extensionErrors.pop()?.error ?? "", /prompts patch not detected/);
-        writeFileSync(subagentPrompts, installedSource("prompts.ts").replaceAll("\n", "\r\n"));
+        // Only 27.0.0 needs a patched prompts.ts; the installed 27.0.1 uses upstream.
+        continue;
       }
       for (const [name, lineEnding] of [
         ["LF", "\n"],

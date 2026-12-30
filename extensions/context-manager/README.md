@@ -33,24 +33,24 @@ Pi 可以自动发现 `context-manager`。同时使用 `pi-cache-optimizer` 时�
 
 ### 子代理兼容补丁
 
-本机使用 `@gotgenes/pi-subagents@27.0.0` 和[对应的兼容补丁](compat/pi-subagents-27.0.0.patch)。默认不继承父对话，保留按任务显式开启的选项。补丁分别处理两种内容：
+本机使用 `@gotgenes/pi-subagents@27.0.1` 和[对应的兼容补丁](compat/pi-subagents-27.0.1.patch)。默认不继承父对话，可按任务显式开启。
 
-- 系统提示：识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段。子代理使用自己的模型和技能说明；工作目录不同时，按子代理所在项目加载规则。
+- 系统提示：27.0.1 原生识别 Pi 1.12 在 `<cwd>` 前生成的 `<model>` 段。子代理使用自己的模型和技能说明；工作目录不同时，按子代理所在项目加载规则。
 - 对话历史：只在开启 `inherit_context` 时读取 Pi 的分支投影，提取最近的用户、助手文字和当前压缩摘要，历史正文最多 24,000 个 UTF-16 代码单元。不复制 Codex 请求链或服务端压缩窗口。
 
 在 `~/.pi/agent` 下用 Git 检查安装副本。以下命令适用于 Bash 和 PowerShell：
 
 ```sh
-git apply --reverse --check --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-27.0.0.patch
+git apply --reverse --check --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-27.0.1.patch
 ```
 
-检查通过表示已安装，**无需重复应用**。为原版 27.0.0 安装时，先在下列命令中加 `--check` 预检；部分修改过的副本应先核对差异，不强行覆盖。
+检查通过表示已安装，**无需重复应用**。为原版 27.0.1 安装时，先在下列命令中加 `--check` 预检；部分修改过的副本应先核对差异，不强行覆盖。
 
 ```sh
-git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-27.0.0.patch
+git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-27.0.1.patch
 ```
 
-应用后重启 Pi。重装可能覆盖补丁；升级前需核实上游是否仍需适配。`context-manager` 可独立使用。若启动时通过 `subagents:settings` 定位到该包，会校验 27.0.0 的 `context.ts` 和 `prompts.ts`（换行统一为 LF 后计算 SHA-256）；旧版 26.0.2 仅校验前者。未知版本或校验失败会报错，但不会阻止启动。此时避免使用 `inherit_context`，并核对跨目录任务的项目规则。
+应用后重启 Pi。重装可能覆盖补丁；升级前需核实上游是否仍需适配。`context-manager` 可独立使用。若启动时通过 `subagents:settings` 定位到该包，会校验 `context.ts`（换行统一为 LF 后计算 SHA-256）。[27.0.0 补丁](compat/pi-subagents-27.0.0.patch)还需校验 `prompts.ts`。未知版本或校验失败会报错，但不会阻止启动。此时避免使用 `inherit_context`，并核对跨目录任务的项目规则。
 
 ## 目录结构
 
@@ -253,6 +253,6 @@ native 保留两次尝试：
 
 自动预览和一次性副本自动到期默认关闭。评估是否启用时，应在相同模型、工具版本和输入下比较完整任务的正确率、耗时和费用，计入回读、重试及缓存读写。首轮输入减少不代表整项任务更便宜。若出现调用与结果不配对、跨分支取证、保护项丢失或未决操作被重复执行，应停用对应策略并核查历史记录。
 
-集成测试和 `read-session.mjs` 默认在 Bun 的全局安装目录（`BUN_INSTALL`，默认 `~/.bun`）下查找 Pi，找不到时再检查 `NODE_PATH`，包括 pnpm 启动 Pi 时设置的目录。若需指定安装位置，可将 `PI_ROOT` 设为 `@earendil-works/pi-coding-agent` 的包目录，或将 `PI_TEST_HOST_ROOT` 设为包含该包的 `node_modules` 目录。两者同时设置时优先使用 `PI_ROOT`。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.0。
+集成测试和 `read-session.mjs` 默认在 Bun 的全局安装目录（`BUN_INSTALL`，默认 `~/.bun`）下查找 Pi，找不到时再检查 `NODE_PATH`，包括 pnpm 启动 Pi 时设置的目录。若需指定安装位置，可将 `PI_ROOT` 设为 `@earendil-works/pi-coding-agent` 的包目录，或将 `PI_TEST_HOST_ROOT` 设为包含该包的 `node_modules` 目录。两者同时设置时优先使用 `PI_ROOT`。两项集成测试都需要 agent 目录下已应用上述补丁的 `pi-subagents` 27.0.1。
 
 在 agent 目录执行 `node extensions/tests/run.mjs context-manager`，由统一入口按运行时分配用例。仅在调试缓存策略时单独启用 `CONTEXT_MANAGER_SELFTEST=1` 并使用 Bun 运行 `extensions/context-manager/index.ts`，分别检查默认环境与 `PI_CACHE_RETENTION=long`。

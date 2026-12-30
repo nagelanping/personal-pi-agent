@@ -9,6 +9,7 @@ const context = "a39db7e08f523ad0bf364ee7f2470dbb1d9abe773ecb629878b4a37d020eead
 const patches: Record<string, Record<string, string>> = {
   "26.0.2": { context },
   "27.0.0": { context, prompts: "33ac08a2bf99c00bdd17e492fa303070ec185316ab9940b3a44127d1f1f6486f" },
+  "27.0.1": { context },
 };
 
 export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
