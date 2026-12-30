@@ -1,8 +1,38 @@
 import type { ExtensionContext, SessionBoundaryDraft, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
 import { toolGroups } from "./groups.ts";
-import { operationState } from "./operations.ts";
+import { fingerprint, operationState } from "./operations.ts";
 import { expireDraft, type Claim } from "./retention.ts";
 import { isRecord, toolText, type Payload } from "./shared.ts";
+
+/** A newer completed direct query invalidates old plan handles, not evidence.
+ * Keep every pin/lease, external edit, error, recall and unrecognised receipt. */
+export function retireStatus(
+  ctx: ExtensionContext, event: TurnEndEvent, drafts: SessionBoundaryDraft[],
+  protectedIds: ReadonlySet<string>, latest: string,
+) {
+  const branch = ctx.sessionManager.getBranch();
+  const projection = { ...ctx.sessionManager.buildSessionProjection(), entries: event.context.contextEntries };
+  const excluded = new Set([...protectedIds, ...drafts.flatMap(e => e.type === "context_edit" ? [e.targetId] : [])]);
+  const groups = toolGroups(branch, projection, new Set(), excluded, "segments");
+  const views = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
+  const statuses = groups.flatMap(g => g.items.filter(({call, result, id, reason}) =>
+    reason === "management" && call.name === "context_status" && result.isError === false &&
+    isRecord(result.details) && result.details.statusVersion === 1 && typeof result.details.plan === "string" &&
+    Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text" &&
+    result.details.fingerprint === fingerprint(result.content) &&
+    isDeepStrictEqual(views.get(id), [result])));
+  const current = statuses.find(({id, result}) => event.toolResultEntryIds.includes(id) &&
+    isRecord(result.details) && result.details.plan === latest);
+  if (!current || !event.toolResults.some(r => r.toolName === "context_status" && r.toolCallId === current.call.id &&
+    !r.isError && isRecord(r.details) && r.details.plan === latest)) return;
+  for (const { id, result } of statuses) {
+    if (event.toolResultEntryIds.includes(id) || !isRecord(result.details) || result.details.plan === latest) continue;
+    drafts.push({type:"context_edit", targetId:id, replacement:{
+      content:toolText(`[Result dropped; obsolete context_status ${id}]`),
+    }});
+  }
+}
 
 function recoveryHint(id: string, call: Payload, result: Payload) {
   const { details } = result;
@@ -54,7 +84,7 @@ export function retireResults(
   const wanted = new Set([...changes.drop,...due.keys()]);
   if (!wanted.size) return;
   const expired = new Set<string>();
-  const groups = toolGroups(branch,projection,new Set(),blocked,true);
+  const groups = toolGroups(branch,projection,new Set(),blocked,"retire");
   for (const {id,reason,result,call} of groups.flatMap(g=>g.items)) {
     if (!wanted.has(id) || reason || result.isError!==false) continue;
     const leases = due.get(id);

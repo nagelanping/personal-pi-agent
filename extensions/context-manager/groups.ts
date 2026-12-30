@@ -21,6 +21,11 @@ function toolDeclaration(message: object): boolean {
     Object.keys(message).every(key => ["role", "timestamp", "content", "toolsAdded", "toolsRemoved"].includes(key));
 }
 
+export function requestBarrier(e: SessionEntry): boolean {
+  return e.type === "branch_summary" || (e.type === "custom_message" && !notices.has(e.customType)) ||
+    (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role) && !toolDeclaration(e.message));
+}
+
 function sameExceptShortenedFold(raw: readonly unknown[], projected: readonly unknown[]): boolean {
   if (raw.length !== projected.length) return false;
   for (let i = 0; i < raw.length; i++) {
@@ -76,23 +81,22 @@ export function toolGroups(
   projection: SessionProjection,
   owned: ReadonlySet<string>,
   blocked: ReadonlySet<string>,
-  retiring = false,
+  mode: "current" | "segments" | "retire" = "current",
 ): ToolGroup[] {
   const user = branch.findLastIndex(e => e.type === "message" && e.message.role === "user");
   if (user < 0) return [];
-  let start = Math.max(retiring ? 0 : user + 1, activeBoundaryIndex(branch));
+  let start = activeBoundaryIndex(branch);
+  if (mode === "current") start = Math.max(start, user + 1);
   const edited = new Set<string>();
   for (let i = start; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edited.add(e.targetId);
-    if (e.type === "branch_summary" || (e.type === "custom_message" && !notices.has(e.customType)) ||
-        (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role) && !toolDeclaration(e.message)))
-      if (!retiring) start = i + 1;
+    if (mode === "current" && requestBarrier(e)) start = i + 1;
   }
   const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
   // A notice between a call and its results still splits the pair.
   const messages = branch.slice(start).filter(e =>
-    e.type === "message" || e.type === "compaction" || e.type === "custom_message");
+    e.type === "message" || e.type === "compaction" || e.type === "custom_message" || e.type === "branch_summary");
   const groups: ToolGroup[] = [];
   const calls = new Set<string>(), results = new Set<string>(), ambiguous = new Set<string>();
   const track = (seen: Set<string>, id: string) => {
@@ -112,6 +116,7 @@ export function toolGroups(
     if (e.type !== "message" || e.message.role !== "assistant") continue;
     const m = e.message, projected = visible.get(e.id)?.[0];
     if (!Array.isArray(m.content) || !["toolUse", "stop"].includes(m.stopReason) || blocked.has(e.id) ||
+        visible.get(e.id)?.length !== 1 ||
         projected?.role !== "assistant" || !Array.isArray(projected.content) ||
         (edited.has(e.id)
           ? !sameExceptShortenedFold(m.content, projected.content)
@@ -137,7 +142,7 @@ export function toolGroups(
       }
       const external = !owned.has(id) && (edited.has(id) || !isDeepStrictEqual(view.content, result.content));
       if (!isRecord(call) || !isRecord(result)) break;
-      const reason = blocked.has(id) ? "blocked" : external ? "external edit" : protection(call, result,retiring);
+      const reason = blocked.has(id) ? "blocked" : external ? "external edit" : protection(call, result, mode === "retire");
       items.set(call.id, { id, call, result, reason });
     }
     if (valid && items.size === batch.length)

@@ -9,9 +9,9 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { inspectGroups, selectResults, inbound, resultEdits, editDrafts, type GroupPlan } from "./workset.ts";
-import { makeOperation, operationState } from "./operations.ts";
+import { fingerprint, makeOperation, operationState } from "./operations.ts";
 import { claims, registerRetention } from "./retention.ts";
-import { retireResults } from "./retire.ts";
+import { retireResults, retireStatus } from "./retire.ts";
 import { lessonFor } from "./lessons.ts";
 import { USAGE_REMINDER } from "./usage-reminder.ts";
 import {
@@ -223,6 +223,7 @@ export function foldableTurns(
   branch: readonly SessionEntry[],
   projection: SessionProjection,
   k = PROTECTED_TURNS,
+  ownedPreviews = operationState(branch, projection).owned,
 ): FoldTurn[] {
   if (!Number.isSafeInteger(k) || k < 0)
     throw new Error("invalid protection count");
@@ -233,7 +234,6 @@ export function foldableTurns(
     for (const id of rec.targetIds) blocked.add(id);
     if (rec.bodyTargetId) allowedBodyTargets.add(rec.bodyTargetId);
   }
-  const ownedPreviews = operationState(branch, projection).owned;
   const byId = new Map(branch.map((e) => [e.id, e]));
   const lastEdits = new Map<
     string,
@@ -632,6 +632,7 @@ function replacementMessages(projection: SessionProjection, ids: string[], discl
   return resultEdits(ids, disclosure, name).flatMap(({id,content}) =>
     (visible.get(id) ?? []).map(m=>({...m,content})));
 }
+type FoldRange = ReturnType<typeof selectFoldRange> & Partial<ReturnType<typeof selectResults>>;
 function activeCapabilities(pi: ExtensionAPI) {
   if (typeof pi.getActiveTools !== "function")
     return { fold: true, manage: true, recall: true };
@@ -654,7 +655,7 @@ export function registerFold(
   pi: ExtensionAPI,
   options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
 ): { clearPendingFolds: () => void } {
-  type Plan = PendingFold & { groups?: GroupPlan; ancestor?: string; lesson?:string; suspend?:string };
+  type Plan = PendingFold & { groups?: GroupPlan; segments?: string[]; ancestor?: string; lesson?:string; suspend?:string };
   const pendingFolds = new Map<string, Plan>();
   let latest: GroupPlan | undefined;
   const retention = registerRetention(pi, (plan, targets) => {
@@ -681,32 +682,35 @@ export function registerFold(
     name: "context_status",
     label: "Context Status",
     description: [
-      "Inspect current context window usage, capacity headroom, active protections, existing folded synopses, current-request foldable tool groups (`plan` + `groups` with tool/target summaries), and older complete turns (`spans` + `candidates`) eligible for folding via fold_context or pinning/dropping via manage_context.",
-      "Use `spans` for older turns (`totalFoldableTokens`), or `plan` + `groups` for current tool results (`totalGroupTokens`), even when no older turn is eligible.",
+      "Inspect capacity and folding options. For long runs use view:'segments' for closed steps (including earlier requests and large write arguments), even with no complete turns. Use view:'summary' for counts only.",
+      "Default also shows current-request result groups, older complete turns, protections and recent synopses. Options overlap; do not add token estimates. Each query replaces the previous plan.",
     ].join("\n"),
     promptSnippet:
-      "Inspect context window usage, capacity headroom, protections, current-request tool groups, and older foldable turns",
+      "Inspect context usage, execution segments, current-request tool groups and older foldable turns",
     parameters: {
       type: "object",
       properties: {
+        view: { type: "string", enum: ["all", "segments", "summary", "history"], description: "Default all; history pages synopsis metadata newest first." },
         offset: {
           type: "integer",
           minimum: 0,
           description:
-            "0-based offset into both groups and completed turns (default 0).",
+            "0-based page offset into the requested lists (default 0).",
         },
         limit: {
           type: "integer",
           minimum: 1,
           maximum: 50,
           description:
-            "Maximum groups and turns per list (default 20, max 50).",
+            "Maximum items per list (default 20, max 50).",
         },
       },
     } as never,
     async execute(_id, rawParams, _signal, _onUpdate, ctx) {
       try {
         const params: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
+        const view = params.view ?? "all";
+        const all = view === "all";
         const offset =
           typeof params.offset === "number" &&
           Number.isSafeInteger(params.offset)
@@ -719,9 +723,10 @@ export function registerFold(
         const branch = ctx.sessionManager.getBranch();
         const projection = ctx.sessionManager.buildSessionProjection();
         const activeNames = activeSynopsisNames(branch, projection);
-        latest = inspectGroups(branch, projection);
+        const state = operationState(branch, projection);
+        latest = inspectGroups(branch, projection, state);
         const statuses = new Map(latest.operations.map(op => [op.opId, op.status]));
-        const synopses = listSynopses(branch).map((s) => ({
+        const synopses = listSynopses(branch).reverse().map((s) => ({
           name: s.name,
           status: statuses.get(s.opId),
           entryCount: s.targetIds.length,
@@ -731,62 +736,60 @@ export function registerFold(
           active: activeNames.has(s.name),
           hasNotes: Boolean(s.body),
         }));
-        const turns = foldableTurns(branch, projection);
+        const turns = foldableTurns(branch, projection, PROTECTED_TURNS, state.owned);
         const spans = foldSpans(turns);
         const page = turns.slice(offset, offset + limit);
         const groupPage = latest.candidates.slice(offset, offset + limit);
-        const totalPaged = Math.max(turns.length, latest.candidates.length);
+        const protections = claims(branch);
+        const segments = latest.segments.map(s => s.summary);
+        const totalPaged = all ? Math.max(turns.length, latest.candidates.length, segments.length, protections.length)
+          : view === "history" ? synopses.length : view === "segments" ? segments.length : 0;
         const nextOffset =
           offset + limit < totalPaged ? offset + limit : null;
         const capabilities = activeCapabilities(pi);
-        return {
-          content: toolText(
-            JSON.stringify(
-              {
-                usage: ctx.getContextUsage() ?? null,
-                capacity: preflightCapacity(pi, ctx, {messages: projection.messages, ids: claims(branch).map(c => c.id)}),
-                plan: latest.id,
-                protections: claims(branch).map(({id,action,owner,scope,taskId})=>({
-                  id,action,owner,scope,taskId,
-                  ...(action==="once" ? {reason:"Retained pending verified complete delivery and successful response; unavailable on unverified adapters."} : {}),
-                })),
-                groups: groupPage,
-                totalGroups: latest.candidates.length,
-                totalGroupTokens: latest.candidates.reduce((sum, group) => sum + group.tokens, 0),
-                operations: latest.operations.slice(0,10),
-                foldingSupported: capabilities.fold,
-                capabilities,
-                protectedTurns: PROTECTED_TURNS,
-                completedFolds: synopses.filter(s => !s.status || s.status === "applied").length,
-                synopses,
-                totalCandidates: turns.length,
-                totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
-                ...(turns.length === 0
-                  ? {
-                      emptyReason: `No eligible completed turns outside the latest ${PROTECTED_TURNS} protected user turns.`,
-                    }
-                  : {}),
-                offset,
-                nextOffset,
-                truncated: nextOffset !== null,
-                spans,
-                candidates: page.map((t) => ({
-                  group: t.group,
-                  startId: t.startId,
-                  endId: t.endId,
-                  excerpt: t.excerpt,
-                  ...(t.replyExcerpt ? { replyExcerpt: t.replyExcerpt } : {}),
-                  tokens: t.tokens,
-                  entryCount: t.entryIds.length,
-                  toolCalls: t.toolCalls,
-                })),
-              },
-              null,
-              2,
-            ),
-          ),
-          details: undefined,
-        };
+        const content = toolText(JSON.stringify({
+          usage: ctx.getContextUsage() ?? null,
+          capacity: preflightCapacity(pi, ctx, { messages: projection.messages, ids: protections.map(c => c.id) }),
+          plan: latest.id,
+          totalProtections: protections.length,
+          protections: all ? protections.slice(offset, offset + limit).map(({ id, action, owner, scope, taskId }) => ({
+            id, action, owner, scope, taskId,
+            ...(action === "once" ? { reason: "Retained pending verified complete delivery and successful response; unavailable on unverified adapters." } : {}),
+          })) : undefined,
+          segments: all || view === "segments" ? segments.slice(offset, offset + limit) : undefined,
+          totalSegments: segments.length,
+          totalSegmentTokens: segments.reduce((n, s) => n + s.resultTokens + s.argumentSavings, 0),
+          groups: all ? groupPage : undefined,
+          totalGroups: latest.candidates.length,
+          totalGroupTokens: latest.candidates.reduce((sum, group) => sum + group.tokens, 0),
+          operations: all ? latest.operations.slice(0, 5) : undefined,
+          foldingSupported: capabilities.fold,
+          capabilities,
+          protectedTurns: PROTECTED_TURNS,
+          completedFolds: synopses.filter(s => !s.status || s.status === "applied").length,
+          totalSynopses: synopses.length,
+          synopses: all ? synopses.slice(0, 4) : view === "history" ? synopses.slice(offset, offset + limit) : undefined,
+          totalCandidates: turns.length,
+          totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
+          emptyReason: all && !turns.length
+            ? `No eligible completed turns outside the latest ${PROTECTED_TURNS} protected user turns.`
+            : undefined,
+          offset,
+          nextOffset,
+          truncated: nextOffset !== null,
+          spans: all ? spans.slice(offset, offset + limit) : undefined,
+          candidates: all ? page.map(t => ({
+            group: t.group,
+            startId: t.startId,
+            endId: t.endId,
+            excerpt: t.excerpt,
+            ...(t.replyExcerpt ? { replyExcerpt: t.replyExcerpt } : {}),
+            tokens: t.tokens,
+            entryCount: t.entryIds.length,
+            toolCalls: t.toolCalls,
+          })) : undefined,
+        }));
+        return { content, details: { statusVersion: 1, plan: latest.id, fingerprint: fingerprint(content) } };
       } catch (err) {
         return toolErr(err);
       }
@@ -798,18 +801,18 @@ export function registerFold(
     label: "Fold Context",
     description: [
       "Collapse one or more contiguous older completed turns (from context_status) into a compact synopsis at turn end.",
-      "Alternatively use the latest plan + targets (group IDs or result entry IDs) for finished exploration in this request. except keeps selected result IDs. Calls, protected results and user text stay visible.",
+      "Or use the latest plan + targets: adjacent segment IDs (s1, s2) of one run for finished work, OR current-request group/result IDs for results only. Segments also shorten confirmed large write arguments; calls stay paired. except and suspend are only for groups/results.",
       "How to use effectively:",
       "- Combine an entire finished subtask or exploratory detour within the same contiguous `group` into ONE fold_context call (first turn's startId to last turn's endId); folds without net context savings are rejected.",
       "- Keep `core` concise (1-3 sentences, typically < 300 chars): it stays inline in active context as your recall index—preserve decisions, active constraints, open items, and key entity/file clues so you do not forget constraints or miss when to recall.",
       "- Put exact reference details (file paths, symbols, commands, errors, ruled-out paths, open items) in optional `body`: stripped from active context at turn end and saved losslessly for recall_context. Omit `body` for pure-noise detours that need no extra notes.",
       "- Up to 6 modified file paths in the folded turns are automatically indexed inline (include additional key paths in `core` or `body`); do not repeat folded content in your assistant prose on the same turn (verbose commentary reduces net savings and can cause the fold to be skipped at turn end).",
-      `- The latest ${PROTECTED_TURNS} user turns (including the current turn) are protected. Original turns remain intact in session history.`,
+      `- The latest ${PROTECTED_TURNS} user turns cannot be folded whole. Segments never change user text. Originals remain in session history.`,
     ].join("\n"),
     promptSnippet:
-      "Fold older completed turns or finished current-request tool groups into a compact synopsis (lossless; recoverable via recall_context)",
+      "Fold completed execution segments, current tool results or older turns; recover originals via recall_context",
     promptGuidelines: [
-      "Fold infrequently and in batches (each fold alters the prefix and invalidates KV cache on the next turn): check `context_status` at natural milestones after finishing a tool-heavy subtask, noisy detour, or large exploration batch when context has grown noticeably, then collapse the finished span (`startId`..`endId`) or current-request tool groups (`plan` + `targets`) in one `fold_context` call.",
+      "Fold infrequently in batches to preserve prefix caching. At milestones in long runs use context_status({view:'segments'}) then fold_context({plan,targets:['s1'],name,core}) for completed steps. Use result groups for finer selection or startId/endId for complete old turns.",
       "Write `core` as an honest, compact retrieval index (decisions, active constraints, open items, key entities) and put exact reference details in `body`; never invent outcomes or mark uncertain writes as done.",
     ],
     executionMode: "sequential",
@@ -895,7 +898,7 @@ export function registerFold(
         const suspend = typeof p.suspend==="string" ? p.suspend.trim() : undefined;
         if (p.suspend!==undefined && (!suspend || !groups || !body))
           throw Error("suspend requires task ID, plan, targets and handoff body");
-        const range = groups ? selectResults(groups,branch,projection,p.targets,p.except,suspend)
+        const range: FoldRange = groups ? selectResults(groups,branch,projection,p.targets,p.except,suspend)
           : selectFoldRange(branch, projection, startId, endId);
         const rawLesson = p.lesson;
         if (
@@ -917,7 +920,7 @@ export function registerFold(
           files.unverifiedFiles,
         );
         const opId = randomUUID();
-        const skipped = "skipped" in range && Array.isArray(range.skipped) ? range.skipped : [];
+        const skipped = range.skipped ?? [];
         const content = toolText(
           `Queued fold synopsis/${name} (${range.entryIds.length} entries, ~${range.tokens} tokens). opId=${opId}. Subject to final validation and net savings.` +
           (skipped.length ? ` Not selected: ${boundedList(skipped)}.` : ""),
@@ -931,7 +934,7 @@ export function registerFold(
           },
         };
         const afterTokens = projectedTokens([
-          ...replacementMessages(projection, range.entryIds, disclosure, name, !!groups),
+          ...replacementMessages(projection, range.resultIds ?? range.entryIds, disclosure, name, !!groups),
           { role: "toolResult", toolCallId, toolName: call.name, content, isError: false },
           { role: "assistant", content: [call] },
         ]) - (pendingFolds.size ? projectedTokens([{ role: "assistant", content: [] }]) : 0);
@@ -948,6 +951,7 @@ export function registerFold(
         }
         const plan: Plan = {
           opId, groups, lesson, suspend, ancestor: branch.at(-1)?.id,
+          segments: range.steps?.length ? [...p.targets as string[]] : undefined,
           toolCallId,
           name,
           core:handoff+core,
@@ -979,7 +983,7 @@ export function registerFold(
 
   pi.registerCommand("fold", {
     description:
-      "Ask the model to fold completed older turns into a synopsis (/fold [optional scope or focus])",
+      "Ask the model to fold completed older turns or execution segments (/fold [optional focus])",
     async handler(args, ctx) {
       if (!ctx.isIdle()) {
         ctx.ui.notify(
@@ -996,21 +1000,31 @@ export function registerFold(
         return;
       }
       const branch = ctx.sessionManager.getBranch();
-      const turns = foldableTurns(
-        branch,
-        ctx.sessionManager.buildSessionProjection(),
-      );
+      const projection = ctx.sessionManager.buildSessionProjection();
+      const state = operationState(branch, projection);
+      const turns = foldableTurns(branch, projection, PROTECTED_TURNS, state.owned);
+      const focus = args.trim();
       if (!turns.length) {
+        // sendUserMessage creates a new request; a plan made here would be stale.
+        const available = typeof pi.getActiveTools !== "function" || pi.getActiveTools().includes("context_status");
+        if (available && inspectGroups(branch, projection, state).segments.some(s => s.summary.estimatedSavings > 0)) {
+          await pi.sendUserMessage([
+            "[CONTEXT FOLD REQUEST]",
+            "Call context_status({view:'segments'}). Fold only substantial completed work using plan and adjacent segment IDs from one run per fold. Keep unresolved work visible. Reply briefly.",
+            ...(focus ? [`User focus: ${focus}`] : []),
+          ].join("\n"), { expandPromptTemplates: false });
+          return;
+        }
         ctx.ui.notify(
-          `context-manager: no foldable older turns yet (latest ${PROTECTED_TURNS} user turns are protected).`,
+          `context-manager: no older turns or worthwhile execution segments available to /fold.`,
           "info",
         );
         return;
       }
       const spans = foldSpans(turns);
       const usage = ctx.getContextUsage();
-      const existingSynopses = listSynopses(branch).map((s) => s.name);
       const previewLimit = 20;
+      const existingSynopses = listSynopses(branch).slice(-previewLimit).map((s) => s.name);
       const snapshot = {
         usage: usage ?? null,
         ...(existingSynopses.length ? { existingSynopses } : {}),
@@ -1019,7 +1033,7 @@ export function registerFold(
         offset: 0,
         nextOffset: turns.length > previewLimit ? previewLimit : null,
         truncated: turns.length > previewLimit,
-        spans,
+        spans: spans.slice(0, previewLimit),
         candidates: turns.slice(0, previewLimit).map((t) => ({
           group: t.group,
           startId: t.startId,
@@ -1030,7 +1044,6 @@ export function registerFold(
           toolCalls: t.toolCalls,
         })),
       };
-      const focus = args.trim();
       const prompt = [
         "[CONTEXT FOLD REQUEST]",
         "1. Use the foldable candidates below directly (use `excerpt` + `replyExcerpt` to align turn boundaries; avoid reusing any name in `existingSynopses`). If `truncated` is true and you need later turns, call `context_status` with the provided `nextOffset`.",
@@ -1055,6 +1068,8 @@ export function registerFold(
       const protectedIds = new Set(changes.active.map(c=>c.id));
       const drafts: SessionBoundaryDraft[] = [...event.entries,...changes.drafts];
       const finish = () => {
+        if (latest && event.context?.contextEntries && event.toolResults.some(r => r.toolName === "context_status"))
+          retireStatus(ctx, event, drafts, protectedIds, latest.id);
         if (event.context?.contextEntries && (delivered.size || changes.drop.length))
           retireResults(ctx,event,drafts,changes,delivered);
         if (drafts.length === event.entries.length) return;
@@ -1148,17 +1163,16 @@ export function registerFold(
       >();
       const staged: {
         plan: Plan;
-        range: {
-          entryIds: string[];
-          turnCount: number;
-          chars: number;
-          tokens: number;
-        };
+        range: FoldRange;
         files: Files;
         disclosure: string;
         afterTokens: number;
       }[] = [];
 
+      // Revalidate every queued selection against the same boundary preview.
+      const state = succeeded.some(p => p.groups) ? operationState(branch, projection) : undefined;
+      const fresh = state && inspectGroups(branch, projection, state);
+      const revised = branch.some(e => e.type === "message" && e.message.role === "user" && existingEditTargets.has(e.id));
       for (const plan of succeeded) {
         if (plan.targetIds.some(id=>changes.extended.has(id) ||
             changes.active.some(c=>c.id===id && !(plan.suspend && c.taskId===plan.suspend &&
@@ -1167,16 +1181,11 @@ export function registerFold(
         if (plan.groups && (!preview || !baseAssistantContent?.some(b=>isRecord(b) && b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context")
           || !visible.get(event.messageEntryId)?.some(m=>m.role==="assistant" && m.content.some(b=>b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context"))
           || listSynopses(branch).some(s=>s.name===plan.name)
-          || operationState(branch, projection).seen.has(plan.opId))) continue;
+          || revised || state?.seen.has(plan.opId))) continue;
         // Re-verify against current branch before emitting boundary drafts.
-        let range: {
-          entryIds: string[];
-          turnCount: number;
-          chars: number;
-          tokens: number;
-        };
+        let range: FoldRange;
         try {
-          range = plan.groups ? selectResults(plan.groups,branch,projection,plan.targetIds,[],plan.suspend)
+          range = plan.groups ? selectResults(plan.groups,branch,projection,plan.segments ?? plan.targetIds,[],plan.suspend,fresh)
             : selectFoldRange(branch, projection, plan.startId, plan.endId);
         } catch {
           continue;
@@ -1194,6 +1203,8 @@ export function registerFold(
         ) {
           continue;
         }
+        if (range.steps?.some(id => protectedIds.has(id) || changes.extended.has(id) ||
+          existingEditTargets.has(id) || usedTargets.has(id))) continue;
         const files = collectFoldFiles(branch, plan.targetIds);
         const disclosure = foldDisclosure(
           plan.name,
@@ -1204,7 +1215,7 @@ export function registerFold(
           files.modifiedFiles,
           files.unverifiedFiles,
         );
-        const replacedFirst = replacementMessages(projection,plan.targetIds,disclosure,plan.name,!!plan.groups);
+        const replacedFirst = replacementMessages(projection,range.resultIds ?? plan.targetIds,disclosure,plan.name,!!plan.groups);
         const results = resultByCallId.get(plan.toolCallId);
         if (!results) continue;
         const afterTokens = projectedTokens(replacedFirst) + projectedTokens(results);
@@ -1298,8 +1309,10 @@ export function registerFold(
         };
         const planDrafts: SessionBoundaryDraft[] = [];
         try {
-          const edits = plan.groups ? resultEdits(plan.targetIds, disclosure, plan.name) : undefined;
-          if (edits) planDrafts.push(makeOperation(branch, projection, plan.opId, "fold", edits, plan.name));
+          const edits = range.resultIds
+            ? [...resultEdits(range.resultIds, disclosure, plan.name), ...range.edits ?? []]
+            : undefined;
+          if (edits) planDrafts.push(makeOperation(branch, projection, plan.opId, "fold", edits, plan.name, state));
           planDrafts.push({
             type: "custom",
             customType: FOLD_ENTRY,

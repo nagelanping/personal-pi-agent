@@ -1,6 +1,7 @@
 import type { SessionEntry, SessionProjection, SessionBoundaryDraft, TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { randomUUID, createHash } from 'node:crypto';
-import { toolGroups } from './groups.ts';
+import { requestBarrier, toolGroups } from './groups.ts';
+import { segments, selectSegments, type ArgumentEdit } from './segments.ts';
 import { operationState, makeOperation } from './operations.ts';
 import { previewText } from './preview.ts';
 import { projectedTokens } from './fold.ts';
@@ -50,16 +51,21 @@ function itemTarget(args: unknown): string | undefined {
 }
 
 // A status handle is ephemeral. Queued plans retain their own immutable snapshot.
-export function inspectGroups(branch: SessionEntry[], projection: SessionProjection) {
-  const state = operationState(branch, projection);
+export function inspectGroups(branch: SessionEntry[], projection: SessionProjection, state = operationState(branch, projection)) {
+  const blocked = new Set(state.blocked);
   const tasks = new Map<string,string>();
   const active = claims(branch);
+  const claimed = new Set<string>();
   for (const c of active) {
-    if (c.owner==="agent" && c.action==="pin" && c.scope==="task" && c.taskId &&
-        !active.some(other=>other.id===c.id && other!==c)) tasks.set(c.id,c.taskId);
-    else state.blocked.add(c.id);
+    if (!claimed.has(c.id) && c.owner==="agent" && c.action==="pin" && c.scope==="task" && c.taskId)
+      tasks.set(c.id,c.taskId);
+    else {
+      tasks.delete(c.id);
+      blocked.add(c.id);
+    }
+    claimed.add(c.id);
   }
-  const groups = toolGroups(branch, projection, state.owned, state.blocked);
+  const groups = toolGroups(branch, projection, state.owned, blocked);
   const visible = new Map(projection.entries.map(e => [e.sourceEntry.id, e.messages]));
   const versions = new Map<string, string>();
   const candidates = groups.map((group, index) => {
@@ -99,14 +105,27 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
       ...(suspendableTokens > 0 ? { suspendableTokens } : {}),
     };
   }).filter(g => g.tokens > 0 || (g.suspendableTokens ?? 0) > 0);
-  return { id:randomUUID() as string, ancestor:branch.at(-1)?.id, boundary:branch.findLast(e=>e.type==='compaction')?.id, versions, tasks, candidates, operations:state.recent };
+  const history = segments(branch, projection, state.owned, new Set([...blocked, ...claimed]), itemTarget);
+  const users = new Set(branch.flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.id] : []));
+  return {
+    id: randomUUID() as string, ancestor: branch.at(-1)?.id,
+    boundary: branch.findLast(e => e.type === 'compaction')?.id,
+    barrier: branch.findLast(requestBarrier)?.id,
+    revision: branch.findLast(e => e.type === 'context_edit' && users.has(e.targetId))?.id,
+    versions, tasks, candidates, segments: history, operations: state.recent,
+  };
 }
 export type GroupPlan = ReturnType<typeof inspectGroups>;
 
 export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:SessionProjection,
-  targets:unknown, except:unknown = [], suspend?:string) {
+  targets:unknown, except:unknown = [], suspend?:string, now = inspectGroups(branch, projection)) {
   if (!Array.isArray(targets) || !targets.length || !Array.isArray(except)) throw Error('invalid targets or except');
-  if (!branch.some(e => e.id===plan.ancestor) || branch.findLast(e=>e.type==='compaction')?.id!==plan.boundary) throw Error('stale branch or compaction');
+  if (!branch.some(e => e.id===plan.ancestor) || now.boundary !== plan.boundary ||
+      now.barrier !== plan.barrier || now.revision !== plan.revision) throw Error('stale branch, request or compaction');
+  if (targets.some(id => typeof id === 'string' && /^s\d+$/.test(id))) {
+    if (suspend || except.length) throw Error('segments do not accept suspend or except; select result groups instead');
+    return { ...selectSegments(plan.segments, now.segments, targets), skipped: [] as string[] };
+  }
   const ids = new Set<string>();
   for (const target of targets) {
     const g = plan.candidates.find(c=>c.id===target);
@@ -116,13 +135,14 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
   }
   const requested = [...ids];
   for (const id of except) if (!ids.delete(id)) throw Error('except must be within targets');
-  const now = inspectGroups(branch,projection);
   const selected = [...ids].filter(id=>plan.versions.has(id) && plan.tasks.get(id)===suspend);
   if (!selected.length || selected.some(id=>now.versions.get(id)!==plan.versions.get(id)))
     throw Error('empty or stale group selection');
-  const entries = projection.entries.filter(e=>selected.includes(e.sourceEntry.id));
+  const chosen = new Set(selected);
+  const entries = projection.entries.filter(e=>chosen.has(e.sourceEntry.id));
   if (entries.length!==selected.length) throw Error('missing projected result');
-  return { skipped:requested.filter(id=>!selected.includes(id)), entryIds:entries.map(e=>e.sourceEntry.id),turnCount:0,chars:0,
+  const resultIds = entries.map(e=>e.sourceEntry.id);
+  return { skipped:requested.filter(id=>!chosen.has(id)), entryIds:resultIds, resultIds, edits:[], steps:[], turnCount:0,chars:0,
     tokens:entries.reduce((sum,e)=>sum+projectedTokens(e.messages),0) };
 }
 
@@ -132,7 +152,7 @@ export function resultEdits(ids:string[], disclosure:string, name:string) {
     content:toolText(i ? `[Folded ${id}; synopsis/${name}]` : disclosure),
   }));
 }
-export function editDrafts(edits: ReturnType<typeof resultEdits>):SessionBoundaryDraft[] {
+export function editDrafts(edits: ArgumentEdit[]):SessionBoundaryDraft[] {
   return edits.map(({id,content})=>({type:'context_edit', targetId:id, replacement:{content}}));
 }
 

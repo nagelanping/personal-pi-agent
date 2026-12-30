@@ -5,6 +5,7 @@ import type {
   SessionProjection,
 } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./shared.ts";
+import { archivedContent } from "./archive-arguments.ts";
 import {
   address,
   publicRow,
@@ -16,7 +17,7 @@ const WORKSET = "context-manager.workset";
 type Kind = "preview" | "fold";
 type Edit = { id: string; content: unknown[] };
 type Result = Extract<SessionEntry, { type: "message" }>;
-const fingerprint = (value: unknown) =>
+export const fingerprint = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const named = (s: unknown): s is string => typeof s === "string" && !!s.trim();
 function text(content: unknown): content is unknown[] {
@@ -57,6 +58,26 @@ function validKind(kind: unknown, synopsis: unknown) {
     ? named(synopsis)
     : kind === "preview" && synopsis === undefined;
 }
+
+// v2 adds whole assistant entries to a fold. The only permitted replacement is
+// reproducible from the original call blocks and this operation's own results.
+function pairedResults(entries: ReadonlyMap<string, SessionEntry>, ids: Iterable<string>) {
+  const paired = new Map<string, Record<string, unknown>>();
+  for (const id of ids) {
+    const entry = entries.get(id);
+    if (entry?.type !== "message" || entry.message.role !== "toolResult") continue;
+    const m = entry.message;
+    if (paired.has(m.toolCallId)) return;
+    if (isRecord(m)) paired.set(m.toolCallId, m);
+  }
+  return paired;
+}
+
+function validAssistantEdit(entry: Result, paired: ReturnType<typeof pairedResults>, content: unknown) {
+  const expected = paired && archivedContent(entry, paired);
+  return !!expected && Array.isArray(content) && fingerprint(expected) === fingerprint(content);
+}
+
 export function makeOperation(
   branch: readonly SessionEntry[],
   projection: SessionProjection,
@@ -64,8 +85,9 @@ export function makeOperation(
   kind: Kind,
   edits: Edit[],
   synopsis?: string,
+  state = operationState(branch, projection),
 ) {
-  const { seen, owned, blocked } = operationState(branch, projection);
+  const { seen, owned, blocked } = state;
   if (
     !named(opId) ||
     seen.has(opId) ||
@@ -77,17 +99,23 @@ export function makeOperation(
   const entries = new Map(branch.map((e) => [e.id, e]));
   const messages = visible(projection);
   const sources: Source[] = [];
+  const version = edits.some(({id}) => {
+    const e = entries.get(id);
+    return e?.type === "message" && e.message.role === "assistant";
+  }) ? 2 : 1;
+  const paired = version === 2 && kind === "fold" ? pairedResults(entries, edits.map(e => e.id)) : undefined;
+  const prior = new Set(branch.flatMap(e => e.type === "context_edit" ? [e.targetId] : []));
   const targets = edits.map(({ id, content }) => {
     const entry = entries.get(id),
       message = messages.get(id);
     if (
       !named(id) ||
       entry?.type !== "message" ||
-      entry.message.role !== "toolResult" ||
-      !text(entry.message.content) ||
-      !text(content) ||
       !isRecord(message) ||
-      !text(message.content) ||
+      !Array.isArray(message.content) ||
+      (entry.message.role === "assistant"
+        ? prior.has(id) || !validAssistantEdit(entry, paired, content)
+        : entry.message.role !== "toolResult" || !text(entry.message.content) || !text(content) || !text(message.content)) ||
       blocked.has(id) ||
       (owned.has(id)
         ? kind !== "fold"
@@ -101,7 +129,7 @@ export function makeOperation(
   return {
     type: "custom",
     customType: WORKSET,
-    data: { version: 1, opId, kind, sources, targets, synopsis },
+    data: { version, opId, kind, sources, targets, synopsis },
   } satisfies SessionBoundaryDraft;
 }
 
@@ -125,13 +153,13 @@ export function operationState(
     owned.delete(id);
   };
   for (const [i, e] of branch.entries()) {
-    if (e.type === "message" && e.message.role === "toolResult") {
+    if (e.type === "message" && (e.message.role === "toolResult" || e.message.role === "assistant")) {
       if (results.has(e.id)) block(e.id);
       results.set(e.id, e);
     }
     if (e.type === "context_edit" && results.has(e.targetId)) {
       edits.set(e.targetId, i);
-      if (accepted.get(e.targetId) !== i) block(e.targetId);
+      if (results.get(e.targetId)?.message.role === "toolResult" && accepted.get(e.targetId) !== i) block(e.targetId);
     }
     if (e.type !== "custom" || e.customType !== WORKSET || !isRecord(e.data))
       continue;
@@ -144,7 +172,7 @@ export function operationState(
           if (named(id)) ids.add(id);
         }
     let valid =
-      version === 1 &&
+      (version === 1 || (version === 2 && kind === "fold")) &&
       named(opId) &&
       !seen.has(opId) &&
       validKind(kind, synopsis) &&
@@ -173,7 +201,8 @@ export function operationState(
           typeof d.body === "string" &&
           Array.isArray(d.targetIds) &&
           d.targetIds.length === ids.size &&
-          [...ids].every((id) => (d.targetIds as unknown[]).includes(id))
+          new Set(d.targetIds).size === ids.size &&
+          d.targetIds.every(id => ids.has(id))
         )
           complete = true;
         else break;
@@ -181,6 +210,7 @@ export function operationState(
     }
     const expected: Source[] = [];
     const checked = new Set<string>();
+    const paired = version === 2 ? pairedResults(results, ids) : undefined;
     if (valid && Array.isArray(targets))
       for (const t of targets) {
         const id = t?.id,
@@ -190,17 +220,17 @@ export function operationState(
         const content =
           before?.type === "context_edit"
             ? before.replacement?.content
-            : entry?.message.role === "toolResult"
+            : entry?.message.role === "assistant" || entry?.message.role === "toolResult"
               ? entry.message.content
               : undefined;
+        const assistant = entry?.message.role === "assistant";
         if (
           !entry ||
           !publicRow(entry) ||
           blocked.has(id) ||
           checked.has(id) ||
-          entry.message.role !== "toolResult" ||
-          !text(entry.message.content) ||
-          !text(content) ||
+          !Array.isArray(content) ||
+          (assistant ? !paired || !!before : entry.message.role !== "toolResult" || !text(entry.message.content) || !text(content)) ||
           (before && (!owned.has(id) || kind !== "fold"))
         ) {
           valid = false;
@@ -226,7 +256,7 @@ export function operationState(
         const replacement =
           edit.type === "context_edit" ? edit.replacement?.content : null;
         if (
-          !text(replacement) ||
+          (assistant ? !validAssistantEdit(entry, paired, replacement) : !text(replacement)) ||
           fingerprint(replacement) !== t.replacementFingerprint
         ) {
           valid = false;

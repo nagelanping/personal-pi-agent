@@ -2,7 +2,7 @@
 
 `extensions/context-manager/` 为 Pi 提供两层互补的上下文管理能力：
 
-1. **工作集管理（`context_status` / `fold_context` / `manage_context` / `recall_context`）**：模型可查看剩余容量，固定关键材料，把已完成的旧回合或当前请求中的工具结果折叠成提要，按需取回原文或原图。折叠只改变后续请求中模型看到的内容，不删除会话原始记录。
+1. **工作集管理（`context_status` / `fold_context` / `manage_context` / `recall_context`）**：模型可查看剩余容量，固定关键材料，按执行段、工具结果或完整旧回合折叠已完成的工作，按需取回原文或原图。折叠只改变后续请求中模型看到的内容，不删除会话原始记录。
 2. **前缀缓存复用压缩（`/compact` 与自动压缩）**：在全量压缩时，于完整会话末尾追加检查点指令，尝试复用最近一次请求的前缀缓存；无法安全回放或生成失败时，由扩展调用 Pi 的 `compact()` 降级处理。切点、会话落盘、上下文重建及消息调度仍由 Pi 管理。
 
 当会话模型的 provider 为 `openai-codex`、API 为 `openai-codex-responses` 时：
@@ -15,9 +15,9 @@
 
 ### 上下文用量提醒
 
-`usage-reminder.ts` 在新请求开始前和成功的模型轮次结束时检查 Pi 的上下文估值。达到 200k、400k、600k、800k token 时，向模型追加一条简短提醒，不弹窗、不自行调用模型或压缩。一次跨过多档只提示最高档。估值未知时等待下一次有效读数。
+`usage-reminder.ts` 在新请求开始前和成功的模型轮次结束时检查 Pi 的上下文估值。用量达到窗口的 20%、40%、60%、80% 时，向模型追加一条简短提醒。窗口未知或大于 100 万 token 时按 100 万计算。一次跨过多档只提示最高档。提醒不弹窗，不发起额外推理或自动压缩。
 
-提醒跟随分支记录，重载、模型切换和折叠后不会重复提示已到达的档位。完整压缩后按新窗口重新计数。主会话和每个子会话各自计数。
+同一分支按窗口大小分别记录已提示的档位。用量降到某档以下超过 5 个百分点，再次达到该档时才会重发。例如提示过 80% 后，降到 74% 再升到 80% 会重发，降到 78% 则不会。估值未知或本轮有折叠、投影编辑、压缩草案时，等待下次有效读数。完整压缩后重新计数。主会话和各子会话独立计数。
 
 ## 加载配置
 
@@ -62,7 +62,8 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 | `replay.ts`   | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。                                                                     |
 | `summary.ts`  | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。                            |
 | `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `foldSpans` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
-| `groups.ts`、`workset.ts`、`operations.ts`、`preview.ts` | 选择已完成的工具组、生成预览、提交整理计划并核对实际结果。 |
+| `groups.ts`、`segments.ts`、`archive-arguments.ts` | 核对工具调用与结果，划分执行段，为可归档的长写入参数生成召回索引。 |
+| `workset.ts`、`operations.ts`、`preview.ts` | 生成预览，选择和复核整理计划，核对落盘结果。 |
 | `retention.ts`、`delivery.ts`、`retire.ts`、`lessons.ts` | 管理固定与到期，核验请求是否携带指定材料，保留操作经验。 |
 | `recall.ts`、`sources.ts`、`handoff.ts` | 检索当前分支，按来源和版本取回原文或原图，向子代理交付选定的引文。 |
 | `file-tracking.ts`、`recovery.ts`、`capacity.ts` | 跟踪文件操作，核对压缩后缺失的材料，估算窗口余量。 |
@@ -79,22 +80,40 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 /fold [可选范围或侧重说明]
 ```
 
-`/fold` 仅在空闲时执行：先本地检查是否存在可折叠旧回合（无候选时直接提示，不发起模型请求），存在候选时将当前用量、连续可折叠区间（`spans`）与候选列表直接内联进精简折叠指令并通过 `sendUserMessage` 发送，引导模型一轮直接批量调用 `fold_context`（仅在候选被截断时才需调用 `context_status`）。日常工具提示保持低频成批原则，避免频繁零碎折叠破坏 KV 前缀缓存。
+`/fold` 仅在空闲时执行。有完整旧回合时，命令把用量和首批候选随指令发送给模型。没有完整旧回合但有预计能节省空间的执行段时，命令让模型先查询执行段，避免使用发送指令前的过期计划。两者都没有时只在本地提示。折叠会改变 KV 缓存前缀，宜在完成阶段性任务后成批执行。
 
 | 工具 | 作用 |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `context_status` | 返回当前上下文用量估计（`ctx.getContextUsage()`）、已提交折叠提要列表（含 `active` 与 `hasNotes` 标记）、受保护的最近 3 个用户回合数、可折叠总 token 估算（`totalFoldableTokens`）、按连续边界汇总的区间列表（`spans`），以及按时间从早到晚排列的可折叠候选回合（默认最多 20 条，含 `group`、`startId`、`endId`、`excerpt`、`replyExcerpt`、工具调用数与 token 估算）。 |
+| `context_status` | 查看用量、可折叠执行段（`segments`）、当前请求工具组（`groups`）、完整旧回合（`spans` 和 `candidates`）、保护声明及提要。三类候选可能覆盖同一条记录，估值不能相加。 |
 | `fold_context` | 串行校验连续范围、提要名和预计净节省。`core` 留在活跃窗口中，`body` 保存详细笔记。提交时重新计算标记、缩短后的调用、助手正文和工具结果；同批共享开销只算一次，不计无关调用。无净节省不提交。 |
 | `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，`query` 按字面或精确条目 ID 检索当前分支。`name` 配合 `query: ""` 读取提要覆盖的历史文本。字面检索跳过管理调用参数和管理结果，长命中返回摘录。 |
 | `manage_context` | 通过 `ops` 批量固定或解除固定，指定一次性使用，或请求移出已消费的工具结果。提交后可在 `context_status.protections` 核对保护范围。 |
 
 `projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。自动预览默认关闭。
 
+### 长任务：按执行段折叠
+
+即使只有一条用户请求、`totalFoldableTokens` 为零，也可以在一项工作完成后调用 `context_status({"view":"segments"})`。核对每段的工具名、首尾目标和请求 ID，选择同一 `run` 中连续的段。示例：
+
+```json
+{"plan":"最新查询返回的计划 ID","targets":["s1","s2"],"name":"storage","core":"存储接口已实现，迁移脚本尚未验证。","body":"接口见 src/storage.ts；先检查迁移状态再决定是否执行。"}
+```
+
+一次助手调用及其全部配对结果算一步。每段最多 32 步，估值达到 32,000 token 时在当前步之后切分。用户消息、系统消息、通知、分支摘要和压缩边界会隔开连续区间。早先请求中仍在活跃区的步骤可单独选择。分段只证明调用已闭合，是否完成任务仍由模型判断。
+
+执行段保留用户消息、助手正文、调用 ID、工具名及配对结果。仅当整个工具批次均可选时，才会把有成功凭据的长写入正文换成可召回索引。支持 `write`、`edit`、锚点替换和插入、单文件新增或更新的 `apply_patch`，正文阈值为 1024 个 UTF-16 代码单元。脚本、签名调用、未决写入和不支持的参数保持原样。并行批次中若有受保护项，仅折叠其余合格结果，不改参数。用索引中的 `entryId` 和 `block` 召回原始调用。Windows 和 Linux 路径、换行均以会话原文为准。
+
+`resultTokens` 是候选结果占用，`argumentSavings` 是缩短调用参数的预计差额，`totalSegmentTokens` 是两者的跨页合计。`estimatedSavings` 按简短提要和结果标记粗估单段收益，不含状态查询成本。实际提交时按本次提要和投影重新核算。`s` 段不能混用 `g` 组、条目 ID、`except` 或 `suspend`，也不能用于 `manage_context`。
+
+**查询与分页**：默认 `view:"all"` 返回各类候选、保护声明和最近 4 条提要。`view:"segments"` 只展开执行段，`view:"summary"` 只返回用量和统计，`view:"history"` 按从新到旧的顺序分页列出提要。`offset` 从 0 开始，`limit` 默认 20、最多 50。每次查询都生成新计划，翻页后使用最新的 `plan`。新请求、用户修订、分支切换或压缩会使旧计划失效。
+
+新的状态查询成功后，扩展将可核验、无保护且未经外部编辑的旧查询结果缩为占位标记。不处理旧版无指纹的结果、错误、召回副本或未核实的回执。已归档的调用参数仍可从原始分支召回；修改参数的工作集记录使用版本 2，重放时按原始配对结果核对替换内容。
+
 ### 当前请求内的工具组
 
 长任务只有一条用户消息时，完整回合的 `totalFoldableTokens` 可能一直为零。此时看 `groups` 和跨页合计 `totalGroupTokens`（普通候选结果的估值，不含受保护项，也未扣除提要开销）。上下文提醒、子代理进度和完成通知、仅增删工具的空正文声明不会遮住同一请求中更早的已闭合工具组。这些条目不会被改写，也不能把它们前后的调用和结果拼成一组。含子代理通知的完整回合仍不开放整体折叠；新的用户请求、其他自定义消息和系统指令仍会分段。没有工具结果的推理链不做强行切割。
 
-`context_status` 返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups`、当前活跃工具能力（`capabilities` / `foldingSupported`）和最近的工作集操作 `operations`。组内列出结果 ID、逐项工具与语义参数目标摘要（`items`）、受保护项及原因、普通可折叠估计 token 数（`tokens`）及任务独占可挂起 token 数（`suspendableTokens`）。分页沿用 `offset`、`limit`，`nextOffset` 同时覆盖工具组与旧回合。每次查询生成新计划，短 ID 只适用于对应计划。
+默认查询返回当前计划 `plan`、工具组 `groups`、组数 `totalGroups`、工具能力（`capabilities` / `foldingSupported`）和最近的工作集操作 `operations`。组内列出结果 ID、逐项工具与目标摘要（`items`）、受保护项及原因、普通可折叠估计 token 数（`tokens`）及任务独占可挂起 token 数（`suspendableTokens`）。
 
 `fold_context` 可用 `plan`、`targets` 替代旧回合的 `startId`、`endId`。`targets` 接受组 ID 或可选结果 ID，`except` 只排除本次选中的结果。例如：
 
