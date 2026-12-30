@@ -26,6 +26,7 @@ import {
   isRecord,
   messageText,
   strings,
+  TASK_NOTIFICATION,
 } from "./shared.ts";
 
 type Message = SessionProjection["messages"][number];
@@ -38,6 +39,17 @@ const tag = "context-manager.recovery";
 const opaque = (e: SessionEntry) =>
   isNativeCodexCompaction(e) || isOpaqueCodexCheckpoint(e);
 
+// Each pwsh poll gets a new tool call ID. Match the task instance, not command text.
+function pwshTask(m: { toolName: string; details?: unknown }) {
+  const d = m.details;
+  if (m.toolName !== "pwsh" || !isRecord(d) || d.version !== 1 ||
+      typeof d.taskId !== "string" || !/^ps_[0-9a-f]{8}$/.test(d.taskId) ||
+      typeof d.createdAt !== "string") return;
+  const start = Date.parse(d.createdAt);
+  if (!Number.isFinite(start)) return;
+  return { id: d.taskId, start, key: `${d.taskId}:${start}`, status: d.status, exitCode: d.exitCode };
+}
+
 // Rebuild, rather than unioning previous inventories: releases and expirations win.
 // A normal subsequent assistant turn ends the unread suffix, never a once lease.
 export function inventory(branch: readonly SessionEntry[]) {
@@ -47,6 +59,8 @@ export function inventory(branch: readonly SessionEntry[]) {
     { index: number; replacement: Extract<SessionEntry, { type: "context_edit" }>["replacement"] }
   >();
   const lastAgentOutcome = new Map<string, number>();
+  const pwshExits = new Set<string>();
+  const pwshCompletedAt = new Map<string, number>();
   branch.forEach((e, index) => {
     if (e.type === "context_edit")
       lastEdit.set(e.targetId, { index, replacement: e.replacement });
@@ -55,6 +69,20 @@ export function inventory(branch: readonly SessionEntry[]) {
         typeof e.data.status === "string" &&
         ["completed", "error", "aborted", "stopped"].includes(e.data.status))
       lastAgentOutcome.set(e.data.id, index);
+    if (e.type === "message" && e.message.role === "toolResult" && e.message.isError === false) {
+      const task = pwshTask(e.message);
+      if (task && (task.status === "completed" || (task.status === "failed" && Number.isInteger(task.exitCode))))
+        pwshExits.add(task.key);
+    }
+    if (e.type === "custom_message" && e.customType === TASK_NOTIFICATION &&
+        isRecord(e.details) && Array.isArray(e.details.tasks)) {
+      for (const t of e.details.tasks) {
+        if (isRecord(t) && t.source === "pwsh" && t.event === "terminal" && t.status === "completed" &&
+            t.ok === true && typeof t.taskId === "string" && t.taskKey === `pwsh:${t.taskId}` &&
+            typeof t.occurredAt === "number" && Number.isFinite(t.occurredAt))
+          pwshCompletedAt.set(t.taskId, Math.max(pwshCompletedAt.get(t.taskId) ?? 0, t.occurredAt));
+      }
+    }
   });
   const unread = new Set<string>();
   const pending = new Map<string, string>();
@@ -117,7 +145,10 @@ export function inventory(branch: readonly SessionEntry[]) {
       const agentId = backgroundAgentId(m);
       const since = m.toolName === "get_subagent_result" && call?.args.agent_id === agentId
         ? call?.started ?? i : i;
-      if (outcome === "unresolved" && !(agentId && (lastAgentOutcome.get(agentId) ?? -1) > since))
+      const task = outcome === "unresolved" && m.isError === false && pwshTask(m);
+      const settled = task && (task.status === "starting" || task.status === "running") &&
+        (pwshExits.has(task.key) || (pwshCompletedAt.get(task.id) ?? -1) >= task.start);
+      if (outcome === "unresolved" && !settled && !(agentId && (lastAgentOutcome.get(agentId) ?? -1) > since))
         pending.set(
           m.toolCallId,
           `${m.toolName} (${m.toolCallId}, result=${e.id})`,

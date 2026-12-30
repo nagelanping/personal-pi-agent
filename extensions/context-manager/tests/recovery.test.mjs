@@ -366,6 +366,45 @@ test("T9: pinned release request precedes a read-only revision across both cuts"
   assert.doesNotMatch(JSON.stringify(await h.request()), /未决操作/);
 });
 
+test("pwsh launch and polls settle only on a matching exit or completion notice", async () => {
+  const h = await host();
+  h.branch.splice(2);
+  const taskId = "ps_1234abcd", createdAt = "2026-01-01T00:00:00Z";
+  const snapshot = (id, status, extra = {}) => {
+    h.msg(`call-${id}`, {
+      role: "assistant", stopReason: "toolUse",
+      content: [{ type: "toolCall", name: "pwsh", id, arguments: id === "launch" ? { command: "build" } : { taskId } }],
+    });
+    h.msg(id, {
+      role: "toolResult", toolName: "pwsh", toolCallId: id, isError: false,
+      content: [text(`status: ${status}`)], details: { version: 1, taskId, createdAt, status, ...extra },
+    });
+  };
+  snapshot("launch", "starting");
+  snapshot("poll", "running", { ready: true });
+  h.compact("cut");
+  const pending = async () => JSON.stringify(await h.request()).includes("历史未决操作");
+  const length = h.branch.length;
+  const completed = { source: "pwsh", taskKey: `pwsh:${taskId}`, taskId, event: "terminal",
+    status: "completed", ok: true, occurredAt: Date.parse(createdAt) + 100 };
+  const notice = tasks => h.add("notice", { type: "custom_message", customType: "pi-background-task-notification",
+    display: true, content: "completed", details: { tasks } });
+  notice([{ ...completed, source: "python" }, { ...completed, event: "ready", status: "ready" },
+    { ...completed, occurredAt: Date.parse(createdAt) - 1 }]);
+  assert.equal(await pending(), true);
+  h.branch.length = length;
+  notice([completed]);
+  assert.equal(await pending(), false);
+  for (const [status, extra, expected] of [
+    ["completed", { exitCode: 0 }, false], ["failed", { exitCode: 1 }, false],
+    ["failed", { exitCode: null }, true], ["completed", { createdAt: "2026-01-02T00:00:00Z" }, true],
+  ]) {
+    h.branch.length = length;
+    snapshot("final", status, extra);
+    assert.equal(await pending(), expected, JSON.stringify(extra));
+  }
+});
+
 test("a new call reusing a provider ID cannot resolve an earlier missing result", async () => {
   const h = await host();
   h.msg("retry", {

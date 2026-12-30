@@ -163,6 +163,8 @@ const UNCERTAIN_ERROR_RE =
 
 export type ToolOutcome = "confirmed" | "failed" | "unresolved";
 
+export const TASK_NOTIFICATION = "pi-background-task-notification";
+
 // Neither a launch receipt nor a running/queued poll confirms completion.
 export function backgroundAgentId(result: { toolName?: unknown; details?: unknown }): string | undefined {
   const d = result.details;
@@ -199,6 +201,10 @@ export function classifyToolResult(
 
   // 1. Explicit unresolved flags or statuses always win.
   if (backgroundAgentId(result)) return "unresolved";
+  // A pwsh supervisor can disappear without observing the command exit.
+  if (result.toolName === "pwsh" && (details.status === "starting" ||
+      (details.version === 1 && details.status === "failed" && !Number.isInteger(details.exitCode))))
+    return "unresolved";
   for (const m of metas) {
     const status = typeof m.status === "string" ? m.status.toLowerCase() : "";
     if (
@@ -252,7 +258,7 @@ export function classifyToolResult(
   if (result.isError === true) {
     // Passing Node test names can describe cancellation or timeout scenarios.
     let errText = messageText(result).replace(/^ℹ cancelled 0\r?$/gm, "").trim();
-    if (result.toolName === "bash")
+    if (result.toolName === "bash" || result.toolName === "powershell" || result.toolName === "pwsh")
       errText = errText.replace(/^✔ [^\r\n]+ \([\d.]+ms\)\r?$/gm, "").trim();
     if (!NON_UNCERTAIN_ERROR_RE.test(errText) && UNCERTAIN_ERROR_RE.test(errText))
       return "unresolved";

@@ -67,6 +67,47 @@ test("T1 patch completed ledger beats arguments and diff", () => {
     ["edit", "new path", "old"],
   );
 });
+test("patch preflight errors may quote ledger lines without performing any writes", () => {
+  for (const heading of ["Success. Updated the following files:", "Completed operations (not rolled back):"]) {
+    const p = call("p", "apply_patch", {
+      input: `*** Begin Patch\n*** Update File: old\n@@\n-${heading}\n-M fake\n+new\n*** End Patch`,
+    });
+    const content = `Failed to find expected lines in old (chunk 1, from line 1):\r\n${heading}\r\nM fake\r\nRead the current file and retry with matching context.`;
+    assert.deepEqual(files([p], result(p, { isError: true, content })).modifiedFiles, []);
+  }
+});
+test("partial patch pairs absolute receipts with unique relative requests on both platforms", () => {
+  for (const [requested, actual] of [
+    ["src/a", "C:\\work\\src\\a"], [".\\src\\a", "\\\\host\\share\\work\\src\\a"],
+    ["src/a", "/work/src/a"], ["a\\b", "/work/a\\b"],
+  ]) {
+    const p = call("p", "apply_patch", {
+      input: `*** Begin Patch\r\n*** Add File: ${requested}\r\n+x\r\n*** Delete File: later\r\n*** End Patch`,
+    });
+    const content = `error\r\nCompleted operations (not rolled back):\r\nA ${actual}\r\nInspect the affected paths before retrying.`;
+    assert.deepEqual(files([p], result(p, { isError: true, content })), {
+      readFiles: [], modifiedFiles: [actual], unverifiedFiles: ["later"],
+    });
+  }
+  const ambiguous = call("p", "apply_patch", {
+    input: "*** Begin Patch\n*** Add File: src/a\n+x\n*** Delete File: a\n*** End Patch",
+  });
+  assert.deepEqual(files([ambiguous], result(ambiguous, {
+    isError: true, details: { completed: ["A /work/src/a"] },
+  })).unverifiedFiles, ["a", "src/a"]);
+});
+test("patch preserves a literal error suffix and colons in absolute POSIX receipts", () => {
+  const path = "report (changed despite error)";
+  const p = call("p", "apply_patch", {
+    input: `*** Begin Patch\n*** Add File: ${path}\n+x\n*** Add File: report: final.txt\n+y\n*** End Patch`,
+  });
+  const row = `A /work/${path}`;
+  assert.deepEqual(files([p], result(p, { details: { completed: [row] } })).modifiedFiles, [`/work/${path}`]);
+  const content = `error\nCompleted operations (not rolled back):\n${row}\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\n/work/report: final.txt: stat failed\nInspect the affected paths before retrying.`;
+  assert.deepEqual(files([p], result(p, { isError: true, content })), {
+    readFiles: [], modifiedFiles: [`/work/${path}`], unverifiedFiles: ["/work/report: final.txt"],
+  });
+});
 test("T1 partial patch separates completed operations from uncertain and unattempted paths", () => {
   const p = call("p", "apply_patch", {
     input:
@@ -147,6 +188,16 @@ test("T1 partial move reports both paths even if persisted patch is truncated", 
     ).modifiedFiles,
     ["a.ts", "b.ts"],
   );
+});
+test("truncated move uses the source header or structured destination when paths contain ' to '", () => {
+  const m = call("m", "move");
+  const src = "how to build.md", dest = "where to start.md";
+  const patch = `--- ${src}\r\n+++ ${src}\r\n@@ -1,3000 +0,0 @@\r\n-first`;
+  for (const extra of [{ details: { patch } }, { structuredContent: { path: dest } }]) {
+    assert.deepEqual(files([m], result(m, {
+      content: `Successfully moved 3000 line(s) from ${src} to ${dest}.\r\n`, ...extra,
+    })).modifiedFiles, [src, dest]);
+  }
 });
 
 test('T1 unresolved writes and argument-only anchors are not confirmed edits', () => {
@@ -234,9 +285,11 @@ test('background, cross-meta terminal, failed-unknown write, and error text clas
   );
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'operation canceled' }] }), 'unresolved');
   const suite = '✔ discards invalid or cancelled edits (3.866ms)\r\nℹ fail 1\r\nℹ cancelled 0\r\n';
-  const bash = { toolName: 'bash', isError: true, content: suite };
-  assert.equal(classifyToolResult(bash), 'failed');
-  assert.equal(classifyToolResult({ ...bash, content: suite + 'Command timed out' }), 'unresolved');
+  for (const toolName of ['bash', 'powershell', 'pwsh']) {
+    const shell = { toolName, isError: true, content: suite };
+    assert.equal(classifyToolResult(shell), 'failed');
+    assert.equal(classifyToolResult({ ...shell, content: suite + 'Command timed out' }), 'unresolved');
+  }
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: 'status: unknown' }] }), 'unresolved');
   assert.equal(classifyToolResult({ isError: true, content: [{ type: 'text', text: '写入结果未知' }] }), 'unresolved');
 });

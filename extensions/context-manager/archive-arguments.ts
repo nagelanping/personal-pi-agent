@@ -8,7 +8,7 @@ const present = (v: unknown): v is string => typeof v === "string" && v.length >
 
 // Replay may run on a different OS. Only a drive or UNC receipt makes
 // backslashes separators; on POSIX they and colons are filename characters.
-function matchesPatchPath(requested: string, receipt: string): boolean {
+export function matchesPatchPath(requested: string, receipt: string): boolean {
   const paths = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(receipt) ? win32 : posix;
   if (!paths.isAbsolute(receipt)) return false;
   const expected = paths.normalize(requested);

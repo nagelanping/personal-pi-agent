@@ -107,6 +107,7 @@ export function publicRow(
     m.truncated === true ||
     (isRecord(m.details) &&
       (m.details.truncated === true ||
+        (tool === "pwsh" && typeof m.details.omittedBytes === "number" && m.details.omittedBytes > 0) ||
         (isRecord(m.details.truncation) &&
           m.details.truncation.truncated === true)));
   if (typeof content === "string")

@@ -2,7 +2,7 @@ import type { SessionBoundaryDraft, SessionEntry, SessionProjection } from "@ear
 import { isDeepStrictEqual } from "node:util";
 import { activeBoundaryIndex } from "./fold.ts";
 import { USAGE_REMINDER } from "./usage-reminder.ts";
-import { classifyToolResult, isRecord, type Payload } from "./shared.ts";
+import { classifyToolResult, isRecord, TASK_NOTIFICATION, type Payload } from "./shared.ts";
 
 export interface ToolGroup {
   assistantId: string;
@@ -12,7 +12,7 @@ export interface ToolGroup {
 const management = new Set(["context_status", "fold_context", "recall_context", "manage_context"]);
 // Announcements are not a new human request. Keep them in place without
 // making earlier, already paired results unreachable in long autonomous runs.
-const notices = new Set([USAGE_REMINDER, "subagent-notification", "subagent-update"]);
+const notices = new Set([USAGE_REMINDER, "subagent-notification", "subagent-update", TASK_NOTIFICATION]);
 
 function toolDeclaration(message: object): boolean {
   if (!isRecord(message) || message.role !== "system" || message.content !== "") return false;

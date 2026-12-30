@@ -58,6 +58,7 @@ test("notices and tool declarations preserve closed groups, never join a split p
   for (const notice of [
     { type: "custom_message", customType: "subagent-notification", content: "finished" },
     { type: "custom_message", customType: "subagent-update", content: "working" },
+    { type: "custom_message", customType: "pi-background-task-notification", content: "finished" },
     tools,
   ]) {
     const rows = [user, ...pair, notice, assistant(b), result(b)];
@@ -69,6 +70,18 @@ test("notices and tool declarations preserve closed groups, never join a split p
   }
   for (const change of [{ content: "new policy" }, { sections: { instructions: "new" } }, { unknown: true }]) {
     expect(select([user, ...pair, { ...tools, ...change }])).toEqual([]);
+  }
+});
+
+test("pwsh startup and readiness do not confirm completion", () => {
+  const task = call("ps", "pwsh", { command: "build", wait: 0 });
+  for (const [status, exitCode, reason] of [
+    ["starting", null, "unresolved"], ["running", null, "unresolved"],
+    ["failed", null, "unresolved"], ["failed", 1, "error"], ["completed", 0, undefined],
+  ] as const) {
+    const details = { version: 1, taskId: "ps_aabbccdd", status, exitCode, ready: status === "running" };
+    const [group] = select([user, assistant(task), result(task, { details })]);
+    expect(group.items[0].reason).toBe(reason);
   }
 });
 

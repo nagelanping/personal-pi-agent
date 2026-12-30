@@ -1,4 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { matchesPatchPath } from "./archive-arguments.ts";
 import {
   classifyNestedCallStatus,
   classifyToolResult,
@@ -20,7 +21,8 @@ const anchors = new Set([
 const pathOf = (value: unknown) =>
   typeof value === "string" && value ? value : undefined;
 
-// Only the leading ledger is authoritative. The following diff can itself contain status lines.
+// Preflight errors quote arbitrary input. Only trust the success header or
+// the execution failure trailer, never ledger-like lines inside a diff or quote.
 function patchFiles(
   input: unknown,
   failed: boolean,
@@ -36,44 +38,50 @@ function patchFiles(
     ),
     (m) => m[1]!,
   );
-  const ledger = Array.isArray(details.completed)
-    ? details.completed
-    : /(?:^|\n)(?:Completed operations \(not rolled back\):|Success\. Updated the following files:)\n((?:[AMD] .+(?:\n|$))+)/
-        .exec(text)?.[1]
-        ?.split("\n");
+  const footer = failed ? /\nInspect the affected paths before retrying\.[^\n]*\n?$/.exec(text) : null;
+  const [progress = "", unknown] = (footer ? text.slice(0, footer.index) : "").split(
+    "\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\n",
+  );
+  const rows = failed
+    ? /(?:^|\n)Completed operations \(not rolled back\):\n([AMD] .+(?:\n[AMD] .+)*)$/.exec(progress)?.[1]
+    : /^Success\. Updated the following files:\n([AMD] .+(?:\n[AMD] .+)*)/.exec(text)?.[1];
+  const ledger = Array.isArray(details.completed) ? details.completed : rows?.split("\n");
+  const matches = (path: string, receipt: string) => path === receipt || matchesPatchPath(path, receipt);
   const confirmed = new Set<string>();
   for (const line of ledger ?? []) {
     if (typeof line !== "string" || !/^[AMD] .+$/.test(line)) continue;
     const raw = line.slice(2);
-    const path = requested.includes(raw)
-      ? raw
-      : raw.replace(/ \(changed despite error\)$/, "");
+    const suffix = " (changed despite error)";
+    const path = failed && raw.endsWith(suffix) && !requested.some(p => matches(p, raw))
+      ? raw.slice(0, -suffix.length) : raw;
     confirmed.add(path);
     modified.add(path);
+    if (failed) {
+      // Without the historical cwd, a suffix shared by two requests is ambiguous.
+      const candidates = requested.filter(p => matches(p, path));
+      if (candidates.length === 1) confirmed.add(candidates[0]!);
+    }
   }
-  const unknown = text.split(
-    "\nWrite outcome unknown; inspect these paths (the prepared undo was retained):\n",
-  )[1];
   if (unknown) {
     // A filename may itself contain the ledger separator ": ".
-    requested.sort((a, b) => b.length - a.length);
     for (const row of unknown.split("\n")) {
-      if (row.startsWith("Inspect the affected paths")) break;
-      const path =
-        requested.find((p) => row.startsWith(p + ": ")) ?? row.split(": ")[0];
-      if (path && row.includes(": ")) pending.add(path);
+      let end = row.lastIndexOf(": ");
+      while (end > 0) {
+        const path = row.slice(0, end);
+        const prev = row.lastIndexOf(": ", end - 1);
+        if (prev < 0 || requested.some(p => matches(p, path))) {
+          pending.add(path);
+          break;
+        }
+        end = prev;
+      }
     }
-  } else if (
-    !text.includes("No operations completed.") &&
-    (failed ||
-      !ledger ||
-      text.includes("Completed operations (not rolled back):"))
-  ) {
+  } else if ((failed || !ledger) && !/(?:^|\n)No operations completed\.$/.test(progress)) {
     for (const path of requested) if (!confirmed.has(path)) pending.add(path);
   }
 }
 
-function anchorPaths(details: Payload, text: string) {
+function anchorPaths(details: Payload, text: string, destination?: string) {
   text = text.replaceAll("\r\n", "\n");
   const paths = new Set<string>();
   // A hunk can contain literal ---/+++ lines. Only accept file headers followed by a hunk header.
@@ -81,11 +89,19 @@ function anchorPaths(details: Payload, text: string) {
     /^--- (.+)\n\+\+\+ \1\n@@ /gm,
   ))
     paths.add(match[1]!);
-  const move =
-    /^Successfully moved \d+ line\(s\) from (.+?) to (.+)\.(?:\n|$)/.exec(text);
+  const move = /^Successfully moved \d+ line\(s\) from (.+)\.(?:\n|$)/.exec(text)?.[1];
   if (move && paths.size < 2) {
-    paths.add(move[1]!);
-    paths.add(move[2]!);
+    // The patch lists the source first; truncation may drop the destination.
+    const [source] = paths;
+    if (destination && move.endsWith(` to ${destination}`)) {
+      paths.add(move.slice(0, -` to ${destination}`.length));
+      paths.add(destination);
+    } else if (source && move.startsWith(`${source} to `)) {
+      paths.add(move.slice(`${source} to `.length));
+    } else {
+      const pair = move.split(" to ");
+      if (pair.length === 2) pair.forEach(path => paths.add(path));
+    }
   }
   if (!paths.size) {
     const path =
@@ -149,7 +165,7 @@ export function collectFoldFiles(
       pathOf(structured.path) ?? pathOf(details.path) ??
       (!anchors.has(name) || name === "undo_last_change" ? pathOf(args.path) : undefined);
     const paths = anchors.has(name)
-      ? anchorPaths(details, messageText(result))
+      ? anchorPaths(details, messageText(result), pathOf(structured.path))
       : new Set<string>();
     if (!paths.size && path) paths.add(path);
     const target = outcome !== "confirmed" ? pending : name === "read" ? read : modified;

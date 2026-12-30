@@ -124,6 +124,18 @@ test("T6: only complete original and image copies opt into retention", async () 
   }
 });
 
+test("pwsh output with omitted bytes is not a complete original", async () => {
+  for (const omittedBytes of [0, 512]) {
+    const run = host({ type: "message", id: "ps", message: {
+      role: "toolResult", toolName: "pwsh", toolCallId: "call", isError: false,
+      details: { version: 1, omittedBytes }, content: [text("status: completed\r\noutput:\r\nlast line")],
+    } });
+    const result = await run({ sources: ["ps"] });
+    assert.equal(result.content[0].text.includes(" truncated]"), omittedBytes > 0);
+    assert.equal(result.details.retention, omittedBytes ? undefined : "once");
+  }
+});
+
 test("page provenance clips original code points, excluding headers and unseen blocks", async () => {
   const run = host(user("a", [text("abc"), text("x😀yz"), text("end")]));
   const args = {
