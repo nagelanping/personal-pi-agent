@@ -10,6 +10,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { isRecord, toolErr, toolText } from "./shared.ts";
 import { projectionVersions, publicRow } from "./sources.ts";
+import { requestVersion } from "./groups.ts";
 
 const customType = "context-manager.retention";
 const name = "manage_context";
@@ -118,6 +119,7 @@ type Pending = {
   opId: string;
   ancestor: string;
   boundary?: string;
+  request?: string;
   session: string;
   items: Item[];
 };
@@ -154,7 +156,7 @@ function succeeded(p: Pending, event: TurnEndEvent, branch: readonly SessionEntr
   );
 }
 
-export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targets: string[]) => string[]) {
+export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targets: string[], branch: SessionEntry[]) => string[]) {
   const pending: Pending[] = [];
   pi.registerTool({
     name,
@@ -201,6 +203,7 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         const projection = sm.buildSessionProjection();
         const version = versions(branch, projection);
         const items: Item[] = [];
+        let request: string | undefined;
         for (const op of raw.ops) {
           if (!isRecord(op) || "owner" in op) throw Error("Invalid op; owner cannot be specified");
           const { action, scope = "branch", taskId, targets, plan = raw.plan } = op;
@@ -224,7 +227,8 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
             (plan !== undefined && !valid(plan))
           )
             throw Error("Invalid targets or plan");
-          const ids = valid(plan) ? resolve(plan, targets) : targets;
+          const ids = valid(plan) ? resolve(plan, targets, branch) : targets;
+          if (valid(plan)) request ??= requestVersion(branch);
           if (!ids.length) throw Error("Empty or stale selection");
           for (const id of new Set(ids)) {
             const item: Item = {
@@ -286,6 +290,7 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
           opId,
           callId,
           items,
+          request,
           ancestor: branch.at(-1)!.id,
           session: sm.getSessionId?.(),
           boundary: branch.findLast((e) => e.type === "compaction")?.id,
@@ -327,6 +332,7 @@ export function registerRetention(pi: ExtensionAPI, resolve: (plan: string, targ
         p.session !== sm.getSessionId?.() ||
         !branch.some((e) => e.id === p.ancestor) ||
         branch.findLast((e) => e.type === "compaction")?.id !== p.boundary ||
+        (p.request !== undefined && p.request !== requestVersion(branch, event.entries)) ||
         !succeeded(p, event, branch)
       )
         return false;

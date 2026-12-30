@@ -1,6 +1,6 @@
 import type { SessionEntry, SessionProjection, SessionBoundaryDraft, TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { randomUUID, createHash } from 'node:crypto';
-import { requestBarrier, toolGroups } from './groups.ts';
+import { requestVersion, toolGroups } from './groups.ts';
 import { segments, selectSegments, type ArgumentEdit } from './segments.ts';
 import { operationState, makeOperation } from './operations.ts';
 import { previewText } from './preview.ts';
@@ -106,22 +106,23 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
     };
   }).filter(g => g.tokens > 0 || (g.suspendableTokens ?? 0) > 0);
   const history = segments(branch, projection, state.owned, new Set([...blocked, ...claimed]), itemTarget);
-  const users = new Set(branch.flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.id] : []));
   return {
     id: randomUUID() as string, ancestor: branch.at(-1)?.id,
-    boundary: branch.findLast(e => e.type === 'compaction')?.id,
-    barrier: branch.findLast(requestBarrier)?.id,
-    revision: branch.findLast(e => e.type === 'context_edit' && users.has(e.targetId))?.id,
+    request: requestVersion(branch),
     versions, tasks, candidates, segments: history, operations: state.recent,
   };
 }
 export type GroupPlan = ReturnType<typeof inspectGroups>;
 
+export function validatePlan(plan: GroupPlan, branch: readonly SessionEntry[], version = requestVersion(branch)) {
+  if (!branch.some(e => e.id === plan.ancestor) || version !== plan.request)
+    throw Error('stale branch, request or compaction');
+}
+
 export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:SessionProjection,
   targets:unknown, except:unknown = [], suspend?:string, now = inspectGroups(branch, projection)) {
   if (!Array.isArray(targets) || !targets.length || !Array.isArray(except)) throw Error('invalid targets or except');
-  if (!branch.some(e => e.id===plan.ancestor) || now.boundary !== plan.boundary ||
-      now.barrier !== plan.barrier || now.revision !== plan.revision) throw Error('stale branch, request or compaction');
+  validatePlan(plan, branch, now.request);
   if (targets.some(id => typeof id === 'string' && /^s\d+$/.test(id))) {
     if (suspend || except.length) throw Error('segments do not accept suspend or except; select result groups instead');
     return { ...selectSegments(plan.segments, now.segments, targets), skipped: [] as string[] };

@@ -1,4 +1,4 @@
-import type { SessionEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
+import type { SessionBoundaryDraft, SessionEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import { activeBoundaryIndex } from "./fold.ts";
 import { USAGE_REMINDER } from "./usage-reminder.ts";
@@ -21,9 +21,20 @@ function toolDeclaration(message: object): boolean {
     Object.keys(message).every(key => ["role", "timestamp", "content", "toolsAdded", "toolsRemoved"].includes(key));
 }
 
-export function requestBarrier(e: SessionEntry): boolean {
+function requestBarrier(e: SessionEntry): boolean {
   return e.type === "branch_summary" || (e.type === "custom_message" && !notices.has(e.customType)) ||
     (e.type === "message" && !["assistant", "toolResult"].includes(e.message.role) && !toolDeclaration(e.message));
+}
+
+/** A message-editor revision need not append a new user message. */
+export function requestVersion(branch: readonly SessionEntry[], drafts: readonly SessionBoundaryDraft[] = []) {
+  const users = new Set(branch.flatMap(e => e.type === "message" && e.message.role === "user" ? [e.id] : []));
+  if (drafts.some(d => d.type === "context_edit" && users.has(d.targetId))) return "pending revision";
+  return JSON.stringify([
+    branch.findLast(requestBarrier)?.id,
+    branch.findLast(e => e.type === "context_edit" && users.has(e.targetId))?.id,
+    branch.findLast(e => e.type === "compaction")?.id,
+  ]);
 }
 
 function sameExceptShortenedFold(raw: readonly unknown[], projected: readonly unknown[]): boolean {

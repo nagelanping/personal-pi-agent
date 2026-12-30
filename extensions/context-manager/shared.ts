@@ -126,8 +126,12 @@ export const isRecord = (v: unknown): v is Payload =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 const TERMINAL_OK_STATUSES = new Set(["completed", "succeeded", "done", "ok"]);
+const WRITE_TOOLS = new Set([
+  "write", "edit", "apply_patch", "replace", "replace_match", "insert", "copy", "move", "undo_last_change",
+]);
 const UNRESOLVED_STATUSES = new Set([
   "pending",
+  "scheduled",
   "running",
   "unknown",
   "queued",
@@ -175,7 +179,10 @@ export function classifyToolResult(
   const structured = isRecord(result.structuredContent)
     ? result.structuredContent
     : {};
-  const metas = [details, structured];
+  // A non-error launch acknowledgement is not proof that a write finished.
+  // Do not interpret e.g. numeric HTTP status codes on unrelated tools.
+  const write = WRITE_TOOLS.has(String(result.toolName));
+  const metas = write ? [result, details, structured] : [details, structured];
 
   // 1. Explicit unresolved flags or statuses always win.
   if (backgroundAgentId(result)) return "unresolved";
@@ -186,7 +193,9 @@ export function classifyToolResult(
       m.running ||
       m.partial ||
       m.complete === false ||
-      UNRESOLVED_STATUSES.has(status)
+      UNRESOLVED_STATUSES.has(status) ||
+      (write && m.status !== undefined && !TERMINAL_OK_STATUSES.has(status) && !FAILED_STATUSES.has(status)) ||
+      (write && isRecord(m.batch) && m.batch.last === false)
     )
       return "unresolved";
   }

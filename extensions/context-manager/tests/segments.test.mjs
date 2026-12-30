@@ -33,7 +33,7 @@ function host() {
     const value = 'x'.repeat(size);
     const c = call('call_' + n++, name, name === 'write' ? { path, content: value } : { path });
     const aid = sm.appendMessage(assistant([c]));
-    const rid = sm.appendMessage(result(c, name === 'write' ? 'OK' : value));
+    const rid = sm.appendMessage(result(c, name === 'write' ? `Successfully wrote ${Buffer.byteLength(value)} bytes to ${path}` : value));
     return {aid, rid};
   }
   const invoke = (name, args, id = 'probe') => tools.get(name).execute(id, args, undefined, undefined, ctx);
@@ -64,11 +64,58 @@ test('/fold requests a fresh plan for a single large request, not a stale handle
   const h = host();
   await h.command('');
   h.work('read', 50);
+  h.work('write', 1200);
   await h.command('');
   assert.equal(h.prompts.length, 0);
   h.work('write');
   await h.command('资料');
   assert.match(h.prompts[0], /context_status.*segments.*\nUser focus: 资料/);
+});
+
+test('/fold finds a large late segment beyond tiny closed turns and the first page', async () => {
+  const h = host();
+  for (let i=0; i<3; i++) {
+    h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('ok')]});
+    h.user();
+  }
+  for (let i=0; i<21; i++) {
+    h.work('read', 10);
+    h.sm.appendCustomMessageEntry('subagent-update','progress',false);
+  }
+  h.work('write', 16000);
+  const s = await h.status();
+  assert.ok(s.totalCandidates > 0 && s.segments.every(row => row.estimatedSavings === 0));
+  assert.equal(s.bestSegment.offset, 21);
+  await h.command('');
+  assert.match(h.prompts[0], /context_status.*segments.*offset:21/);
+});
+
+test('a segment warns about losing a larger complete turn before selection', async () => {
+  const h = host(), startId = h.sm.getLeafId();
+  h.work('read');
+  const endId = h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text(large.repeat(6))]});
+  for (let i=0; i<3; i++) h.user();
+  const s = await h.status();
+  assert.deepEqual(s.segments[0].wholeTurn,{startId,endId,tokens:s.totalFoldableTokens});
+  assert.equal(s.bestSegment, undefined);
+});
+
+test('group management checks plan scope both at execution and at commit', async () => {
+  for (const mode of ['new user','revision','commit','normal']) {
+    const h = host(), request = h.sm.getLeafId(), {rid} = h.work('read');
+    const s = await h.status({});
+    const ops = {plan:s.plan,ops:[{action:'drop', targets:[s.groups[0].id]}]};
+    if (mode === 'new user') h.user();
+    if (mode === 'revision') h.sm.appendContextEdit(request,{content:'revise'});
+    if (mode === 'normal' || mode === 'commit') {
+      await h.run('manage_context', ops, e => {
+        if (mode === 'commit') e.entries.push({type:'context_edit',targetId:request,replacement:{content:'revise'}});
+      });
+    } else {
+      assert.match((await h.invoke('manage_context', ops)).content[0].text, /stale/);
+    }
+    assert.equal(h.view(rid).content[0].text === large, mode !== 'normal');
+  }
 });
 
 test('a message-editor revision invalidates the plan, even with the same latest request ID', async () => {
@@ -163,6 +210,33 @@ test('mixed parallel batch preserves sibling evidence and other plugin edits; pu
   }
 });
 
+test('a scheduled or unknown write protects its receipt and all sibling arguments', async () => {
+  for (const extra of [{details:{status:'scheduled'}}, {structuredContent:{status:'waiting-for-writer'}}, {status:'scheduled'}]) {
+    const h = host();
+    const a = call('a','write',{path:'a',content:large}), b = call('b','write',{path:'b',content:large});
+    const aid = h.sm.appendMessage(h.assistant([a,b]));
+    h.sm.appendMessage(result(a,`Successfully wrote to a\n\n--- Auto-read (hashline anchors) ---\n${large}`));
+    const bid = h.sm.appendMessage(result(b,'check job 123 before retrying',extra));
+    const s = await h.status({});
+    assert.equal(s.segments[0].argumentSavings,0);
+    assert.equal(s.groups[0].protected[0].id,bid);
+    await h.fold(s,'mixed');
+    assert.deepEqual(h.view(aid).content, [a,b]);
+    assert.equal(h.view(bid).content[0].text,'check job 123 before retrying');
+  }
+});
+
+test('undefined optional metadata on a sibling call survives a v2 JSON round-trip', async () => {
+  const h = host();
+  const a = call('a','write',{path:'a',content:large});
+  const b = {...call('b','write',{path:'b',content:large}),thoughtSignature:undefined};
+  h.sm.appendMessage(h.assistant([a,b]));
+  for (const c of [a,b]) h.sm.appendMessage(result(c,`Successfully wrote to ${c.arguments.path}`));
+  await h.fold(await h.status(),'roundtrip');
+  const branch = JSON.parse(JSON.stringify(h.sm.getBranch()));
+  assert.equal(operationState(branch,buildSessionProjection(branch)).recent[0].status,'applied');
+});
+
 test('Codex replays ordinary and grammar calls together after archive and reload without tool declarations', async () => {
   const { createJiti } = await import(hostModuleURL('core/extensions/jiti-loader.js'));
   const load = createJiti(import.meta.url, {fsCache:false, tryNative:false, alias:{
@@ -217,7 +291,7 @@ test('same-boundary protections, prior plugin edits, and mismatched or partial j
     });
     if (mode !== 'replay') {
       assert.equal(listSynopses(h.sm.getBranch()).length,0);
-      assert.equal(h.view(rid).content[0].text,'OK');
+      assert.deepEqual(h.view(rid), h.sm.getEntry(rid).message);
       continue;
     }
     const branch = h.sm.getBranch();
@@ -234,7 +308,7 @@ test('same-boundary protections, prior plugin edits, and mismatched or partial j
   }
 });
 
-test('30 phases of 10 reads keep one live status and bounded history pages', async t => {
+test('30 phases of 10 reads retire exhausted plans and bound history pages', async t => {
   const h = host();
   for (let i=0; i<30; i++) {
     for (let j=0; j<10; j++) h.work('read');
@@ -244,7 +318,7 @@ test('30 phases of 10 reads keep one live status and bounded history pages', asy
     await h.fold(s,'phase-'+(i+1));
   }
   const statuses = h.project().messages.filter(m=>m.role==='toolResult' && m.toolName==='context_status');
-  assert.equal(statuses.filter(m=>m.content[0].text.startsWith('{')).length,1);
+  assert.equal(statuses.filter(m=>m.content[0].text.startsWith('{')).length,0);
   assert.ok(projectedTokens(statuses)<4000);
   assert.ok(h.tokens()<32000);
   t.diagnostic(`30 phases: ${h.tokens()} tokens, status results ${projectedTokens(statuses)}`);
@@ -258,6 +332,31 @@ test('30 phases of 10 reads keep one live status and bounded history pages', asy
   assert.equal(summary.completedFolds,30);
 });
 
+test('ordinary paging preserves the prefix; stale pages retire together at the next fold', async () => {
+  const h = host();
+  for (let i=0; i<40; i++) h.work('read',120);
+  const before = h.tokens();
+  const first = await h.run('context_status',{limit:1});
+  const raw = h.view(first.rid);
+  const second = await h.run('context_status',{offset:1,limit:1});
+  assert.deepEqual(h.view(first.rid),raw);
+  assert.equal(second.drafts.length,0);
+  const s = await h.status({limit:50});
+  await h.fold(s,'short');
+  assert.match(h.view(first.rid).content[0].text,/obsolete/);
+  assert.ok(h.tokens()<before);
+});
+
+test('query-only loops batch stale status retirement without discarding the latest page', async () => {
+  const h = host();
+  for (let i=0; i<40; i++) h.work('read',120);
+  const first = await h.run('context_status',{limit:50});
+  let latest;
+  for (let i=0; i<6; i++) latest = await h.run('context_status',{limit:50});
+  assert.match(h.view(first.rid).content[0].text,/obsolete/);
+  assert.equal(JSON.parse(h.view(latest.rid).content[0].text).totalGroups,40);
+});
+
 test('status retirement respects aborted replacement, external edits and pin/once leases', async () => {
   const h = host();
   const {rid} = await h.run('context_status');
@@ -267,7 +366,8 @@ test('status retirement respects aborted replacement, external edits and pin/onc
   await h.run('manage_context',{ops:[{action:'once',targets:[rid]}]});
   const edited = await h.run('context_status');
   h.sm.appendContextEdit(edited.rid,{content:[text('plugin material')]});
-  await h.status();
+  h.work('read');
+  await h.fold(await h.status(),'cleanup');
   assert.deepEqual(h.view(rid),raw);
   assert.equal(h.view(edited.rid).content[0].text,'plugin material');
 });

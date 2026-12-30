@@ -1,9 +1,28 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { posix, win32 } from "node:path";
 import { classifyToolResult, isRecord, messageText, type Payload } from "./shared.ts";
 
 const long = (v: unknown): v is string => typeof v === "string" && v.length >= 1024;
 const present = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+// Replay may run on a different OS. Only a drive or UNC receipt makes
+// backslashes separators; on POSIX they and colons are filename characters.
+function matchesPatchPath(requested: string, receipt: string): boolean {
+  const paths = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(receipt) ? win32 : posix;
+  if (!paths.isAbsolute(receipt)) return false;
+  const expected = paths.normalize(requested);
+  // The tool reports resolve(cwd, path), never a path with unresolved parents.
+  const actual = paths === win32 ? receipt.replaceAll("/", "\\") : receipt;
+  if (actual.split(paths.sep).includes("..")) return false;
+  if (paths.isAbsolute(requested)) return expected === actual;
+  // No historical cwd: compare complete components below the volume root
+  // only for relative paths whose parent references were fully resolved.
+  if (paths.parse(requested).root || expected === "." || expected === ".." ||
+    expected.startsWith(".." + paths.sep)) return false;
+  const relative = actual.slice(paths.parse(actual).root.length);
+  return relative === expected || relative.endsWith(paths.sep + expected);
+}
 
 // Only single-file Add/Update. The local patch tool reports absolute paths and
 // may perform nested hashline reads. Never infer completion from the diff.
@@ -19,8 +38,7 @@ function patchHeader(input: string, result: Payload, completed: unknown): string
   const [receipt, operation, separator] = messageText(result).split(/\r?\n/, 3);
   if (receipt !== "Success. Updated the following files:" || operation !== row || separator ||
     !row.startsWith(header[2] === "Add" ? "A " : "M ")) return;
-  const actual = row.slice(2);
-  if (actual === path || actual.endsWith("/" + path) || actual.endsWith("\\" + path.replaceAll("/", "\\"))) return header[1];
+  if (matchesPatchPath(path, row.slice(2))) return header[1];
 }
 
 /** Project a paired historical call, never an executable replacement or a mutation of its source. */
@@ -28,7 +46,7 @@ export function archiveArguments(call: Payload, result: Payload, entryId: string
   const { name, id, arguments: args } = call;
   if (call.type !== "toolCall" || !present(id) || !isRecord(args) || !entryId || !Number.isSafeInteger(block) || block < 0 ||
     result.role !== "toolResult" || result.toolCallId !== id || result.toolName !== name || result.parentToolCallId ||
-    Object.keys(call).some(k => /signature|opaque|encrypted|argumentsError|rawArguments|encoding/i.test(k)) ||
+    Object.keys(call).some(k => call[k] !== undefined && /signature|opaque|encrypted|argumentsError|rawArguments|encoding/i.test(k)) ||
     args.encoding !== undefined || call.parentToolCallId || call.nestedCalls ||
     (name !== "apply_patch" && (id.includes("|ctc_") || result.nestedCalls !== undefined)) ||
     classifyToolResult(result, args) !== "confirmed") return;
@@ -48,8 +66,9 @@ export function archiveArguments(call: Payload, result: Payload, entryId: string
     case "write": {
       if (!present(args.path) || !long(args.content)) return;
       // Hashline may append an auto-read containing arbitrary file contents.
-      const receipt = messageText(result).split(/\r?\n\r?\n--- Auto-read \(hashline anchors\) ---/, 1)[0]!;
-      if (receipt !== `Successfully wrote to ${args.path}` && !/^(ok|done|written)$/i.test(receipt)) return;
+      const receipt = messageText(result).split(/\r?\n\r?\n--- Auto-read \(hashline anchors\) ---\r?\n/, 1)[0]!;
+      if (receipt !== `Successfully wrote to ${args.path}` && !/^(ok|done|written)$/i.test(receipt) &&
+        receipt !== `Successfully wrote ${Buffer.byteLength(args.content, "utf8")} bytes to ${args.path}`) return;
       next.content = marker;
       break;
     }

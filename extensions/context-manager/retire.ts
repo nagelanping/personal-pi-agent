@@ -3,13 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 import { toolGroups } from "./groups.ts";
 import { fingerprint, operationState } from "./operations.ts";
 import { expireDraft, type Claim } from "./retention.ts";
-import { isRecord, toolText, type Payload } from "./shared.ts";
+import { isRecord, messageText, toolText, type Payload } from "./shared.ts";
 
-/** A newer completed direct query invalidates old plan handles, not evidence.
- * Keep every pin/lease, external edit, error, recall and unrecognised receipt. */
+/** Batch stale pages with a fold, or when stale text alone exceeds ~8k tokens.
+ * A single page turn should not ordinarily invalidate the provider prefix. */
 export function retireStatus(
   ctx: ExtensionContext, event: TurnEndEvent, drafts: SessionBoundaryDraft[],
-  protectedIds: ReadonlySet<string>, latest: string,
+  protectedIds: ReadonlySet<string>, latest: string, folded: boolean, exhausted: boolean,
 ) {
   const branch = ctx.sessionManager.getBranch();
   const projection = { ...ctx.sessionManager.buildSessionProjection(), entries: event.context.contextEntries };
@@ -22,12 +22,16 @@ export function retireStatus(
     Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text" &&
     result.details.fingerprint === fingerprint(result.content) &&
     isDeepStrictEqual(views.get(id), [result])));
-  const current = statuses.find(({id, result}) => event.toolResultEntryIds.includes(id) &&
-    isRecord(result.details) && result.details.plan === latest);
-  if (!current || !event.toolResults.some(r => r.toolName === "context_status" && r.toolCallId === current.call.id &&
-    !r.isError && isRecord(r.details) && r.details.plan === latest)) return;
-  for (const { id, result } of statuses) {
-    if (event.toolResultEntryIds.includes(id) || !isRecord(result.details) || result.details.plan === latest) continue;
+  const current = statuses.find(({result}) => isRecord(result.details) && result.details.plan === latest);
+  if (!current) return;
+  const stale = statuses.filter(item => !event.toolResultEntryIds.includes(item.id) && (item !== current || exhausted));
+  if (!folded) {
+    if (!event.toolResultEntryIds.includes(current.id) ||
+        !event.toolResults.some(r => r.toolName === "context_status" && r.toolCallId === current.call.id &&
+          !r.isError && isRecord(r.details) && r.details.plan === latest) ||
+        stale.reduce((n, item) => n + messageText(item.result).length, 0) < 32_000) return;
+  }
+  for (const { id } of stale) {
     drafts.push({type:"context_edit", targetId:id, replacement:{
       content:toolText(`[Result dropped; obsolete context_status ${id}]`),
     }});
