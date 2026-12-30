@@ -44,7 +44,8 @@ import {
 // 有锚点时含锚点原文，无锚点时声明全部内容都要压缩；`{{focus_block}}` 为用户侧重。
 // `## Goal` 首标题必须保留，后处理 cleanSummary 靠它截断前言。
 // Pi also applies this guidance to split-turn prefixes, which have their own format.
-const HANDOFF = `Within the material being summarized, keep only what the next agent needs:
+const HANDOFF = `Write for a successor who may not read the originals. Within the material being summarized:
+- Preserve the adopted answer, why alternatives were ruled out, and conditions that would change the decision. Later drafts and quoted excerpts are not proof of approval. Where detail is omitted, say what to check, when and with which exact source phrase.
 - Apply the latest user corrections over earlier plans or summaries. Quote binding constraints verbatim when wording matters. Record any requirement to keep originals visible and where to retrieve them; a summary is not a substitute.
 - Separate completed work from plans. Give the exact stopping point, blockers and next safe step if work remains.
 - Report checks actually run, their scope and outcomes, and important gaps (mock vs live, changes since testing). Never infer a cause from a successful retry.

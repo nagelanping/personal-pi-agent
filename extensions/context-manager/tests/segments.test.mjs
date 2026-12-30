@@ -6,6 +6,7 @@ import { registerFold, listSynopses, projectedTokens, collectCompactedFoldFiles 
 import { registerRecall } from '../recall.ts';
 import { operationState } from '../operations.ts';
 import { inspectGroups } from '../workset.ts';
+import { selectFocus, recallFocus } from '../focus.ts';
 
 const { SessionManager, buildSessionProjection } = await import(hostModuleURL('core/session-manager.js'));
 const text = text => ({ type: 'text', text });
@@ -29,6 +30,11 @@ function host(usage = null) {
   const user = () => sm.appendMessage({role: 'user', content: 'continue'});
   user();
   const assistant = content => ({role: 'assistant', stopReason: 'toolUse', content});
+  function document(content, extra = {}) {
+    const c = call('doc_' + n++, 'read', {path:`docs/${n}.txt`});
+    sm.appendMessage(assistant([c]));
+    return sm.appendMessage(result(c, '', {content: typeof content === 'string' ? [text(content)] : content, ...extra}));
+  }
   function work(name, size = 4000, path = `src/a${n}.ts`) {
     const value = 'x'.repeat(size);
     const c = call('call_' + n++, name, name === 'write' ? { path, content: value } : { path });
@@ -56,7 +62,7 @@ function host(usage = null) {
   }
   const status = async (args = {view:'segments'}) => JSON.parse((await run('context_status', args)).out.content[0].text);
   const fold = (s, name, beforeCommit) => run('fold_context', {plan:s.plan, targets:s.segments.map(x => x.id), name, core:'Checked sources.'}, beforeCommit);
-  return {sm, invoke, project, view, user, assistant, work, run, status, fold, tokens, prompts,
+  return {sm, invoke, project, view, user, assistant, work, document, run, status, fold, tokens, prompts,
     command: focus => hooks.get('/fold')(focus, ctx)};
 }
 
@@ -100,6 +106,174 @@ test('a segment warns about losing a larger complete turn before selection', asy
   assert.equal(s.bestSegment, undefined);
   assert.equal(s.workingSet.over, null);
   assert.equal(s.workingSet.estimatedSavings, s.totalFoldableTokens - 250);
+});
+
+test('a deliberately thin handoff keeps rationale and verification boundaries between drafts', async t => {
+  const h = host();
+  const noise = 'running samples: stable\r\n'.repeat(96);
+  const draft = n => `草稿 ${n}：白榆库窗口 ${6*n} 分钟，沿用快速路径，建议自动补单。\r\n` + noise;
+  const lines = [
+    '定稿：白榆库窗口为 17 分钟，使用分段路径。',
+    '排除原因：快速路径会把跨日分片记到同一本账，曾出现复式计费。',
+    '约束：缺票只登记，不允许补单。',
+    '沿用代号 BIRCH_7N 的审计表。',
+    '验证：已在单区回放 68 件。',
+    '未验证：跨区切换，需先核对联签。',
+  ];
+  h.document(noise.repeat(8));
+  const id = h.document([1,2,3,4].map(draft).join('') + '评审记录 27-D 🌙\r\n' + lines.join('\r\n') +
+    '\r\n' + noise + draft(5) + draft(6) + '更新的草案：白榆库窗口 44 分钟，尚未送审。');
+  h.document(noise.repeat(9));
+  const before = h.tokens();
+  const {out,rid} = await h.fold(await h.status(),'birch');
+  assert.doesNotMatch(out.content[0].text,/BIRCH_7N/);
+  const visible = h.view(rid).content[0].text;
+  for (const line of lines) assert.ok(visible.includes(line));
+  assert.doesNotMatch(visible,/建议自动补单|44 分钟|running samples/);
+  assert.ok(h.tokens() < before * 0.08);
+  t.diagnostic(`Mixed drafts with six original lines retained: ${before} -> ${h.tokens()} tokens`);
+  const [record] = listSynopses(h.sm.getBranch());
+  assert.equal(record.focus.length,6);
+  assert.doesNotMatch(JSON.stringify(record),/BIRCH_7N/);
+  assert.equal(operationState(h.sm.getBranch(),h.project()).recent[0].status,'applied');
+  for (const [i,ref] of record.focus.entries()) {
+    assert.equal(ref.entryId,id);
+    const original = await h.invoke('recall_context',{sources:[ref]});
+    assert.ok(original.content[0].text.endsWith(lines[i]));
+  }
+  const later = h.sm.appendMessage({role:'user',content:'确认前暂缓。'});
+  h.sm.appendCompaction('Old work omitted',later,20000);
+  const selected = await h.invoke('recall_context',{name:'birch',view:'focus'});
+  assert.equal(selected.details,undefined);
+  assert.match(selected.content[0].text,/1 later user/);
+  for (const line of lines) assert.ok(selected.content[0].text.includes(line));
+  assert.doesNotMatch(selected.content[0].text,/建议自动补单|44 分钟/);
+  const search = await h.invoke('recall_context',{name:'birch',query:'白榆库'});
+  assert.match(search.content[0].text,/17 分钟[\s\S]*44 分钟[\s\S]*sampled 3 of 8/);
+  h.sm.appendContextEdit(id, {content:[text('external replacement')]});
+  const stale = await h.invoke('recall_context',{name:'birch',view:'focus'});
+  assert.doesNotMatch(stale.content[0].text,/BIRCH_7N/);
+  assert.match(stale.content[0].text,/source changed/);
+});
+
+test('explicit focus disambiguates repeated lines by source, block and occurrence; no fallback to a guess', async () => {
+  const h = host();
+  const excluded = h.document('Do not fold this.');
+  const id = h.document([text('key: v0 '+large),text('🌙\r\nkey: v1\r\nkey: v2\r\nkey: v3')]);
+  h.document('key: v2');
+  const {plan} = await h.status();
+  const args = {plan, targets:['s1'], except:[excluded], name:'selection', core:'Only v2 is in scope.'};
+  for (const focus of [['key: v2'],['key: V2'],['Do not fold this.'],['v0'],['  '],['v2\nkey:'],[42],
+    [{entryId:id,literal:'key:',block:1,occurrence:0}], [{entryId:id,literal:'key:',block:1,occurrence:4}],
+    [{entryId:id,literal:'key:',bogus:1}], [{entryId:excluded,literal:'key: v2'}]]) {
+    const out = await h.invoke('fold_context',{...args,focus});
+    assert.equal(out.isError,true,JSON.stringify(focus));
+  }
+  const {rid} = await h.run('fold_context',{...args,focus:[{entryId:id,block:1,literal:'key:',occurrence:2}]});
+  assert.match(h.view(rid).content[0].text,new RegExp(`${id}:1:13-19 .*key: v2`));
+  assert.doesNotMatch(h.view(rid).content[0].text,/v[013]/);
+  assert.equal(h.view(excluded).content[0].text,'Do not fold this.');
+  const [rec] = listSynopses(h.sm.getBranch());
+  assert.equal(rec.focus.length,1);
+  const original = await h.invoke('recall_context',{sources:rec.focus});
+  assert.ok(original.content[0].text.endsWith('key: v2'));
+  assert.ok(h.project().messages.filter(m=>m.role==='assistant').every(m=>
+    m.content.every(b=>!b.arguments?.focus)));
+});
+
+test('focus never publishes stale evidence after a failed queue, external receipt edit, or abort', async () => {
+  for (const mode of ['abort','source','receipt','tamper','oversized']) {
+    const h = host(), id = h.document('Decision: do not retry.\n'+large.repeat(2));
+    const {rid,out} = await h.fold(await h.status(),'invalid',e=>{
+      if (mode === 'abort') e.outcome='aborted';
+      if (mode === 'source' || mode === 'receipt') e.entries.push({
+        type:'context_edit',targetId:mode==='source'?id:e.toolResultEntryIds[0],replacement:{content:[text('new')]}});
+      if (mode === 'tamper') e.toolResults[0].details.opId = 'bad';
+      if (mode === 'oversized') e.message.content.unshift(text(large.repeat(4)));
+    });
+    assert.equal(listSynopses(h.sm.getBranch()).length,0,mode);
+    assert.doesNotMatch(out.content[0].text,/do not retry/);
+    assert.doesNotMatch(h.view(rid).content[0].text,/do not retry/);
+  }
+});
+
+test('whole-turn focus quotes stay in tool role, preserve confirmations and allow the receipt turn to age out', async () => {
+  const h = host();
+  const startId = h.sm.getLeafId(), decision = '决定：继续沿用 A。';
+  const aid = h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text(large.repeat(2)+'\n'+decision)]});
+  const uid = h.sm.appendMessage({role:'user',content:decision});
+  const endId = h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('yes')]});
+  for (let i=0;i<3;i++) h.user();
+  const queueTurn = h.sm.getLeafId();
+  const {rid} = await h.run('fold_context',{startId,endId,name:'old',core:'A selected.'});
+  assert.ok(!h.view(startId).content.includes(decision));
+  assert.equal(h.view(rid).role,'toolResult');
+  assert.ok(h.view(rid).content[0].text.includes(decision));
+  const [record] = listSynopses(h.sm.getBranch());
+  assert.deepEqual(record.focus.map(f=>f.entryId),[aid,uid]);
+  h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('next')]});
+  for (let i=0;i<3;i++) h.user();
+  assert.ok((await h.status({})).candidates.some(t=>t.startId===queueTurn));
+  h.sm.appendContextEdit(rid,{content:[text('external correction')]});
+  assert.ok(!(await h.status({})).candidates.some(t=>t.startId===queueTurn));
+});
+
+test('draft status and adjacent limitations stay with their headings under a tight quota', async () => {
+  const h = host();
+  const id = h.document([
+    '结论：缓存 A', '验证：旧版', '定稿：缓存 B', '仅离线可用，线上会串租户。',
+    '新草稿（未批准）', '结论：缓存 C', '验证：未跑', '下一步：试 D', '约束：草案内有效', large.repeat(2),
+  ].join('\r\n'));
+  const {rid} = await h.fold(await h.status(),'quota');
+  const quotes = h.view(rid).content[0].text;
+  assert.match(quotes,/定稿：缓存 B[\s\S]*仅离线可用/);
+  assert.equal(quotes.includes('缓存 C'),quotes.includes('未批准'));
+  const branch = JSON.parse(JSON.stringify(h.sm.getBranch()));
+  const [record] = listSynopses(branch);
+  assert.ok(record.focus.length <= 6);
+  assert.ok(quotes.endsWith(recallFocus(branch,record)));
+  branch.find(e => e.id === id).message.content[0].text += '\ncorrection';
+  assert.doesNotMatch(recallFocus(branch,record),/缓存 B/);
+  assert.match(recallFocus(branch,record),/source changed/);
+});
+
+test('long searches do not let repeated hits on an early draft crowd out a middle decision', async () => {
+  const h = host();
+  h.document(['Decision: KEY KEY draft', 'Conclusion: KEY alternate', '定稿：KEY offline', 'KEY late draft']
+    .join('\n'+'x'.repeat(800)+'\n'));
+  const r = await h.invoke('recall_context',{query:'KEY'});
+  assert.match(r.content[0].text,/KEY KEY draft[\s\S]*定稿：KEY offline[\s\S]*KEY late draft/);
+  assert.match(r.content[0].text,/sampled 3 of 5/);
+});
+
+test('focus only reads selected, public, intact text blocks and can be disabled for noise', async () => {
+  const h = host();
+  const a = h.document('Decision: internal',{excludeFromContext:true});
+  const b = h.document('Decision: truncated',{details:{truncated:true}});
+  const c = h.document('Decision: previewed');
+  h.sm.appendContextEdit(c,{content:[text('preview')]});
+  const d = h.document('Decision: nested',{nestedCalls:{complete:true,calls:[{name:'recall_context'}]}});
+  const e = h.sm.appendMessage(h.assistant([
+    {type:'thinking',thinking:'Decision: private'},
+    call('arg','write',{path:'a',content:'Decision: parameter'}),
+    text('Decision: visible'),
+  ]));
+  const scan = raw => selectFocus(h.sm.getBranch(),h.project(),[a,b,c,d,e],raw,2000);
+  const selected = scan(undefined);
+  assert.equal(selected.refs.length,1);
+  assert.equal(selected.refs[0].block,2);
+  for (const word of ['internal','truncated','previewed','nested','private','parameter'])
+    assert.throws(()=>scan([word]),/not found/);
+  assert.equal(scan([]),undefined);
+  assert.throws(()=>scan(['visible','visible','visible','visible','visible']),/up to four/);
+  const o = host();
+  o.document('Decision: sample only\n'+large.repeat(2));
+  const {plan} = await o.status();
+  const {rid} = await o.run('fold_context',{plan,targets:['s1'],name:'noise',core:'Test fixture only.',focus:[]});
+  assert.doesNotMatch(o.view(rid).content[0].text,/sample only/);
+  assert.match((await o.invoke('recall_context',{name:'noise',view:'focus'})).content[0].text,/No saved excerpts/);
+  for (const extra of [{name:undefined},{query:'Decision'},{sources:[rid]},{role:'user'}])
+    assert.equal((await o.invoke('recall_context',{name:'noise',view:'focus',...extra})).isError,true);
 });
 
 test('retain a rule among completed logs; the excepted source stays visible and out of the journal', async t => {

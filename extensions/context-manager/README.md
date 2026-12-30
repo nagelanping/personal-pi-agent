@@ -65,6 +65,7 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 | `summary.ts`  | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。                            |
 | `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `foldSpans` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
 | `groups.ts`、`segments.ts`、`archive-arguments.ts` | 核对工具调用与结果，划分执行段，为可归档的长写入参数生成召回索引。 |
+| `focus.ts` | 从选中原文中摘取短行，复核来源坐标，并为长文中重复出现的关键词选取摘录。 |
 | `workset.ts`、`operations.ts`、`preview.ts` | 生成预览，选择和复核整理计划，核对落盘结果。 |
 | `retention.ts`、`delivery.ts`、`retire.ts`、`lessons.ts` | 管理固定与到期，核验请求是否携带指定材料，保留操作经验。 |
 | `recall.ts`、`recall-index.ts`、`sources.ts`、`handoff.ts` | 检索当前分支，按需生成来源索引，按版本取回原文或原图，向子代理交付选定的引文。 |
@@ -74,7 +75,7 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 
 ## 增量上下文折叠
 
-一批日志读完、排障支线结束或子任务通过验收后，可以收起反复出现的大段输出。保留下一步仍要用的原文，在 `core` 里写清已核实的结果、仍有效的限制、未决事项，以及什么情况下要回查哪个文件、标识符或错误原文。`body` 不在活跃窗口中；只写“见笔记”会使接手者不知道何时需要核查。
+一批日志读完、排障支线结束或子任务通过验收后，可以收起反复出现的大段输出。写 `core` 时假设接手者不会回读：说明实际采纳的方案、排除其他方案的原因、仍有效的限制、验证范围和下一步。较新的草案未必取代定稿。需要省略细节时，说明何时必须核查，并留下原文中的检索词。`body` 不在活跃窗口中，只放补充材料。
 
 ### 手动触发（`/fold`）与四个工具
 
@@ -88,7 +89,7 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `context_status` | 查看用量、可折叠执行段（`segments`）、当前请求工具组（`groups`）、完整旧回合（`spans` 和 `candidates`）、保护声明及提要。三类候选可能覆盖同一条记录，估值不能相加。 |
 | `fold_context` | 串行校验连续范围、提要名和预计净节省。`core` 留在活跃窗口中，`body` 保存详细笔记。提交时重新计算标记、缩短后的调用、助手正文和工具结果；同批共享开销只算一次，不计无关调用。无净节省不提交。 |
-| `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，`name` 配合 `view:"index"` 查看来源索引。`query` 检索历史文本，`sources` 核对指定原文。 |
+| `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，配合 `view:"focus"` 只看已选原句，配合 `view:"index"` 查看来源索引。`query` 检索历史文本，`sources` 核对指定原文。 |
 | `manage_context` | 通过 `ops` 批量固定或解除固定，指定一次性使用，或请求移出已消费的工具结果。提交后可在 `context_status.protections` 核对保护范围。 |
 
 `projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。自动预览默认关闭。
@@ -109,11 +110,31 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 
 `resultTokens` 是候选结果占用，`argumentSavings` 是缩短调用参数的预计差额，`totalSegmentTokens` 是两者的跨页合计。`estimatedSavings` 按简短提要和结果标记粗估单段收益，不含状态查询成本。实际提交时按排除项、本次提要和投影重新核算。`targets` 中的 `s` 段不能混用 `g` 组或条目 ID；执行段不支持 `suspend`，也不能用于 `manage_context`。
 
-若某段带有 `wholeTurn` 且整个旧回合已完成，优先使用其中的 `startId`、`endId` 折叠整轮。先折段会使该回合失去整体折叠资格。`bestSegment.offset` 指向不与完整旧回合重叠、预计收益最高的执行段，可用作下次查询的 `offset`。
+若某段带有 `wholeTurn`，且请求和答复都无需留在窗口中，可用其中的 `startId`、`endId` 折叠整轮。若仍需保留答复原文，只折执行段。先折段会使该回合失去整体折叠资格。`bestSegment.offset` 指向不与完整旧回合重叠、预计收益最高的执行段，可用作下次查询的 `offset`。
 
 **查询与分页**：默认 `view:"all"` 返回各类候选、保护声明和最近 4 条提要。`view:"segments"` 只展开执行段，`view:"summary"` 只返回用量和统计，`view:"history"` 按从新到旧的顺序分页列出提要。`offset` 从 0 开始，`limit` 默认 20、最多 50。每次查询都生成新计划，翻页后使用最新的 `plan`。新请求、用户修订、分支切换或压缩会使旧计划失效。
 
 为避免翻页频繁改写缓存前缀，扩展在折叠时批量缩短过期状态页。当原计划中的执行段已用完或版本失效时，执行段页也会收起；默认页若还有可用的结果 ID 则保留。仅查询不折叠时，过期页正文累计达到 32,000 个 UTF-16 代码单元才清理，最新页保留。受保护、被外部编辑、无指纹或无法核验的结果不参与清理。修改参数的工作集记录使用版本 2，重放时按原始配对结果核对替换内容。
+
+### 草稿和结论写在同一条记录里
+
+整条结果还要用时，用 `except` 保留它。若只有几句话影响后续判断，用 `fold_context.focus` 指定原文中的短语。插件从本次折叠范围内找出含该短语的完整行，不把整份草稿带回窗口。
+
+```json
+{
+  "plan": "最新计划 ID",
+  "targets": ["s1"],
+  "name": "birch",
+  "core": "白榆库只做离线排期。评审 27-D 采用 17 分钟分段路径；快速路径曾造成复式计费，后来的 44 分钟草案尚未送审。缺票只登记，不允许补单。仅验证了单区回放 68 件，跨区切换前须核对联签。查审计表时检索 BIRCH_7N。",
+  "focus": ["复式计费", "BIRCH_7N", "需先核对联签"]
+}
+```
+
+- `focus` 最多 4 项。每个短语须区分大小写、在一行内精确匹配。匹配多行时，改用 `{"entryId":"aab0115d","block":0,"literal":"窗口","occurrence":2}`。`block` 从 0 开始，`occurrence` 从 1 开始，表示指定范围内第几行命中，同一行多处命中只计一次。未命中、仍有歧义或超出摘录预算时拒绝本次请求。
+- 省略 `focus` 时，插件仅对估值至少 1,200 token 的折叠尝试抽样。优先选取带“定稿：”“更正：”“否决：”等标记的行，也关注理由、限制和未验证事项。识别出的相邻草稿标记或适用条件与正文一起保留或一起略去。自动摘录最多 6 行；`focus:[]` 关闭抽样。标记不证明采纳，未标记的依据可能漏选。
+- 仅从选中的、投影未改写的公开正文中摘取。每行最多 320 个 Unicode 码点，摘录连同坐标和转义字符合计最多 960 个 UTF-16 代码单元。跳过工具调用参数、管理结果、隐藏内容和已知截断的块。无法保留完整语义时，缩小折叠范围或保留整条记录。
+
+入队时不展示摘录。通过轮末复核和净节省检查后，摘录随折叠工具的回执显示，并标出 `条目ID:块号:起点-终点`。提要记录保存来源坐标和指纹。摘录不是固定项；需要跨压缩保留完整原文时使用 `manage_context`。
 
 ### 当前请求内的工具组
 
@@ -134,6 +155,10 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 ### 定向召回
 
 `recall_context` 在内存中搜索当前分支已解码的消息正文、可检索的工具调用与结果、压缩和分支摘要。它不调用 `rg`、`grep` 或 Python。字面检索不区分大小写，跳过上下文管理调用与结果、隐藏记录和 `details` 等元数据。
+
+**只看折叠时选出的原句**：用 `{"name":"birch","view":"focus"}`。插件在当前分支按坐标和指纹重新取文。来源有后续编辑或无法核实时会提示缺口。没有保存摘录的提要可改用 `view:"index"` 或字面检索。若要判断某条结论是否仍有效，核对前后文和后续用户更正。
+
+**比较同一条长文中的多个版本**：单个关键词反复命中时，默认检索会兼顾开头、中间带决策或限制标记的位置和末尾。抽样顺序不代表版本优先级。需要完整记录时，用条目 ID 查询或指定 `sources`。
 
 **知道文件名，不知道原文在哪**：用 `{"name":"crossing","view":"index","query":"lane-v2.toml"}`。索引中的 `query` 只筛选条目 ID、角色、工具名和路径，不搜索正文。省略 `query` 可分页列出该提要的公开来源。路径来自可明确配对的 `read`、`write`、`edit` 或 `grep` 调用。仅折叠结果时，即使文件名没有出现在结果正文里，也能按路径找到它。
 

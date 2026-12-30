@@ -13,6 +13,7 @@ import { fingerprint, makeOperation, operationState } from "./operations.ts";
 import { claims, registerRetention } from "./retention.ts";
 import { retireResults, retireStatus } from "./retire.ts";
 import { lessonFor } from "./lessons.ts";
+import { selectFocus } from "./focus.ts";
 import { USAGE_REMINDER, workingSetTarget } from "./usage-reminder.ts";
 import {
   AUTO_PREVIEW,
@@ -77,6 +78,7 @@ export function foldDisclosure(
   modifiedFiles?: readonly string[],
   unverifiedFiles?: readonly string[],
   firstId?: string,
+  focused = false,
 ): string {
   const lines = [
     `[Folded context: synopsis/${name} (${entryCount} entries, ~${tokens} tokens)]`,
@@ -87,8 +89,9 @@ export function foldDisclosure(
     lines.push(`Unverified (check before retrying): ${boundedList(unverifiedFiles)}`);
   const notes = hasBody ? ` Notes: recall_context(${JSON.stringify({ name })}).` : "";
   const small = entryCount <= 3 && tokens < 1000;
-  const lookup = small ? { name, query: "" } : { name, view: "index" };
-  lines.push(`${firstId ? `First source: ${firstId}. ` : ""}${small ? "Text" : "Source IDs & ranges"}: recall_context(${JSON.stringify(lookup)}).${notes} Verify via sources; check later user changes.`);
+  const lookup = focused ? { name, view: "focus" } : small ? { name, query: "" } : { name, view: "index" };
+  const label = focused ? "Selected lines" : small ? "Text" : "Source IDs & ranges";
+  lines.push(`${firstId ? `First source: ${firstId}. ` : ""}${label}: recall_context(${JSON.stringify(lookup)}).${notes} Verify via sources; check later user changes.`);
   return lines.join("\n");
 }
 
@@ -229,10 +232,12 @@ export function foldableTurns(
     throw new Error("invalid protection count");
   const records = listSynopses(branch);
   const allowedBodyTargets = new Set<string>();
+  const receipts = new Map<string, FoldRecord>();
   const blocked = new Set(claims(branch).map(c=>c.id));
   for (const rec of records) {
     for (const id of rec.targetIds) blocked.add(id);
     if (rec.bodyTargetId) allowedBodyTargets.add(rec.bodyTargetId);
+    if (rec.focusReceipt) receipts.set(rec.focusReceipt.id, rec);
   }
   const byId = new Map(branch.map((e) => [e.id, e]));
   const lastEdits = new Map<
@@ -248,13 +253,18 @@ export function foldableTurns(
       entry.replacement !== null &&
       Array.isArray(entry.replacement.content);
     const target = byId.get(targetId);
+    const receipt = receipts.get(targetId);
+    const isFocusReceipt = receipt && target?.type === "message" &&
+      target.message.role === "toolResult" && target.message.toolName === "fold_context" &&
+      isRecord(target.message.details) && target.message.details.opId === receipt.opId &&
+      entry.replacement && fingerprint(entry.replacement.content) === receipt.focusReceipt?.fingerprint;
     const isRetireStub =
       target?.type === "message" &&
       target.message.role === "toolResult" &&
       entry.replacement !== null &&
       /^\[Result (?:used once|dropped); /.test(messageText(entry.replacement));
     const isOwnedPreview = ownedPreviews.has(targetId) && entry.replacement !== null;
-    if (!isAllowedBodyEdit && !isRetireStub && !isOwnedPreview) {
+    if (!isAllowedBodyEdit && !isRetireStub && !isOwnedPreview && !isFocusReceipt) {
       blocked.add(targetId);
     }
   }
@@ -615,6 +625,7 @@ export function shortenFoldCallArgs(
     }
     if (!nextArgs) return block;
     if (typeof nextArgs.lesson === "string") nextArgs.lesson = "[inline in synopsis]";
+    delete nextArgs.focus;
     changed = true;
     return {
       ...block,
@@ -662,7 +673,8 @@ export function registerFold(
   pi: ExtensionAPI,
   options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
 ): { clearPendingFolds: () => void } {
-  type Plan = PendingFold & { groups?: GroupPlan; segments?: string[]; except?: string[]; ancestor?: string; lesson?:string; suspend?:string };
+  type Plan = PendingFold & { groups?: GroupPlan; segments?: string[]; except?: string[]; ancestor?: string; lesson?:string; suspend?:string;
+    focus?: ReturnType<typeof selectFocus>; literals?: unknown[]; receipt: string };
   const pendingFolds = new Map<string, Plan>();
   let latest: (GroupPlan & { segmentsOnly: boolean }) | undefined;
   const retention = registerRetention(pi, (plan, targets, branch) => {
@@ -692,7 +704,7 @@ export function registerFold(
     label: "Context Status",
     description: [
       "Use view:'segments' at milestones, even in one long request. A closed step is not necessarily finished. bestSegment.offset locates a large saving; shortReads samples cheap originals to consider keeping via except.",
-      "Prefer wholeTurn for finished old requests; segment-first prevents folding that turn whole. Amounts overlap. Default adds current-request groups, old turns, protections and synopses. Each query replaces the previous plan.",
+      "Use wholeTurn only if the request and answer can leave the window. Segments preserve both but prevent folding that turn whole. Amounts overlap. Default adds groups, old turns, protections and synopses. Each query replaces the previous plan.",
       "workingSet is a soft review target, not window capacity. estimatedSavings assumes all listed and off-page work is done; never fold live evidence to reach it.",
     ].join("\n"),
     promptSnippet:
@@ -745,6 +757,7 @@ export function registerFold(
           tokens: s.tokens,
           active: activeNames.has(s.name),
           hasNotes: Boolean(s.body),
+          ...(Array.isArray(s.focus) && s.focus.length ? {focusLines:s.focus.length} : {}),
         }));
         const turns = foldableTurns(branch, projection, PROTECTED_TURNS, state.owned);
         const spans = foldSpans(turns);
@@ -822,14 +835,14 @@ export function registerFold(
     description: [
       "Fold finished work at turn end. Use the latest plan + targets: adjacent segments of ONE run (also shortens confirmed large write arguments), OR current-request group/result IDs (results only). Use except to leave critical results visible. Only groups/results support suspend.",
       `For older complete turns use startId/endId within one group instead. Latest ${PROTECTED_TURNS} requests cannot be folded whole. Segments never change user text. Calls stay paired; originals remain in history.`,
-      "Future you sees core, not body. Preserve active limits, verified outcome vs pending work, next check and a literal lookup clue (file, symbol, error or ID) for facts needed later. Never rely on 'details in notes' alone. Omit body for noise.",
+      "Write core for a successor who may never look back. Distinguish adopted decisions from drafts, including why alternatives failed, what was verified, open risks and next action. For omitted details leave an exact search phrase and when to check it. Prefer a narrower fold if unsure.",
       "Batch for net savings. Do not restate the fold in prose. Queued is not committed: look for the inline synopsis next turn.",
     ].join("\n"),
     promptSnippet:
       "Fold completed execution segments, current tool results or older turns; recover originals via recall_context",
     promptGuidelines: [
       "At a phase boundary after heavy tool use, check context_status({view:'segments'}). Batch finished work with fold_context; skip marginal savings and do not poll. Keep live evidence visible (except result IDs or pin, then refresh).",
-      "In core leave decisions, active constraints, open items and when/what to recall (a literal clue). Put supporting detail in body. Do not claim uncertain writes succeeded.",
+      "Write core so work can continue without recall: binding constraints, adopted result vs drafts, reasons, verification limits and next step. Never infer approval from recency or success from an attempt. For omitted details say when to check which exact source words. Use focus to keep short original lines among drafts.",
     ],
     executionMode: "sequential",
     parameters: {
@@ -839,6 +852,16 @@ export function registerFold(
         plan: { type:"string" },
         targets: { type:"array", items:{type:"string"}, minItems:1 },
         except: { type:"array", items:{type:"string"}, description:"Selected result IDs to leave visible this fold, e.g. a shortReads rule. Not a pin." },
+        focus: {
+          type: "array", maxItems: 4, items: { anyOf: [
+            { type: "string", minLength: 1, maxLength: 160 },
+            { type: "object", additionalProperties: false, required: ["entryId","literal"], properties: {
+              entryId: {type:"string"}, literal: {type:"string", minLength:1, maxLength:160},
+              block: {type:"integer", minimum:0}, occurrence: {type:"integer", minimum:1},
+            } },
+          ] },
+          description: "Keep short original lines from selected visible text, not call arguments. Exact case-sensitive literals; disambiguate with {entryId,literal,block?,occurrence?} (block from 0, matching line from 1). Omit to sample labelled lines on large folds; [] for noise. Samples may be drafts.",
+        },
         lesson: {type:"string",maxLength:600,description:"Reusable condition, correct action and counterexample. Do not infer cause from a retry."},
         suspend: {type:"string",minLength:1,description:"Task ID. Hand off only selected results pinned exclusively to this task. Put goals, constraints, unresolved actions and next checks in core/body."},
         startId: {
@@ -859,13 +882,13 @@ export function registerFold(
           type: "string",
           maxLength: MAX_FOLD_CORE,
           description:
-            "Inline, typically 1–3 sentences: what changed, what still binds, what remains, when to look up which literal or source ID.",
+            "Self-contained handoff. Keep essential facts and reasons here, not just pointers. Use as much detail as needed within the limit; noise needs only a short note.",
         },
         body: {
           type: "string",
           maxLength: MAX_FOLD_BODY,
           description:
-            "Optional off-context notes (exact commands, evidence IDs, rejected alternatives and reasons). Not a substitute for active constraints in core.",
+            "Optional off-context reference material. Do not put the only copy of a decision, constraint, rationale or open issue here.",
         },
       },
     } as never,
@@ -925,6 +948,7 @@ export function registerFold(
         }
         const files = collectFoldFiles(branch, range.entryIds);
         const lesson = lessonFor(branch, range.entryIds, rawLesson);
+        const focus = selectFocus(branch, projection, range.resultIds ?? range.entryIds, p.focus, range.tokens);
         const handoff = suspend ? `[Suspended ${suspend}; review later corrections and current files before resuming]\n` : "";
         const disclosure = foldDisclosure(
           name,
@@ -935,17 +959,18 @@ export function registerFold(
           files.modifiedFiles,
           files.unverifiedFiles,
           range.entryIds[0],
+          !!focus,
         );
         const opId = randomUUID();
         const skipped = range.skipped ?? [];
-        const content = toolText(
+        const receipt =
           `Queued fold synopsis/${name} (${range.entryIds.length} entries, ~${range.tokens} tokens). opId=${opId}. Subject to final validation and net savings.` +
-          (skipped.length ? ` Not selected: ${boundedList(skipped)}.` : ""),
-        );
+          (skipped.length ? ` Not selected: ${boundedList(skipped)}.` : "");
+        const content = toolText(focus ? `${receipt}\n${focus.text}` : receipt);
         const call = {
           type: "toolCall", id: toolCallId, name: "fold_context",
           arguments: {
-            ...p, core: `[inline in synopsis/${name}]`,
+            ...p, focus: undefined, core: `[inline in synopsis/${name}]`,
             ...(p.lesson ? {lesson:"[inline in synopsis]"} : {}),
             ...(body ? { body: `[saved to synopsis/${name}]` } : {}),
           },
@@ -968,6 +993,7 @@ export function registerFold(
         }
         const plan: Plan = {
           opId, groups, lesson, suspend, ancestor: branch.at(-1)?.id,
+          receipt, focus, literals: Array.isArray(p.focus) ? structuredClone(p.focus) : undefined,
           segments: range.steps?.length ? [...p.targets as string[]] : undefined,
           except: range.steps?.length ? skipped : undefined,
           toolCallId,
@@ -982,7 +1008,7 @@ export function registerFold(
         };
         pendingFolds.set(toolCallId, plan);
         return {
-          content,
+          content: toolText(receipt),
           details: {
             opId,
             synopsis: {
@@ -1032,7 +1058,7 @@ export function registerFold(
       if (best && best.estimatedSavings >= 512 && best.estimatedSavings > biggestSpan) {
         await pi.sendUserMessage([
           "[CONTEXT FOLD REQUEST]",
-          `Call context_status({view:'segments',offset:${best.offset},limit:8}). Prefer wholeTurn for finished older requests; otherwise use plan and adjacent segment IDs from one run per fold. Keep live evidence via except. In core retain constraints, pending work and a lookup clue. Reply briefly.`,
+          `Call context_status({view:'segments',offset:${best.offset},limit:8}). Fold adjacent finished segments of one run. Keep live evidence via except. In core leave enough facts and reasons to continue without recall, plus literal clues for omissions. Reply briefly.`,
           ...(focus ? [`User focus: ${focus}`] : []),
         ].join("\n"), { expandPromptTemplates: false });
         return;
@@ -1069,7 +1095,7 @@ export function registerFold(
       const prompt = [
         "[CONTEXT FOLD REQUEST]",
         "1. Use the foldable candidates below directly (use `excerpt` + `replyExcerpt` to align turn boundaries; avoid reusing any name in `existingSynopses`). If `truncated` is true and you need later turns, call `context_status` with the provided `nextOffset`.",
-        "2. Merge completed work within one contiguous `group` per `fold_context` call (at most 2 calls). Skip tiny savings. In `core` keep outcomes, active limits, open items and when to recall which file, literal or source ID. Use `body` for optional supporting notes. Reply briefly.",
+        "2. Fold only completed work in one contiguous `group` per call (at most 2 calls). Use segments instead if requests or answers must stay visible. In `core` preserve decisions vs drafts, reasons, active limits, verified scope and pending checks so work can continue without recall. Give exact search phrases for omissions. Reply briefly.",
         ...(best && best.estimatedSavings >= 512
           ? [`Other work: ~${best.estimatedSavings} tokens in an execution segment. To inspect it call context_status({view:'segments',offset:${best.offset},limit:8}).`]
           : []),
@@ -1193,6 +1219,7 @@ export function registerFold(
         range: FoldRange;
         files: Files;
         disclosure: string;
+        receiptEdit?: {id: string; content: ReturnType<typeof toolText>};
         afterTokens: number;
       }[] = [];
 
@@ -1214,6 +1241,10 @@ export function registerFold(
         try {
           range = plan.groups ? selectResults(plan.groups,branch,projection,plan.segments ?? plan.targetIds,plan.except,plan.suspend,fresh)
             : selectFoldRange(branch, projection, plan.startId, plan.endId);
+          if (plan.focus) {
+            const checked = selectFocus(branch, projection, range.resultIds ?? range.entryIds, plan.literals, range.tokens);
+            if (fingerprint(checked ?? null) !== fingerprint(plan.focus)) continue;
+          }
         } catch {
           continue;
         }
@@ -1242,11 +1273,26 @@ export function registerFold(
           files.modifiedFiles,
           files.unverifiedFiles,
           range.entryIds[0],
+          !!plan.focus,
         );
         const replacedFirst = replacementMessages(projection,range.resultIds ?? plan.targetIds,disclosure,plan.name,!!plan.groups);
         const results = resultByCallId.get(plan.toolCallId);
         if (!results) continue;
-        const afterTokens = projectedTokens(replacedFirst) + projectedTokens(results);
+        // Excerpts belong in a tool result, not the user-role disclosure.
+        // Only publish them with the validated fold; rejected/aborted queues
+        // must never leave stale quotations in the active projection.
+        let receiptEdit: {id: string; content: ReturnType<typeof toolText>} | undefined;
+        if (plan.focus) {
+          const ids = event.toolResultEntryIds.filter(id => visible.get(id) === results);
+          const id = ids[0], m = results[0];
+          if (ids.length !== 1 || results.length !== 1 || !isRecord(m) || m.toolName !== "fold_context" ||
+              m.isError !== false || !isRecord(m.details) || m.details.opId !== plan.opId ||
+              messageText(m) !== plan.receipt || existingEditTargets.has(id) || protectedIds.has(id) ||
+              changes.extended.has(id)) continue;
+          receiptEdit = {id, content:toolText(`${plan.receipt}\n${plan.focus.text}`)};
+        }
+        const afterTokens = projectedTokens(replacedFirst) + projectedTokens(receiptEdit
+          ? [{ ...results[0] as object, content:receiptEdit.content }] : results);
         if (range.tokens <= afterTokens) continue;
 
         for (const id of plan.targetIds) usedTargets.add(id);
@@ -1259,6 +1305,7 @@ export function registerFold(
           range,
           files,
           disclosure,
+          receiptEdit,
           afterTokens,
         });
       }
@@ -1314,12 +1361,16 @@ export function registerFold(
 
       const committedNames: string[] = [];
       const batchStart = drafts.length;
-      for (const { plan, range, files, disclosure } of staged) {
+      for (const { plan, range, files, disclosure, receiptEdit } of staged) {
         const record: FoldRecord = {
           version: 1,
           opId: plan.opId,
           name: plan.name,
           core: plan.core,
+          ...(plan.focus && receiptEdit && {
+            focus: plan.focus.refs,
+            focusReceipt: {id:receiptEdit.id, fingerprint:fingerprint(receiptEdit.content)},
+          }),
           lesson: plan.lesson,
           ...(plan.suspend ? {
             suspend:plan.suspend,
@@ -1360,6 +1411,7 @@ export function registerFold(
               replacement: null,
             });
           }
+          if (receiptEdit) planDrafts.push(...editDrafts([receiptEdit]));
           // Keep the task manifest in the handoff. Release only after its edits.
           if (plan.suspend) planDrafts.push({
             type: "custom",

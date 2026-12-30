@@ -102,6 +102,8 @@ export interface FoldSpan {
 }
 
 export interface FoldRecord {
+  focus?: import("./focus.ts").FocusRef[];
+  focusReceipt?: { id: string; fingerprint: string };
   suspend?: string;
   retained?: string[];
   lesson?: string;

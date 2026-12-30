@@ -53,7 +53,7 @@ function recoveryHint(id: string, call: Payload, result: Payload) {
           result.content.filter(b => isRecord(b) && b.type === "image").length === details.sources.length)
         return `recall_context(${JSON.stringify({ sources: [id], view: "image" })})`;
     }
-    if (args.view === "index") {
+    if (args.view === "index" || args.view === "focus") {
       const { name, view, query, cursor, limit } = args;
       return `recall_context(${JSON.stringify({ name, view, query, cursor, limit })})`;
     }

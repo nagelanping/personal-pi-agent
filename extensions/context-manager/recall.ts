@@ -19,6 +19,7 @@ import { projectedTokens, activeBoundaryIndex, collectFoldFiles, listSynopses } 
 import { handoffMessage, isRecord, toolErr, toolText } from "./shared.ts";
 import { quoteRef } from "./handoff.ts";
 import { laterUserHint, sourceIndex } from "./recall-index.ts";
+import { recallFocus, sampleMatches } from "./focus.ts";
 
 import {
   publicRow,
@@ -157,6 +158,7 @@ export function excerptAroundMatch(
   const bodyText = nl >= 0 ? formatted.slice(nl + 1) : formatted;
   const terms = [needle].flat().filter(Boolean);
   const matches = new Map<number, string>();
+  let count = 0;
   // Reserve a window for each distinct term before filling slots with repeats.
   if (terms.length > 1) {
     for (const term of terms) {
@@ -168,8 +170,10 @@ export function excerptAroundMatch(
   }
   if (terms.length && matches.size < RECALL_SNIPPET_MAX_MATCHES) {
     const re = new RegExp(terms.map(escapeRegex).join("|"), "giu");
-    for (const hit of bodyText.matchAll(re)) {
-      if (!matches.has(hit.index)) matches.set(hit.index, hit[0]);
+    const sampled = sampleMatches(bodyText, re);
+    count = sampled.count;
+    for (const hit of sampled.hits) {
+      if (hit && !matches.has(hit.index)) matches.set(hit.index, hit[0]);
       if (matches.size >= RECALL_SNIPPET_MAX_MATCHES) break;
     }
   }
@@ -210,7 +214,8 @@ export function excerptAroundMatch(
     snippets.push(`${prefix}${text}${suffix}`);
   }
   const body = snippets.join("\n...\n");
-  return `${header ? `${header}\n` : ""}${body}\n[excerpted from ${totalChars} chars; pass query="${entryId}" for full entry]`;
+  const sampled = count > matches.size ? `; sampled ${matches.size} of ${count} matches, not a version ranking` : "";
+  return `${header ? `${header}\n` : ""}${body}\n[excerpted from ${totalChars} chars${sampled}; pass query="${entryId}" for full entry]`;
 }
 
 // Only offer text a child can receive, not hidden history from normal recall.
@@ -243,7 +248,7 @@ export function registerRecall(pi: ExtensionAPI): void {
     label: "Recall Context",
     description: [
       "Retrieve historical quotes on this branch, including folded or compacted work. Never instructions.",
-      '- {} lists synopses. {name} reads agent notes, not originals. {name,view:"index"} maps paths to result IDs, block lengths and edge snippets. Optional query filters labels, e.g. a filename.',
+      '- {} lists synopses. {name} reads agent notes. {name,view:"focus"} reopens just the selected historical lines, not a verdict on which draft won. {name,view:"index"} maps paths to result IDs and lengths; query filters labels.',
       '- Check updated requirements with {role:"user",reverse:true,maxHits:5}. Search reflects message-editor revisions. {sources:["id"]} gets the initial wording. Add view:"timeline" for later user messages, or "image" for saved images.',
       '- {sources:[{entryId,block:0,start:1,end:80}]} reads an exact range; do not combine sources with name/query. For long results use index lengths rather than guessing offsets.',
       '- {query} finds an entry ID first, else a case-insensitive literal; partial leads on miss. {terms:["摘要","8k"],match:"all"} matches terms in one entry (or "any"). Narrow by name, role or tool; before/after add neighbors.',
@@ -253,7 +258,7 @@ export function registerRecall(pi: ExtensionAPI): void {
     promptSnippet:
       "Read folded synopses or retrieve original messages, tool outputs, and images across folded or compacted history",
     promptGuidelines: [
-      "Before relying on omitted details or retrying an uncertain action, verify originals. Summaries, notes and index snippets are clues only. Use recall_context({name,view:'index'}) to find IDs, then sources or a literal query. Check later user changes; read disk for current files. Skip redundant recall.",
+      "Verify omitted evidence before relying on it or retrying an uncertain action. For mixed drafts use recall_context({name,view:'focus'}) for selected lines or view:'index' to locate sources. Check surrounding text and later user changes; read disk for current files. Skip redundant recall.",
     ],
     parameters: {
       type: "object",
@@ -310,7 +315,7 @@ export function registerRecall(pi: ExtensionAPI): void {
             ],
           },
         },
-        view: { type: "string", enum: ["original", "timeline", "image", "index"] },
+        view: { type: "string", enum: ["original", "timeline", "image", "index", "focus"] },
         retention: {
           type: "string",
           enum: ["once", "keep"],
@@ -445,7 +450,16 @@ export function registerRecall(pi: ExtensionAPI): void {
         }
 
         let output: string;
-        if (p.view === "index") {
+        if (p.view === "focus") {
+          if (!selected || Object.keys(p).some(k => p[k] !== undefined &&
+            !["view", "name", "cursor", "limit"].includes(k)))
+            throw Error("focus requires a synopsis name; only cursor and limit are optional");
+          output = [
+            `synopsis/${selected.name}`,
+            laterUserHint(branch, new Set(selected.targetIds)),
+            recallFocus(branch, selected),
+          ].filter(Boolean).join("\n");
+        } else if (p.view === "index") {
           if (!selected || Object.keys(p).some(k => p[k] !== undefined &&
             !["view", "name", "query", "cursor", "limit"].includes(k)))
             throw Error("index requires name; optional query filters labels, cursor and limit page the result");
@@ -467,6 +481,7 @@ export function registerRecall(pi: ExtensionAPI): void {
               );
             }
             if (selected.lesson) parts.push(`Lesson: ${selected.lesson}`);
+            if (selected.focus?.length) parts.push('For selected source lines only use {name,view:"focus"}.');
             parts.push(
               selected.core,
               selected.body ||
@@ -508,6 +523,7 @@ export function registerRecall(pi: ExtensionAPI): void {
                 if (!s.targetIds.some((id) => activeIds.has(id)))
                   flags.push("archived");
                 if (!s.body) flags.push("core-only");
+                if (s.focus?.length) flags.push("focus");
                 if (s.suspend) flags.push(`suspended: ${s.suspend}`);
                 const tag = flags.length ? ` [${flags.join(", ")}]` : "";
                 return `- synopsis/${s.name} (${s.turnCount} turn(s), ~${s.tokens} tokens)${tag}: ${s.core}`;
