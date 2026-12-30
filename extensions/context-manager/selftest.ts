@@ -971,10 +971,16 @@ export function runSelftest(): void {
       "foldSpans merges turns within contiguous groups",
     );
     assert(
-      foldDisclosure("noise", "Skipped noisy build.", 4, 500, false).includes(
+      foldDisclosure("noise", "Skipped noisy build.", 2, 500, false).includes(
         'recall_context({"name":"noise","query":""})',
       ),
-      "foldDisclosure adjusts recall hint when body is omitted",
+      "foldDisclosure links small text directly",
+    );
+    assert(
+      foldDisclosure("noise", "Skipped noisy build.", 4, 5000, false).includes(
+        'recall_context({"name":"noise","view":"index"})',
+      ),
+      "foldDisclosure routes large folds to the source index even without notes",
     );
     assert(
       foldDisclosure('review "phase A"', "Checked.", 2, 300, true).includes(

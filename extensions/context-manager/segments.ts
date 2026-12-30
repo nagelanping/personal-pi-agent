@@ -18,10 +18,12 @@ export interface Segment {
     id: string; request: string; run: string; first: string; last: string;
     steps: number; results: number; resultTokens: number; argumentSavings: number; estimatedSavings: number;
     tools: string[]; from?: string; to?: string;
+    shortReads?: { id: string; path: string }[];
   };
   resultIds: string[];
+  costs: Map<string, number>;
   steps: string[];
-  edits: ArgumentEdit[];
+  edits: (ArgumentEdit & { batch: string[]; savings: number })[];
   version: string;
 }
 
@@ -48,6 +50,9 @@ export function segments(
       const s = current.summary;
       // Rough guidance for choosing a batch, not the actual commit gate.
       s.estimatedSavings = Math.max(0, s.resultTokens + s.argumentSavings - stubTokens - 250);
+      // Surface a few cheap originals amid much larger results. Length is
+      // not a relevance score; the model decides what needs to stay verbatim.
+      if (s.estimatedSavings < 512 || s.results === 1) delete s.shortReads;
       stubTokens = 0;
       current.version = digest.digest("hex");
       out.push(current);
@@ -80,7 +85,7 @@ export function segments(
         id: `s${out.length + 1}`, request, run, first: entry.id, last: entry.id,
         steps: 0, results: 0, resultTokens: 0, argumentSavings: 0, estimatedSavings: 0, tools: [],
       },
-      resultIds: [], steps: [], edits: [], version: "",
+      resultIds: [], costs: new Map(), steps: [], edits: [], version: "",
     };
     const s = current.summary;
     s.last = entry.id;
@@ -91,11 +96,15 @@ export function segments(
       const views = visible.get(id);
       digest.update(JSON.stringify([id, result, views, owned.has(id)]));
       s.results++;
-      s.resultTokens += projectedTokens(views);
+      const cost = projectedTokens(views);
+      current.costs.set(id, cost);
+      s.resultTokens += cost;
       stubTokens += projectedTokens([{...result, content: `[Folded ${id}; synopsis/phase]`}]);
       const tool = String(call.name);
       if (s.tools.length < 6 && !s.tools.includes(tool)) s.tools.push(tool);
       const target = cue(call.arguments);
+      if (tool === "read" && target && cost <= 160 && (s.shortReads?.length ?? 0) < 3)
+        (s.shortReads ??= []).push({ id, path: target });
       s.from ??= target;
       if (target) s.to = target;
       current.resultIds.push(id);
@@ -105,7 +114,7 @@ export function segments(
       const savings = projectedTokens([message]) - projectedTokens([{ ...message, content }]);
       if (savings > 0) {
         s.argumentSavings += savings;
-        current.edits.push({ id: entry.id, content });
+        current.edits.push({ id: entry.id, content, savings, batch: eligible.map(t => t.id) });
       }
     }
     if (mixed || s.steps >= MAX_STEPS || s.resultTokens + s.argumentSavings >= TARGET_TOKENS) close(mixed);
@@ -114,7 +123,7 @@ export function segments(
   return out;
 }
 
-export function selectSegments(original: Segment[], fresh: Segment[], targets: unknown[]) {
+export function selectSegments(original: Segment[], fresh: Segment[], targets: unknown[], except: unknown[]) {
   const ids = new Set(targets);
   const selected = original.filter(s => ids.has(s.summary.id));
   const first = selected[0];
@@ -128,12 +137,28 @@ export function selectSegments(original: Segment[], fresh: Segment[], targets: u
     if (next?.version !== s.version) throw Error("stale segment; refresh context_status");
     return next;
   });
-  const edits = checked.flatMap(s => s.edits);
-  const resultIds = checked.flatMap(s => s.resultIds);
+  const keep = new Set(except);
+  let tokens = 0;
+  const skipped: string[] = [];
+  const resultIds = checked.flatMap(s => s.resultIds.filter(id => {
+    if (keep.has(id)) {
+      skipped.push(id);
+      return false;
+    }
+    tokens += s.costs.get(id)!;
+    return true;
+  }));
+  if (skipped.length !== except.length || !resultIds.length)
+    throw Error("except must list distinct result IDs in these segments and leave at least one result");
+  // Replacing any part of an assistant would also rewrite its kept sibling.
+  const edits: ArgumentEdit[] = [];
+  for (const s of checked) for (const edit of s.edits) {
+    if (edit.batch.some(id => keep.has(id))) continue;
+    tokens += edit.savings;
+    edits.push({ id: edit.id, content: edit.content });
+  }
   return {
     entryIds: [...resultIds, ...edits.map(e => e.id)],
-    resultIds, edits, steps: checked.flatMap(s => s.steps), turnCount: 0, chars: 0,
-    // Unchanged assistant content is not a saving. Only charge the actual delta once.
-    tokens: checked.reduce((n, s) => n + s.summary.resultTokens + s.summary.argumentSavings, 0),
+    resultIds, edits, skipped, steps: checked.flatMap(s => s.steps), turnCount: 0, chars: 0, tokens,
   };
 }

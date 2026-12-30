@@ -14,14 +14,14 @@ const call = (id, name, args) => ({ type: 'toolCall', id, name, arguments: args 
 const result = (c, value = 'OK', extra = {}) => ({ role: 'toolResult', toolName: c.name, toolCallId: c.id,
   isError: false, content: [text(value)], ...extra });
 
-function host() {
+function host(usage = null) {
   const sm = SessionManager.inMemory(), tools = new Map(), hooks = new Map();
   const prompts = [];
   const pi = { on: (name, fn) => hooks.set(name, fn), registerTool: t => tools.set(t.name, t),
     registerCommand: (name, cmd) => hooks.set('/' + name, cmd.handler), sendUserMessage: text => prompts.push(text) };
   registerFold(pi, { onCommitted() {} });
   registerRecall(pi);
-  const ctx = { sessionManager: sm, isIdle: () => true, getContextUsage: () => null, ui: { notify() {} } };
+  const ctx = { sessionManager: sm, isIdle: () => true, getContextUsage: () => usage, ui: { notify() {} } };
   const project = () => sm.buildSessionProjection();
   const tokens = () => projectedTokens(project().messages);
   const view = id => project().entries.find(e => e.sourceEntry.id === id)?.messages[0];
@@ -98,6 +98,112 @@ test('a segment warns about losing a larger complete turn before selection', asy
   const s = await h.status();
   assert.deepEqual(s.segments[0].wholeTurn,{startId,endId,tokens:s.totalFoldableTokens});
   assert.equal(s.bestSegment, undefined);
+  assert.equal(s.workingSet.over, null);
+  assert.equal(s.workingSet.estimatedSavings, s.totalFoldableTokens - 250);
+});
+
+test('retain a rule among completed logs; the excepted source stays visible and out of the journal', async t => {
+  const h = host({tokens:106000,contextWindow:600000});
+  const rule = call('rule','read',{path:'ops/west.rules'});
+  h.sm.appendMessage(h.assistant([rule]));
+  const keep = h.sm.appendMessage(result(rule, '水位大于 47 时停止，禁止自动补发，需双人复核。'));
+  const logs = Array.from({length:21}, (_,i)=>h.work('read',5000,`trace/${i}.txt`));
+  const initial = h.tokens();
+  const s = await h.status();
+  assert.deepEqual(s.workingSet,{target:96000,over:10000,estimatedSavings:s.segments[0].estimatedSavings});
+  assert.deepEqual(s.segments[0].shortReads,[{id:keep,path:rule.arguments.path}]);
+  const params = {plan:s.plan,targets:['s1'],name:'checks',core:'只读。检查 ops/west.rules，复核人未定。'};
+  for (const except of [[keep, keep], [logs[0].aid], ['s1'], [keep,...logs.map(l=>l.rid)]])
+    assert.match((await h.invoke('fold_context',{...params,except})).content[0].text,/except/);
+  const {out} = await h.run('fold_context',{...params,except:[keep]});
+  assert.ok(out.content[0].text.includes(keep));
+  assert.deepEqual(h.view(keep),h.sm.getEntry(keep).message);
+  assert.match(h.view(logs[0].rid).content[0].text,/ops\/west\.rules.*\n.*"view":"index"/);
+  const branch = h.sm.getBranch(), [fold] = listSynopses(branch);
+  assert.deepEqual(fold.targetIds, logs.map(l=>l.rid));
+  assert.ok(!fold.files.readFiles.includes(rule.arguments.path));
+  assert.equal(operationState(branch,h.project()).recent[0].status,'applied');
+  assert.ok(h.tokens() < initial / 8);
+  t.diagnostic(`21 logs and 1 retained rule: ${initial} -> ${h.tokens()} tokens`);
+  assert.equal((await h.status()).segments[0].results,1); // except never pins
+});
+
+test('a kept parallel read prevents shortening any sibling arguments or claiming their savings', async () => {
+  const h = host();
+  const w = call('w','write',{path:'dest',content:large.repeat(3)}), r = call('r','read',{path:'keep'});
+  const aid = h.sm.appendMessage(h.assistant([w,r]));
+  const kept = h.sm.appendMessage(result(r,'keep'));
+  const receipt = h.sm.appendMessage(result(w,'Successfully wrote 12000 bytes to dest'));
+  const log = h.work('read',9000);
+  const s = await h.status();
+  const params = {plan:s.plan,targets:['s1'],except:[kept],name:'mixed',core:'Wrote dest.'};
+  assert.ok(s.segments[0].argumentSavings>2500);
+  assert.match((await h.invoke('fold_context',{...params,except:[kept,log.rid]})).content[0].text,/not reduce/);
+  await h.run('fold_context',params);
+  assert.deepEqual(h.view(kept),h.sm.getEntry(kept).message);
+  assert.deepEqual(h.view(aid),h.sm.getEntry(aid).message);
+  assert.match(h.view(receipt).content[0].text,/synopsis\/mixed/);
+});
+
+test('a spent segments page retires across folds, but a page with usable result handles survives', async () => {
+  for (const view of ['segments','all']) {
+    const h = host();
+    const keep = h.work('read', 100).rid;
+    h.work('read');
+    h.sm.appendCustomMessageEntry('subagent-update','phase complete',false);
+    h.work('read');
+    const page = await h.run('context_status',{view});
+    const {plan, segments} = JSON.parse(page.out.content[0].text);
+    assert.equal(segments.length,2);
+    await h.run('fold_context',{plan,targets:['s1'],except:[keep],name:'first',core:'Retain the rule.'});
+    assert.equal(h.view(page.rid).content[0].text,page.out.content[0].text);
+    await h.run('fold_context',{plan,targets:['s2'],name:'second',core:'Complete.'});
+    assert.equal(listSynopses(h.sm.getBranch()).length,2);
+    assert.equal(h.view(page.rid).content[0].text.includes('obsolete'),view === 'segments');
+    assert.deepEqual(h.view(keep),h.sm.getEntry(keep).message);
+  }
+});
+
+test('a result-only fold can be located by filename and verified by Unicode range after compaction', async t => {
+  const h = host(), path = 'C:\\数据\\lane-v2.toml';
+  const value = 'key_rp = "brown-moon-083"\r\nGateId = "QV-8724"';
+  const body = '# 🌙\r\n'.repeat(3600) + value;
+  const c = call('file','read',{path});
+  h.work('read',8000);
+  h.sm.appendMessage(h.assistant([c]));
+  const rid = h.sm.appendMessage(result(c,body));
+  h.work('read',8000);
+  const s = await h.status();
+  await h.fold(s,'crossing');
+  const next = h.sm.appendMessage({role:'user',content:'New limit: 23. No retries.'});
+  h.sm.appendCompaction('Historical work omitted.',next,20000);
+  const recall = async args => (await h.invoke('recall_context', args)).content[0].text;
+  const first = await recall({name:'crossing',query:''});
+  assert.ok(!first.includes('QV-8724'));
+  const index = await recall({name:'crossing',view:'index',query:'LANE-V2'});
+  assert.ok(index.includes(`${rid} toolResult read ${JSON.stringify(path)}`));
+  assert.doesNotMatch(index,/ call=|src\/a/); // no ownership of the assistant
+  const [_,entryId,block,length] = index.match(/\n(\w+) toolResult read .*? (\d+):(\d+) /);
+  assert.equal(Number(length),Array.from(body).length);
+  const exact = await recall({sources:[{entryId,block:Number(block),start:Number(length)-63,end:Number(length)}]});
+  assert.ok(exact.endsWith(value));
+  assert.ok(index.length + exact.length < first.length / 2);
+  t.diagnostic(`Source index + verified tail: ${index.length + exact.length} chars; unfiltered first page: ${first.length}`);
+});
+
+test('the index names the original write block, not just the receipt, for a parallel archived call', async () => {
+  const h = host(), path = '\\\\share\\中文\\a.ts';
+  const read = call('r','read',{path:'unrelated.txt'});
+  const write = call('w','write',{path,content:large});
+  const aid = h.sm.appendMessage(h.assistant([text('keep'),read,write]));
+  const rid = h.sm.appendMessage(result(write,`Successfully wrote 4000 bytes to ${path}`));
+  h.sm.appendMessage(result(read,large));
+  await h.fold(await h.status(),'wrote');
+  const index = await h.invoke('recall_context',{name:'wrote',view:'index',query:'a.ts'});
+  assert.ok(index.content[0].text.includes(`${rid} toolResult write ${JSON.stringify(path)} call=${aid}:2`));
+  assert.doesNotMatch(index.content[0].text,/unrelated|x{50}/);
+  const original = await h.invoke('recall_context',{sources:[{entryId:aid,block:2}],limit:8000});
+  assert.ok(original.content[0].text.includes(large));
 });
 
 test('group management checks plan scope both at execution and at commit', async () => {

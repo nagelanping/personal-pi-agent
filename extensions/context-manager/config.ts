@@ -16,6 +16,9 @@ export const NATIVE_SUMMARY_MODEL =
  *  留空沿用当前档位。 */
 export const NATIVE_SUMMARY_EFFORT = "high";
 
+/** 已知窗口的工作集软目标上限（正整数 token）；提醒间距取此值与窗口 20% 中较小者。 */
+export const WORKING_SET_TOKENS = 96_000;
+
 // ───────────────────────── Compaction & Cache Constants ─────────────────────────
 export const MARK = "context-manager:prefix-mismatch";
 /** Below 16k, prefer the shorter native input over a likely truncated full-context summary. */

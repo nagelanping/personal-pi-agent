@@ -345,6 +345,48 @@ test("filtered parallel arguments do not claim original source coordinates", asy
   assert.match((await run({ sources: ["a"] })).content[0].text, /hidden/);
 });
 
+test("index pages are clues, never evidence copies; check later instructions from the last source", async () => {
+  const data = {
+    version: 1, opId: "op", name: "history", core: "Old limit 31", body: "",
+    targetIds: ["u","a","r","hidden","nested","meta"], turnCount: 1, tokens: 5000,
+  };
+  const run = host(
+    user("u","old request ".repeat(500)),
+    { id:"a", type:"message", message:{role:"assistant",stopReason:"toolUse",content:[
+      {type:"thinking",thinking:"private thoughts"},
+      {type:"toolCall",name:"read",id:"file",arguments:{path:"a.ts"}},
+      {type:"toolCall",name:"parallel",id:"batch",arguments:{tool_uses:[
+        {recipient_name:"functions.recall_context",parameters:{query:"secret"}},
+        {recipient_name:"functions.read",parameters:{path:"b"}},
+      ]}},
+    ]}},
+    { id:"r", type:"message", message:{role:"toolResult",toolCallId:"file",toolName:"read",
+      content:[image,text("first 🌙\r\nlast")],details:{truncated:true,other:"private metadata"}} },
+    { ...user("hidden",""),message:{role:"user",excludeFromContext:true,content:"private request"} },
+    { id:"nested",type:"message",message:{role:"toolResult",toolCallId:"batch",toolName:"parallel",
+      nestedCalls:{calls:[{name:"recall_context"}]},content:[text("secret copy")]} },
+    { id:"meta",type:"message",message:{role:"toolResult",toolName:"manage_context",content:[text("management")]} },
+    user("later","New limit 23. No retries."),
+    { id:"s",type:"custom",customType:"context-manager.fold",data },
+    user("unrelated","outside the fold"),
+  );
+  const args = {name:"history",view:"index"};
+  const index = await run(args), out = index.content[0].text;
+  assert.equal(index.details,undefined);
+  assert.match(out,/a assistant .+1:\d+ \| 2:filtered/);
+  assert.match(out,/r toolResult read "a.ts" call=a:1 0:image truncated \| 1:13 truncated/);
+  assert.doesNotMatch(out,/private|secret|management|outside the fold/);
+  for (const p of [args,{name:"history"}]) {
+    const hint = (await run(p)).content[0].text.match(/2 later user message\(s\); check (\{[^}]+\})/);
+    const users = await run(JSON.parse(hint[1]));
+    assert.match(users.content[0].text,/New limit 23.*No retries/);
+    assert.doesNotMatch(users.content[0].text,/old request/);
+  }
+  assert.match((await run({...args,query:"first 🌙"})).content[0].text,/No matching public labels/);
+  for (const extra of [{name:undefined},{role:"user"},{sources:["u"]},{retention:"keep"},{terms:["a"]}])
+    assert.equal((await run({...args,...extra})).isError,true);
+});
+
 test("dropped synopsis pages can be reopened with the suggested arguments", async () => {
   const data = {
     version: 1, opId: "op", name: "draft", core: "goal", body: "notes",
@@ -353,7 +395,8 @@ test("dropped synopsis pages can be reopened with the suggested arguments", asyn
   const entries = [user("a", "request"),
     { id: "s", type: "custom", customType: "context-manager.fold", data }];
   const run = host(...entries);
-  for (const args of [{}, { name: "draft", cursor: 2, limit: 25 }]) {
+  for (const args of [{}, { name: "draft", cursor: 2, limit: 25 },
+    { name: "draft", view: "index", query: "user", cursor: 2, limit: 25 }]) {
     const page = await run(args);
     const call = { type: "toolCall", id: "c", name: "recall_context", arguments: args };
     const branch = [...entries,

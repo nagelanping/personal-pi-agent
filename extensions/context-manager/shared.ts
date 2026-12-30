@@ -4,6 +4,17 @@ import type { EffortLevel } from "./config.ts";
 
 export type { EffortLevel };
 
+/** Older Pi hosts and isolated test runners may not expose the tool registry. */
+export function activeTools(pi: Pi.ExtensionAPI) {
+  try {
+    const names = pi.getActiveTools?.();
+    if (Array.isArray(names)) return new Set(names);
+  } catch {
+    // No bound runtime yet. Unknown is distinct from an explicitly empty set.
+    return undefined;
+  }
+}
+
 export type M = NonNullable<ExtensionContext["model"]>;
 /** `compact()`'s streamFn slot, taken from the real signature instead of hand-written types. */
 export type CompactStreamFn = NonNullable<Parameters<typeof Pi.compact>[7]>;

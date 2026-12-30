@@ -114,6 +114,21 @@ export function inspectGroups(branch: SessionEntry[], projection: SessionProject
 }
 export type GroupPlan = ReturnType<typeof inspectGroups>;
 
+/** Only discard a status after the last usable handle is spent. A partial
+ * segment fold invalidates its version, but an excluded result may still be
+ * addressable on a page that also advertised result groups. */
+export function planSpent(plan: GroupPlan, segmentsOnly: boolean, folded: ReadonlySet<string>, fresh?: GroupPlan) {
+  const versions = fresh && new Set(fresh.segments.map(s => s.version));
+  if (plan.segments.some(s => (!versions || versions.has(s.version)) &&
+      !s.resultIds.some(id => folded.has(id)))) return false;
+  if (!segmentsOnly) {
+    for (const [id, version] of plan.versions) {
+      if (!folded.has(id) && (!fresh || fresh.versions.get(id) === version)) return false;
+    }
+  }
+  return plan.segments.length > 0 || (!segmentsOnly && plan.versions.size > 0);
+}
+
 export function validatePlan(plan: GroupPlan, branch: readonly SessionEntry[], version = requestVersion(branch)) {
   if (!branch.some(e => e.id === plan.ancestor) || version !== plan.request)
     throw Error('stale branch, request or compaction');
@@ -124,8 +139,8 @@ export function selectResults(plan:GroupPlan, branch:SessionEntry[], projection:
   if (!Array.isArray(targets) || !targets.length || !Array.isArray(except)) throw Error('invalid targets or except');
   validatePlan(plan, branch, now.request);
   if (targets.some(id => typeof id === 'string' && /^s\d+$/.test(id))) {
-    if (suspend || except.length) throw Error('segments do not accept suspend or except; select result groups instead');
-    return { ...selectSegments(plan.segments, now.segments, targets), skipped: [] as string[] };
+    if (suspend) throw Error('segments do not accept suspend; select result groups instead');
+    return selectSegments(plan.segments, now.segments, targets, except);
   }
   const ids = new Set<string>();
   for (const target of targets) {

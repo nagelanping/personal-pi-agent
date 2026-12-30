@@ -294,7 +294,7 @@ function reminder(
     gaps.length &&
       `证据缺口，待取回：${gaps.join(", ")}。原文未核验，不能视为满足 pin；暂停依赖操作，先用 ${gapCall} 核对。`,
     missingSynopses.length &&
-      `历史折叠提要（当前摘要未列出）：${missingSynopses.map((n) => `synopsis/${n}`).join(", ")}。查笔记用 recall_context({"name":"..."})，核对原文用 recall_context({"name":"...","query":""})，勿凭摘要猜测。`,
+      `历史折叠提要（当前摘要未列出）：${missingSynopses.map((n) => `synopsis/${n}`).join(", ")}。用 recall_context({"name":"..."}) 查笔记，加 "view":"index" 定位来源，再用 sources 核对原文。留意后续用户更正。`,
     lessons.length && `历史经验（环境变化时复核）：${lessons.join("\n")}`,
   ]
     .filter(Boolean)
