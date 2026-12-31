@@ -15,14 +15,19 @@ const call = (id, name, args) => ({ type: 'toolCall', id, name, arguments: args 
 const result = (c, value = 'OK', extra = {}) => ({ role: 'toolResult', toolName: c.name, toolCallId: c.id,
   isError: false, content: [text(value)], ...extra });
 
-function host(usage = null) {
+function host(usage = null, active) {
   const sm = SessionManager.inMemory(), tools = new Map(), hooks = new Map();
-  const prompts = [];
+  const prompts = [], notices = [];
   const pi = { on: (name, fn) => hooks.set(name, fn), registerTool: t => tools.set(t.name, t),
-    registerCommand: (name, cmd) => hooks.set('/' + name, cmd.handler), sendUserMessage: text => prompts.push(text) };
+    getActiveTools: () => active,
+    registerCommand: (name, cmd) => hooks.set('/' + name, cmd.handler),
+    sendUserMessage(text, options) {
+      assert.equal(options.expandPromptTemplates, false);
+      prompts.push(text);
+    } };
   registerFold(pi, { onCommitted() {} });
   registerRecall(pi);
-  const ctx = { sessionManager: sm, isIdle: () => true, getContextUsage: () => usage, ui: { notify() {} } };
+  const ctx = { sessionManager: sm, isIdle: () => true, getContextUsage: () => usage, ui: { notify: message => notices.push(message) } };
   const project = () => sm.buildSessionProjection();
   const tokens = () => projectedTokens(project().messages);
   const view = id => project().entries.find(e => e.sourceEntry.id === id)?.messages[0];
@@ -62,7 +67,7 @@ function host(usage = null) {
   }
   const status = async (args = {view:'segments'}) => JSON.parse((await run('context_status', args)).out.content[0].text);
   const fold = (s, name, beforeCommit) => run('fold_context', {plan:s.plan, targets:s.segments.map(x => x.id), name, core:'Checked sources.'}, beforeCommit);
-  return {sm, invoke, project, view, user, assistant, work, document, run, status, fold, tokens, prompts,
+  return {sm, invoke, project, view, user, assistant, work, document, run, status, fold, tokens, prompts, notices,
     command: focus => hooks.get('/fold')(focus, ctx)};
 }
 
@@ -75,7 +80,7 @@ test('/fold requests a fresh plan for a single large request, not a stale handle
   assert.equal(h.prompts.length, 0);
   h.work('write');
   await h.command('资料');
-  assert.match(h.prompts[0], /context_status.*segments.*\nUser focus: 资料/);
+  assert.match(h.prompts[0], /context_status.*recommended[\s\S]*\nUser focus: 资料$/);
 });
 
 test('/fold finds a large late segment beyond tiny closed turns and the first page', async () => {
@@ -93,7 +98,183 @@ test('/fold finds a large late segment beyond tiny closed turns and the first pa
   assert.ok(s.totalCandidates > 0 && s.segments.every(row => row.estimatedSavings === 0));
   assert.equal(s.bestSegment.offset, 21);
   await h.command('');
-  assert.match(h.prompts[0], /context_status.*segments.*offset:21/);
+  assert.match(h.prompts[0], /context_status.*recommended/);
+  assert.doesNotMatch(h.prompts[0], /offset|existingSynopses|startId|s22/);
+  h.sm.appendMessage({role:'user', content:h.prompts[0]});
+  const fresh = await h.status({view:'recommended'});
+  assert.notEqual(fresh.plan, s.plan);
+  assert.equal(fresh.recommendations[0].id, 's22');
+  assert.equal(fresh.totalGroups, 0);
+  assert.ok((await h.invoke('fold_context',{plan:s.plan,targets:['s22'],name:'stale',core:'old'})).isError);
+  await h.run('fold_context',{plan:fresh.plan,targets:['s22'],name:'fresh',core:'verified'});
+  assert.equal(listSynopses(h.sm.getBranch()).length,1);
+});
+
+test('recommended ranks independent runs across pages without renumbering handles or duplicating a whole turn', async () => {
+  const h = host({tokens:547486,contextWindow:1000000});
+  const startId = h.sm.getLeafId();
+  h.work('read',20000);
+  const endId = h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('private old reply')]});
+  for (let i=0; i<3; i++) h.user();
+  const paths = ['C:\\工作\\规则.txt','\\\\服务器\\资料\\核验.txt','/home/用户/验收.txt'];
+  for (let i=0; i<70; i++) {
+    h.work('read',4100+i*100,paths[i%3]);
+    h.sm.appendCustomMessageEntry('subagent-update','not a new request',false);
+  }
+  const expected = inspectGroups(h.sm.getBranch(),h.project()).segments.map(s=>s.summary);
+  const independent = expected.slice(1).reverse();
+  await h.command('保留未决事项\r\n只整理核验结果');
+  assert.ok(h.prompts[0].length < 300);
+  assert.doesNotMatch(h.prompts[0],/private old reply|startId|existingSynopses|547486|Foldable status/);
+  assert.ok(h.prompts[0].endsWith('保留未决事项\r\n只整理核验结果'));
+  const s = await h.status({view:'recommended',limit:50});
+  assert.equal(s.totalSegments,71);
+  assert.equal(s.independentSegments,70);
+  assert.equal(s.totalRecommendations,71);
+  assert.equal(s.independentSavings, independent.reduce((n,x)=>n+x.estimatedSavings,0));
+  assert.equal(s.wholeSavings,s.totalFoldableTokens-250);
+  assert.equal(s.workingSet.estimatedSavings,s.wholeSavings+s.independentSavings);
+  assert.notEqual(s.projectedTokens,s.usage.tokens);
+  assert.equal(s.recommendations.length,8);
+  assert.equal(s.nextOffset,8);
+  assert.equal(s.segments,undefined);
+  assert.equal(s.groups,undefined);
+  assert.ok(JSON.stringify(s).length<4000);
+  const turn = s.recommendations.find(r=>r.kind==='turn');
+  const others = s.recommendations.filter(r=>r.kind==='segment');
+  // A newer segment edges out a slightly larger but much earlier rewrite.
+  assert.equal(s.recommendations[0].kind,'segment');
+  assert.ok(turn.estimatedSavings > others[0].estimatedSavings);
+  assert.ok(turn.affectedSuffix > others[0].affectedSuffix);
+  assert.deepEqual([turn.startId,turn.endId,turn.replyExcerpt],[startId,endId,'private old reply']);
+  assert.equal(turn.alternative.id,'s1');
+  assert.deepEqual(others.map(s=>s.id),independent.slice(0,7).map(s=>s.id));
+  assert.deepEqual(others.map(s=>s.from),independent.slice(0,7).map(s=>s.from));
+  const next = await h.status({view:'recommended',plan:s.plan,limit:2,offset:s.nextOffset});
+  assert.equal(next.plan,s.plan);
+  assert.deepEqual(next.recommendations.map(s=>s.id),independent.slice(7,9).map(s=>s.id));
+  assert.equal(next.nextOffset,10);
+  const last = await h.status({view:'recommended',plan:s.plan,offset:70});
+  assert.equal(last.plan,s.plan);
+  assert.equal(last.nextOffset,null);
+  assert.equal(last.recommendations[0].id,'s2');
+  const chronological = await h.status();
+  assert.equal(chronological.segments[0].id,'s1');
+  assert.equal(chronological.bestSegment.offset,70);
+});
+
+test('small contiguous turns are reviewable as a span without crossing an interruption', async () => {
+  const h=host(), starts=[], ends=[];
+  for(let i=0;i<20;i++){
+    if(i===10)h.sm.appendCustomMessageEntry('subagent-update','unrelated work',false);
+    starts.push(h.sm.getLeafId());
+    ends.push(h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('x'.repeat(1800))]}));
+    h.user();
+  }
+  h.user();h.user();
+  await h.command('');
+  assert.match(h.prompts[0], /recommended/);
+  const page=await h.run('context_status',{view:'recommended'});
+  const s=JSON.parse(page.out.content[0].text);
+  assert.deepEqual(s.recommendations.map(r=>[r.kind,r.turnCount,r.inspectAllOffset]),[['span',9,10],['span',10,0]]);
+  const span=s.recommendations[1];
+  assert.deepEqual([span.startId,span.endId],[starts[0],ends[9]]);
+  await h.run('fold_context',{startId:span.startId,endId:span.endId,name:'reviewed',core:'checked'});
+  assert.match(h.view(page.rid).content[0].text,/obsolete/);
+  assert.equal(h.view(ends[10]).content[0].text.length,1800);
+});
+
+test('paging preserves the raw segment map; a pin cannot silently renumber an earlier choice', async () => {
+  for(const view of ['segments','recommended']){
+    const h=host(),first=h.work('read');
+    h.sm.appendCustomMessageEntry('subagent-update','separate run',false);
+    h.work('read');
+    const s=await h.status({view,limit:1});
+    const params={view,plan:s.plan,offset:1,limit:1};
+    assert.equal((await h.status(params)).plan,s.plan);
+    assert.ok((await h.invoke('context_status',{...params,view:'summary'})).isError);
+    await h.run('manage_context',{ops:[{action:'pin',targets:[first.rid]}]});
+    assert.ok((await h.invoke('context_status',params)).isError);
+    assert.ok((await h.invoke('fold_context',{plan:s.plan,targets:['s1'],name:'unsafe',core:'no'})).isError);
+    assert.equal(h.view(first.rid).content[0].text,large);
+  }
+});
+
+test('a recommended page never retires a whole-turn source before the next page', async () => {
+  const h=host();
+  for(let i=0;i<50;i++)h.work('read',120);
+  const pages=[];
+  for(let i=0;i<4;i++)pages.push(await h.run('context_status',{limit:50}));
+  assert.ok(pages.reduce((n,p)=>n+h.view(p.rid).content[0].text.length,0)>=32000);
+  h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('old')]});
+  for(let i=0;i<3;i++)h.user();
+  h.work('read',16000);
+  const first=await h.status({view:'recommended',limit:1});
+  assert.equal(first.nextOffset,1);
+  const next=await h.status({view:'recommended',limit:1,offset:1,plan:first.plan});
+  assert.equal(next.nextOffset,null);
+  assert.notEqual(first.recommendations[0].kind,next.recommendations[0].kind);
+  for(const p of pages)assert.deepEqual(h.view(p.rid).content,p.out.content);
+});
+
+test('tail-only folding does not rewrite the earlier cache prefix to clean a small status', async () => {
+  const h=host();
+  const old=await h.run('context_status',{view:'summary'});
+  const {aid}=h.work('write',16000,'C:\\资料\\评审.txt');
+  const page=await h.run('context_status',{view:'recommended'});
+  const {plan,recommendations:[r]}=JSON.parse(page.out.content[0].text);
+  assert.ok(r.affectedSuffix>=projectedTokens([h.view(aid)]));
+  await h.run('fold_context',{plan,targets:[r.id],name:'tail',core:'confirmed write'});
+  assert.deepEqual(h.view(old.rid).content,old.out.content);
+  assert.match(h.view(page.rid).content[0].text,/obsolete/);
+});
+
+test('queued whole turns reject a same-ID content change and legacy conflicts', async () => {
+  for(const mode of ['changed','legacy opId','legacy revision','legacy text']){
+    const h=host(),startId=h.sm.getLeafId();
+    const endId=h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text(large)]});
+    for(let i=0;i<3;i++)h.user();
+    await h.run('fold_context',{startId,endId,name:'old',core:'old',focus:[]},e=>{
+      if(mode==='changed'){
+        const row=e.context.contextEntries.find(row=>row.sourceEntry.id===endId);
+        row.messages=[{...row.messages[0],content:[text('y'.repeat(large.length))]}];
+        return;
+      }
+      delete e.context;
+      e.toolResultEntryIds=[];
+      if(mode==='legacy opId')e.toolResults[0].details.opId='other';
+      if(mode==='legacy text')e.toolResults[0].content=[text('unrelated')];
+      if(mode==='legacy revision')e.entries.push({type:'context_edit',targetId:startId,replacement:{content:'new'}});
+    });
+    assert.equal(listSynopses(h.sm.getBranch()).length,0,mode);
+  }
+});
+
+test('/fold respects capacity and disabled tools; the fallback never republishes historic text', async () => {
+  const small = host({contextWindow:1024,tokens:999});
+  small.work('read',8000);
+  small.user();
+  small.work('read',8000);
+  await small.command('');
+  assert.equal(small.prompts.length,0);
+  assert.match(small.notices[0], /compact/);
+  const page = await small.status({view:'recommended'});
+  assert.equal(page.recommendations.length,1);
+  assert.equal(page.nextOffset,1);
+  const disabled = host(null,['context_status']);
+  disabled.work('read');
+  await disabled.command('');
+  assert.equal(disabled.prompts.length,0);
+  assert.equal((await disabled.status({view:'recommended'})).totalRecommendations,0);
+  const h = host(null,['fold_context']);
+  h.work('read');
+  await h.command('');
+  assert.equal(h.prompts.length,0);
+  h.sm.appendMessage({role:'assistant',stopReason:'stop',content:[text('old-secret')]});
+  for(let i=0;i<3;i++)h.user();
+  await h.command('');
+  assert.match(h.prompts[0],/disabled.*startId.*endId/);
+  assert.doesNotMatch(h.prompts[0],/old-secret|context_status\(/);
 });
 
 test('a segment warns about losing a larger complete turn before selection', async () => {

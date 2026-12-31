@@ -105,7 +105,7 @@ export function registerUsageReminders(pi: ExtensionAPI): void {
       details: !capped && window === FALLBACK_WINDOW ? threshold : details(tokens),
       display: false,
       content: `[Automatic context reminder: estimated usage reached ${threshold / 1000}k tokens. ` +
-        'At a natural phase boundary, check context_status({view:"segments"}). ' +
+        'At a natural phase boundary, check context_status({view:"recommended"}). ' +
         'Preserve key constraints, unresolved work and references for verification. ' +
         'Then fold large results from completed work in batches. If there is no gain, continue without polling.]',
     };

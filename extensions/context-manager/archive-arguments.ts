@@ -41,12 +41,16 @@ function patchHeader(input: string, result: Payload, completed: unknown): string
   if (matchesPatchPath(path, row.slice(2))) return header[1];
 }
 
+export function hasOpaqueArguments(call: Payload): boolean {
+  return Object.keys(call).some(k => call[k] !== undefined && /signature|opaque|encrypted|argumentsError|rawArguments|encoding/i.test(k));
+}
+
 /** Project a paired historical call, never an executable replacement or a mutation of its source. */
 export function archiveArguments(call: Payload, result: Payload, entryId: string, block: number): Payload | undefined {
   const { name, id, arguments: args } = call;
   if (call.type !== "toolCall" || !present(id) || !isRecord(args) || !entryId || !Number.isSafeInteger(block) || block < 0 ||
     result.role !== "toolResult" || result.toolCallId !== id || result.toolName !== name || result.parentToolCallId ||
-    Object.keys(call).some(k => call[k] !== undefined && /signature|opaque|encrypted|argumentsError|rawArguments|encoding/i.test(k)) ||
+    hasOpaqueArguments(call) ||
     args.encoding !== undefined || call.parentToolCallId || call.nestedCalls ||
     (name !== "apply_patch" && (id.includes("|ctc_") || result.nestedCalls !== undefined)) ||
     classifyToolResult(result, args) !== "confirmed") return;

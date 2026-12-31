@@ -57,6 +57,8 @@ test("T1: metadata alone cannot fund a fold or prevent its commit; idle boundari
     entries: [{ type: "context_edit", targetId: "result", replacement: { content: projectedResult.content } }],
   };
   expect(end(withDraft, { ...ctx, ui: { notify() {} } })).toBeUndefined();
-  expect((await execute(ctx)).content[0].text).toContain("Queued");
+  const queued = await execute(ctx);
+  expect(queued.content[0].text).toContain("Queued");
+  event.toolResults[0].content = queued.content;
   expect(end(event, { ...ctx, ui: { notify() {} } }).entries[0].type).toBe("custom");
 });

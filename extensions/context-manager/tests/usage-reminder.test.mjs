@@ -122,7 +122,7 @@ test("scales earlier on small windows, with independent legacy watermarks", () =
     const [notice] = check(tokens, 128000).entries;
     assert.equal(notice.type, "custom_message");
     assert.ok(notice.content.includes(`${tokens / 1000}k`));
-    assert.ok(notice.content.includes('context_status({view:"segments"})'));
+    assert.ok(notice.content.includes('context_status({view:"recommended"})'));
     assert.match(notice.content, /batches.*without polling/);
     branch.push(notice);
     assert.equal(check(tokens, 128000), undefined);

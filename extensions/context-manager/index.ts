@@ -119,7 +119,10 @@ function snapshotKey({ sessionManager: sm, model }: ExtensionContext) {
   ]);
 }
 
-export default function contextManager(pi: ExtensionAPI): void {
+export default async function contextManager(pi: ExtensionAPI): Promise<void> {
+  // Pi's loader supplies the matching validator. Standalone selftests do not
+  // have the extension aliases, so resolve it only when registering with Pi.
+  const { validateToolArguments } = await import("@earendil-works/pi-ai");
   registerSubagentPatchCheck(pi);
   const snaps = new Map<string, Snapshot>();
   /** Payloads seen but not yet confirmed by a 200: rejected requests are not usable replay candidates. */
@@ -129,6 +132,7 @@ export default function contextManager(pi: ExtensionAPI): void {
   let pending: Stat | undefined;
 
   const { clearPendingFolds } = registerFold(pi, {
+    validateToolArguments,
     delivered: registerDelivery(
       pi,
       process.env.CONTEXT_MANAGER_FINAL_REQUEST_HANDLER === "1",

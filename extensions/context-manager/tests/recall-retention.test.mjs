@@ -407,7 +407,7 @@ test("dropped synopsis pages can be reopened with the suggested arguments", asyn
   const entries = [user("a", "request"),
     { id: "s", type: "custom", customType: "context-manager.fold", data }];
   const run = host(...entries);
-  for (const args of [{}, { name: "draft", cursor: 2, limit: 25 },
+  for (const args of [{}, { name: "draft", cursor: 2, limit: 25 }, { namePrefix: "dra", cursor: 2, limit: 25 },
     { name: "draft", view: "index", query: "user", cursor: 2, limit: 25 }]) {
     const page = await run(args);
     const call = { type: "toolCall", id: "c", name: "recall_context", arguments: args };

@@ -2,6 +2,7 @@ import { preflightCapacity } from "./recovery.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  ToolDefinition,
   TurnEndEvent,
   SessionBoundaryDraft,
   SessionEntry,
@@ -14,6 +15,10 @@ import { claims, registerRetention } from "./retention.ts";
 import { retireResults, retireStatus } from "./retire.ts";
 import { lessonFor } from "./lessons.ts";
 import { selectFocus } from "./focus.ts";
+import { hasOpaqueArguments } from "./archive-arguments.ts";
+import { callVersion, foldBoundary, turnVersion } from "./fold-boundary.ts";
+import { requestVersion } from "./groups.ts";
+import { foldOptions, orderPage, RECOMMENDATION_LIMIT, rewriteCosts } from "./recommendations.ts";
 import { USAGE_REMINDER, workingSetTarget } from "./usage-reminder.ts";
 import {
   AUTO_PREVIEW,
@@ -601,6 +606,7 @@ export function shortenFoldCallArgs(
       block.type !== "toolCall" ||
       block.name !== "fold_context" ||
       typeof block.id !== "string" ||
+      hasOpaqueArguments(block) ||
       !isRecord(block.arguments)
     )
       return block;
@@ -645,21 +651,6 @@ function replacementMessages(projection: SessionProjection, ids: string[], discl
 }
 type FoldRange = ReturnType<typeof selectFoldRange> & Partial<ReturnType<typeof selectResults>>;
 
-// Preserve chronological paging and stable plan IDs. Flag overlap rather than
-// burying a much larger complete-turn opportunity behind a small segment.
-function segmentOptions(plan: GroupPlan, turns: FoldTurn[]) {
-  const whole = new Map(turns.map(({startId, endId, tokens}) => [startId, {startId, endId, tokens}]));
-  let best: { id: string; offset: number; estimatedSavings: number } | undefined;
-  const segments = plan.segments.map(({summary}, offset) => {
-    const wholeTurn = whole.get(summary.request);
-    if (wholeTurn) return { ...summary, wholeTurn };
-    if (summary.estimatedSavings > (best?.estimatedSavings ?? 0))
-      best = { id: summary.id, offset, estimatedSavings: summary.estimatedSavings };
-    return summary;
-  });
-  return {segments, best};
-}
-
 function activeCapabilities(pi: ExtensionAPI) {
   const active = activeTools(pi);
   return {
@@ -671,12 +662,22 @@ function activeCapabilities(pi: ExtensionAPI) {
 
 export function registerFold(
   pi: ExtensionAPI,
-  options: { onCommitted: () => void; autoPreview?: boolean; delivered?:(event:TurnEndEvent,ctx:ExtensionContext)=>Set<string> },
+  options: {
+    onCommitted: () => void;
+    autoPreview?: boolean;
+    delivered?: (event: TurnEndEvent, ctx: ExtensionContext) => Set<string>;
+    validateToolArguments?: typeof import("@earendil-works/pi-ai").validateToolArguments;
+  },
 ): { clearPendingFolds: () => void } {
   type Plan = PendingFold & { groups?: GroupPlan; segments?: string[]; except?: string[]; ancestor?: string; lesson?:string; suspend?:string;
-    focus?: ReturnType<typeof selectFocus>; literals?: unknown[]; receipt: string };
+    focus?: ReturnType<typeof selectFocus>; literals?: unknown[]; receipt: string;
+    args: string; wholeVersion?: string; session: string; request: string };
   const pendingFolds = new Map<string, Plan>();
-  let latest: (GroupPlan & { segmentsOnly: boolean }) | undefined;
+  type StatusPlan = GroupPlan & {
+    session: string; view: unknown; order?: readonly string[]; turnKey?: string;
+    turnEntries?: Set<string>;
+  };
+  let latest: StatusPlan | undefined;
   const retention = registerRetention(pi, (plan, targets, branch) => {
     if (!latest || latest.id !== plan) throw Error("stale context_status plan");
     validatePlan(latest, branch);
@@ -703,16 +704,18 @@ export function registerFold(
     name: "context_status",
     label: "Context Status",
     description: [
-      "Use view:'segments' at milestones, even in one long request. A closed step is not necessarily finished. bestSegment.offset locates a large saving; shortReads samples cheap originals to consider keeping via except.",
-      "Use wholeTurn only if the request and answer can leave the window. Segments preserve both but prevent folding that turn whole. Amounts overlap. Default adds groups, old turns, protections and synopses. Each query replaces the previous plan.",
-      "workingSet is a soft review target, not window capacity. estimatedSavings assumes all listed and off-page work is done; never fold live evidence to reach it.",
+      "Start with view:'recommended'. Check completion and relevance first. A turn removes both request and answer; its alternative segment preserves both. Never select both. Inspect every turn of a span (view:'all', offset:inspectAllOffset) before combining.",
+      "view:'segments' lists all segments chronologically. shortReads suggests originals to keep via except. affectedSuffix estimates how much follows the first edit, not actual cache loss. For equally useful work, batch larger savings for earlier edits.",
+      "To select across pages, pass the returned plan and nextOffset as offset with the same view (recommended or segments). Otherwise each query replaces the plan. Never reuse sN across different plans.",
+      "workingSet is a review target, not capacity. estimatedSavings includes off-page work and assumes it is all finished. Do not add overlapping totals or subtract estimates from provider usage.",
     ].join("\n"),
     promptSnippet:
       "Inspect context usage, execution segments, current-request tool groups and older foldable turns",
     parameters: {
       type: "object",
       properties: {
-        view: { type: "string", enum: ["all", "segments", "summary", "history"], description: "Default all; history pages synopsis metadata newest first." },
+        view: { type: "string", enum: ["all", "recommended", "segments", "summary", "history"], description: "Default all includes groups and protections; recommended ranks non-overlapping choices; history pages synopsis metadata newest first." },
+        plan: { type: "string", description: "Continue the latest recommended or segments view with stable ordering and IDs. Omit to refresh." },
         offset: {
           type: "integer",
           minimum: 0,
@@ -724,7 +727,7 @@ export function registerFold(
           minimum: 1,
           maximum: 50,
           description:
-            "Maximum items per list (default 20, max 50).",
+            "Maximum items per list (default 20, max 50; recommended up to 8).",
         },
       },
     } as never,
@@ -733,12 +736,13 @@ export function registerFold(
         const params: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
         const view = params.view ?? "all";
         const all = view === "all";
+        const recommended = view === "recommended";
         const offset =
           typeof params.offset === "number" &&
           Number.isSafeInteger(params.offset)
             ? Math.max(0, params.offset)
             : 0;
-        const limit =
+        const requested =
           typeof params.limit === "number" && Number.isSafeInteger(params.limit)
             ? Math.max(1, Math.min(50, params.limit))
             : 20;
@@ -746,8 +750,23 @@ export function registerFold(
         const projection = ctx.sessionManager.buildSessionProjection();
         const activeNames = activeSynopsisNames(branch, projection);
         const state = operationState(branch, projection);
-        latest = { ...inspectGroups(branch, projection, state), segmentsOnly: view === "segments" };
-        const statuses = new Map(latest.operations.map(op => [op.opId, op.status]));
+        const inspected: StatusPlan = { ...inspectGroups(branch, projection, state), session: ctx.sessionManager.getSessionId?.(), view };
+        const previous = params.plan === undefined ? undefined : latest;
+        if (params.plan !== undefined) {
+          if (!previous || previous.id !== params.plan || previous.view !== view ||
+              (!recommended && view !== "segments") || previous.session !== inspected.session)
+            throw Error("use the latest plan with its original recommended or segments view, or omit plan to refresh");
+          validatePlan(previous, branch, inspected.request);
+          // sN is positional. A pin, edit or completed fold can move an entirely
+          // different source into the same slot, even on the same request.
+          if (previous.segments.length !== inspected.segments.length ||
+              previous.segments.some((s, i) => s.version !== inspected.segments[i].version) ||
+              fingerprint(previous.candidates) !== fingerprint(inspected.candidates) ||
+              fingerprint([...previous.versions]) !== fingerprint([...inspected.versions]))
+            throw Error("candidates changed; omit plan to refresh before reusing any IDs");
+          inspected.id = previous.id;
+        }
+        const statuses = new Map(inspected.operations.map(op => [op.opId, op.status]));
         const synopses = listSynopses(branch).reverse().map((s) => ({
           name: s.name,
           status: statuses.get(s.opId),
@@ -761,28 +780,48 @@ export function registerFold(
         }));
         const turns = foldableTurns(branch, projection, PROTECTED_TURNS, state.owned);
         const spans = foldSpans(turns);
+        const protections = claims(branch);
+        const capacity = preflightCapacity(pi, ctx, { messages: projection.messages, ids: protections.map(c => c.id) });
+        const options = foldOptions(inspected.segments, turns, spans);
+        const { segments, best, estimatedSavings } = options;
+        const capabilities = activeCapabilities(pi);
+        const costs = recommended ? rewriteCosts(projection, projectedTokens) : undefined;
+        const ranking = costs ? orderPage(capabilities.fold ? options.ranked(costs) : [], previous?.order) : undefined;
+        const ranked = ranking?.rows;
+        if (ranking) {
+          inspected.order = ranking.order;
+          inspected.turnKey = fingerprint(turns);
+          if (previous && previous.turnKey !== inspected.turnKey)
+            throw Error("old turns changed; omit plan to refresh");
+          // Query-only cleanup must not change a turn just offered on this
+          // or another page of the same plan.
+          inspected.turnEntries = new Set(turns.flatMap(t => t.entryIds));
+        }
+        latest = inspected;
+        const limit = recommended ? Math.min(requested, capacity.fits ? RECOMMENDATION_LIMIT : 1) : requested;
         const page = turns.slice(offset, offset + limit);
         const groupPage = latest.candidates.slice(offset, offset + limit);
-        const protections = claims(branch);
-        const { segments, best } = segmentOptions(latest, turns);
         const totalPaged = all ? Math.max(turns.length, latest.candidates.length, segments.length, protections.length)
-          : view === "history" ? synopses.length : view === "segments" ? segments.length : 0;
+          : view === "history" ? synopses.length : view === "segments" ? segments.length : ranked?.length ?? 0;
         const nextOffset =
           offset + limit < totalPaged ? offset + limit : null;
-        const capabilities = activeCapabilities(pi);
         const usage = ctx.getContextUsage();
         const target = workingSetTarget(usage?.contextWindow ?? ctx.model?.contextWindow ?? 0);
-        // Count each eligible source once. Whole turns subsume their segments.
-        // Each span, like a segment, pays an approximate synopsis overhead.
-        const estimatedSavings = spans.reduce((n, s) => n + Math.max(0, s.tokens - 250), 0) +
-          segments.reduce((n, s) => n + ("wholeTurn" in s ? 0 : s.estimatedSavings), 0);
         const over = usage?.tokens != null && Number.isFinite(usage.tokens)
           ? Math.max(0, usage.tokens - target) : null;
         const content = toolText(JSON.stringify({
           usage: usage ?? null,
           workingSet: { target, over, estimatedSavings: capabilities.fold ? estimatedSavings : 0 },
-          capacity: preflightCapacity(pi, ctx, { messages: projection.messages, ids: protections.map(c => c.id) }),
+          capacity,
           plan: latest.id,
+          ...(ranked && {
+            projectedTokens: costs?.total,
+            independentSegments: options.independentSegments,
+            independentSavings: capabilities.fold ? options.independentSavings : 0,
+            wholeSavings: capabilities.fold ? options.wholeSavings : 0,
+            totalRecommendations: ranked.length,
+            recommendations: ranked.slice(offset, offset + limit),
+          }),
           totalProtections: protections.length,
           protections: all ? protections.slice(offset, offset + limit).map(({ id, action, owner, scope, taskId }) => ({
             id, action, owner, scope, taskId,
@@ -829,19 +868,19 @@ export function registerFold(
     },
   });
 
-  pi.registerTool({
+  const foldTool: ToolDefinition = {
     name: "fold_context",
     label: "Fold Context",
     description: [
       "Fold finished work at turn end. Use the latest plan + targets: adjacent segments of ONE run (also shortens confirmed large write arguments), OR current-request group/result IDs (results only). Use except to leave critical results visible. Only groups/results support suspend.",
       `For older complete turns use startId/endId within one group instead. Latest ${PROTECTED_TURNS} requests cannot be folded whole. Segments never change user text. Calls stay paired; originals remain in history.`,
       "Write core for a successor who may never look back. Distinguish adopted decisions from drafts, including why alternatives failed, what was verified, open risks and next action. For omitted details leave an exact search phrase and when to check it. Prefer a narrower fold if unsure.",
-      "Batch for net savings. Do not restate the fold in prose. Queued is not committed: look for the inline synopsis next turn.",
+      "For nonadjacent work, use separate direct calls in ONE reply, with distinct names and independent cores. Use a common name prefix for related work. Never span intervening requests to join a topic. Queued is not committed: check the inline synopses next turn.",
     ].join("\n"),
     promptSnippet:
       "Fold completed execution segments, current tool results or older turns; recover originals via recall_context",
     promptGuidelines: [
-      "At a phase boundary after heavy tool use, check context_status({view:'segments'}). Batch finished work with fold_context; skip marginal savings and do not poll. Keep live evidence visible (except result IDs or pin, then refresh).",
+      "At milestones after heavy tool use, check context_status({view:'recommended'}). Keep active constraints and evidence via except or pin, then refresh after pinning. Batch finished work in one reply (often 2–4 independent fold_context calls). In long contexts aim for ~10k savings per batch, more for early edits. Clear distracting drafts sooner when useful. Never fold to meet a quota or poll.",
       "Write core so work can continue without recall: binding constraints, adopted result vs drafts, reasons, verification limits and next step. Never infer approval from recency or success from an attempt. For omitted details say when to check which exact source words. Use focus to keep short original lines among drafts.",
     ],
     executionMode: "sequential",
@@ -895,6 +934,7 @@ export function registerFold(
     async execute(toolCallId, rawParams, signal, _onUpdate, ctx) {
       try {
         if (signal?.aborted) throw new Error("aborted");
+        if (!toolCallId || pendingFolds.has(toolCallId)) throw Error("missing or duplicate fold call ID");
         const p: Record<string, unknown> = isRecord(rawParams) ? rawParams : {};
         const startId = typeof p.startId === "string" ? p.startId : "";
         const endId = typeof p.endId === "string" ? p.endId : "";
@@ -919,6 +959,7 @@ export function registerFold(
           throw new Error(`invalid body: must be <= ${MAX_FOLD_BODY} chars`);
         }
         const branch = ctx.sessionManager.getBranch();
+        const argsVersion = callVersion(branch, toolCallId, p, foldTool, options.validateToolArguments);
         const existing = listSynopses(branch);
         if (existing.some((s) => s.name === name)) {
           throw new Error(
@@ -934,6 +975,8 @@ export function registerFold(
         if (grouped && (p.startId !== undefined || p.endId !== undefined || !latest || latest.id !== p.plan))
           throw Error("use either startId/endId or the latest plan with targets");
         const groups = grouped ? latest : undefined;
+        if (groups && groups.session !== ctx.sessionManager.getSessionId?.())
+          throw Error("stale session; refresh context_status");
         const suspend = typeof p.suspend==="string" ? p.suspend.trim() : undefined;
         if (p.suspend!==undefined && (!suspend || !groups || !body))
           throw Error("suspend requires task ID, plan, targets and handoff body");
@@ -993,6 +1036,9 @@ export function registerFold(
         }
         const plan: Plan = {
           opId, groups, lesson, suspend, ancestor: branch.at(-1)?.id,
+          session: ctx.sessionManager.getSessionId?.(), request: groups?.request ?? requestVersion(branch),
+          args: argsVersion,
+          wholeVersion: groups ? undefined : turnVersion(projection, range.entryIds),
           receipt, focus, literals: Array.isArray(p.focus) ? structuredClone(p.focus) : undefined,
           segments: range.steps?.length ? [...p.targets as string[]] : undefined,
           except: range.steps?.length ? skipped : undefined,
@@ -1023,7 +1069,8 @@ export function registerFold(
         return toolErr(err);
       }
     },
-  });
+  };
+  pi.registerTool(foldTool);
 
   pi.registerCommand("fold", {
     description:
@@ -1048,63 +1095,37 @@ export function registerFold(
       const projection = ctx.sessionManager.buildSessionProjection();
       const state = operationState(branch, projection);
       const turns = foldableTurns(branch, projection, PROTECTED_TURNS, state.owned);
-      const spans = foldSpans(turns);
       const focus = args.trim();
       const available = active?.has("context_status") ?? true;
-      const best = available ? segmentOptions(inspectGroups(branch, projection, state), turns).best : undefined;
-      const biggestSpan = spans.reduce((max, span) => Math.max(max, span.tokens), 0);
-      // A fresh status and manual instruction also occupy context. Do not
-      // start an extra request for a marginal saving or pass a stale plan.
-      if (best && best.estimatedSavings >= 512 && best.estimatedSavings > biggestSpan) {
-        await pi.sendUserMessage([
-          "[CONTEXT FOLD REQUEST]",
-          `Call context_status({view:'segments',offset:${best.offset},limit:8}). Fold adjacent finished segments of one run. Keep live evidence via except. In core leave enough facts and reasons to continue without recall, plus literal clues for omissions. Reply briefly.`,
-          ...(focus ? [`User focus: ${focus}`] : []),
-        ].join("\n"), { expandPromptTemplates: false });
-        return;
-      }
-      if (!turns.length) {
+      // sendUserMessage starts a new request. Never send a plan, old instructions
+      // or assistant excerpts as user input. The preflight only avoids no-ops.
+      const options = foldOptions(available ? inspectGroups(branch, projection, state).segments : [], turns, foldSpans(turns));
+      if (!options.hasRecommendations) {
         ctx.ui.notify(
-          `context-manager: no older turns or worthwhile execution segments available to /fold.`,
+          available ? "context-manager: no worthwhile /fold candidates."
+            : "context-manager: no worthwhile whole turns. Enable context_status to inspect segments.",
           "info",
         );
         return;
       }
-      const usage = ctx.getContextUsage();
-      const previewLimit = 20;
-      const existingSynopses = listSynopses(branch).slice(-previewLimit).map((s) => s.name);
-      const snapshot = {
-        usage: usage ?? null,
-        ...(existingSynopses.length ? { existingSynopses } : {}),
-        totalCandidates: turns.length,
-        totalFoldableTokens: turns.reduce((n, t) => n + t.tokens, 0),
-        offset: 0,
-        nextOffset: turns.length > previewLimit ? previewLimit : null,
-        truncated: turns.length > previewLimit,
-        spans: spans.slice(0, previewLimit),
-        candidates: turns.slice(0, previewLimit).map((t) => ({
-          group: t.group,
-          startId: t.startId,
-          endId: t.endId,
-          excerpt: t.excerpt,
-          ...(t.replyExcerpt ? { replyExcerpt: t.replyExcerpt } : {}),
-          tokens: t.tokens,
-          toolCalls: t.toolCalls,
-        })),
-      };
+      // When status is disabled only whole turns are usable without a fresh plan.
+      const fallback = available ? undefined : options.ranked(rewriteCosts(projection, projectedTokens))
+        .slice(0, 2).flatMap(row => row.kind === "segment" ? [] :
+          [{startId: row.startId, endId: row.endId, turnCount: row.turnCount ?? 1}]);
       const prompt = [
         "[CONTEXT FOLD REQUEST]",
-        "1. Use the foldable candidates below directly (use `excerpt` + `replyExcerpt` to align turn boundaries; avoid reusing any name in `existingSynopses`). If `truncated` is true and you need later turns, call `context_status` with the provided `nextOffset`.",
-        "2. Fold only completed work in one contiguous `group` per call (at most 2 calls). Use segments instead if requests or answers must stay visible. In `core` preserve decisions vs drafts, reasons, active limits, verified scope and pending checks so work can continue without recall. Give exact search phrases for omissions. Reply briefly.",
-        ...(best && best.estimatedSavings >= 512
-          ? [`Other work: ~${best.estimatedSavings} tokens in an execution segment. To inspect it call context_status({view:'segments',offset:${best.offset},limit:8}).`]
-          : []),
-        "3. If nothing is worth folding yet, explain briefly without calling `fold_context`.",
+        available ? `First check context_status({view:"recommended"}).`
+          : `context_status is disabled. Only consider these whole turns if you can identify them: ${JSON.stringify(fallback)}`,
+        "Fold only completed work worth the saving. Keep live evidence and unresolved work. Reply briefly.",
         ...(focus ? [`User focus: ${focus}`] : []),
-        "",
-        "Foldable status:",
-        JSON.stringify(snapshot, null, 2),
       ].join("\n");
+      const capacity = preflightCapacity(pi, ctx, {
+        branch, messages: projection.messages, extra: toolText(prompt),
+      });
+      if (!capacity.fits) {
+        ctx.ui.notify(`context-manager: not enough estimated room for /fold (gap ${capacity.gap} tokens). Use /compact or a larger window.`, "warning");
+        return;
+      }
       await pi.sendUserMessage(prompt, { expandPromptTemplates: false });
     },
   });
@@ -1115,13 +1136,21 @@ export function registerFold(
       const delivered = options.delivered?.(event,ctx) ?? new Set<string>();
       if (event.outcome !== "completed" || ctx.signal?.aborted) return;
       if (event.entries.some(d=>d.type==="compaction")) return;
+      if (event.context?.contextEntries && !Array.isArray(event.toolResultEntryIds)) {
+        ctx.ui.notify("context-manager: missing tool result IDs; skipped boundary edits.", "warning");
+        return;
+      }
       const changes = retention.prepare(event,ctx);
       const protectedIds = new Set(changes.active.map(c=>c.id));
       const drafts: SessionBoundaryDraft[] = [...event.entries,...changes.drafts];
-      const finish = (folded?: ReadonlySet<string>, fresh?: GroupPlan) => {
+      const finish = (folded?: ReadonlySet<string>, fresh?: GroupPlan, wholeTurn = false) => {
         if (latest && event.context?.contextEntries && (folded || event.toolResults.some(r => r.toolName === "context_status"))) {
-          const exhausted = !!folded && planSpent(latest, latest.segmentsOnly, folded, fresh);
-          retireStatus(ctx, event, drafts, protectedIds, latest.id, !!folded, exhausted);
+          // Whole-turn edits change the request version even if no sN was used.
+          const exhausted = wholeTurn || (!!folded &&
+            planSpent(latest, latest.view === "segments" || latest.view === "recommended", folded, fresh));
+          const keep = !folded && latest.turnEntries?.size
+            ? new Set([...protectedIds, ...latest.turnEntries]) : protectedIds;
+          retireStatus(ctx, event, drafts, keep, latest.id, folded, exhausted);
         }
         if (event.context?.contextEntries && (delivered.size || changes.drop.length))
           retireResults(ctx,event,drafts,changes,delivered);
@@ -1129,21 +1158,13 @@ export function registerFold(
         if (drafts.slice(event.entries.length).some(d=>d.type==="context_edit")) options.onCommitted();
         return {entries:drafts};
       };
-      const succeeded: Plan[] = [];
-      for (const result of event.toolResults) {
-        const plan = pendingFolds.get(result.toolCallId);
-        pendingFolds.delete(result.toolCallId);
-        if (!plan || result.isError || result.toolName!=="fold_context") continue;
-        if (plan.groups && (!isRecord(result.details) || result.details.opId!==plan.opId)) continue;
-        succeeded.push(plan);
-      }
-      if (!succeeded.length && !auto) return finish();
+      if (!pendingFolds.size && !auto) return finish();
 
       const branch = ctx.sessionManager.getBranch();
       const current = ctx.sessionManager.buildSessionProjection();
       const preview = event.context?.contextEntries;
       const projection = preview ? { ...current, entries: preview } : current;
-      if (!succeeded.length) {
+      if (!pendingFolds.size) {
         try {
           drafts.push(...inbound(event, branch, projection, protectedIds));
         } catch (err) {
@@ -1157,19 +1178,6 @@ export function registerFold(
       const visible = new Map(
         projection.entries.map((e) => [e.sourceEntry.id, e.messages]),
       );
-      const resultByCallId = new Map<string, readonly unknown[]>();
-      for (const r of event.toolResults) {
-        if (!preview) resultByCallId.set(r.toolCallId, [r]);
-      }
-      if (preview) {
-        for (const id of event.toolResultEntryIds) {
-          const messages = visible.get(id);
-          for (const m of messages ?? []) {
-            if (messages && m.role === "toolResult")
-              resultByCallId.set(m.toolCallId, messages);
-          }
-        }
-      }
       const existingEditTargets = new Set(
         drafts
           .filter(
@@ -1209,6 +1217,7 @@ export function registerFold(
             ? event.message.content
             : undefined;
 
+      const boundary = foldBoundary(event, branch, visible, existingEditTargets, baseAssistantContent);
       const usedTargets = new Set<string>();
       const callReplacements = new Map<
         string,
@@ -1224,23 +1233,26 @@ export function registerFold(
       }[] = [];
 
       // Revalidate every queued selection against the same boundary preview.
-      const state = succeeded.some(p => p.groups) ? operationState(branch, projection) : undefined;
+      const queued = [...pendingFolds.values()];
+      const state = queued.some(p => p.groups) ? operationState(branch, projection) : undefined;
       const fresh = state && inspectGroups(branch, projection, state);
-      const revised = branch.some(e => e.type === "message" && e.message.role === "user" && existingEditTargets.has(e.id));
-      for (const plan of succeeded) {
+      const version = requestVersion(branch, event.entries);
+      const names = new Set(listSynopses(branch).map(s => s.name));
+      for (const plan of queued) {
+        if (plan.session !== ctx.sessionManager.getSessionId?.() || names.has(plan.name) ||
+            plan.request !== version || state?.seen.has(plan.opId)) continue;
+        const receipt = boundary.verify(plan, queued.length === 1 && !plan.groups && !plan.focus);
+        if (!receipt) continue;
         if (plan.targetIds.some(id=>changes.extended.has(id) ||
             changes.active.some(c=>c.id===id && !(plan.suspend && c.taskId===plan.suspend &&
               c.action==="pin" && c.owner==="agent" && c.scope==="task")))) continue;
         if (!branch.some(e=>e.id===plan.ancestor)) continue;
-        if (plan.groups && (!preview || !baseAssistantContent?.some(b=>isRecord(b) && b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context")
-          || !visible.get(event.messageEntryId)?.some(m=>m.role==="assistant" && m.content.some(b=>b.type==="toolCall" && b.id===plan.toolCallId && b.name==="fold_context"))
-          || listSynopses(branch).some(s=>s.name===plan.name)
-          || revised || state?.seen.has(plan.opId))) continue;
         // Re-verify against current branch before emitting boundary drafts.
         let range: FoldRange;
         try {
           range = plan.groups ? selectResults(plan.groups,branch,projection,plan.segments ?? plan.targetIds,plan.except,plan.suspend,fresh)
             : selectFoldRange(branch, projection, plan.startId, plan.endId);
+          if (!plan.groups && plan.wholeVersion !== turnVersion(projection, range.entryIds)) continue;
           if (plan.focus) {
             const checked = selectFocus(branch, projection, range.resultIds ?? range.entryIds, plan.literals, range.tokens);
             if (fingerprint(checked ?? null) !== fingerprint(plan.focus)) continue;
@@ -1276,23 +1288,18 @@ export function registerFold(
           !!plan.focus,
         );
         const replacedFirst = replacementMessages(projection,range.resultIds ?? plan.targetIds,disclosure,plan.name,!!plan.groups);
-        const results = resultByCallId.get(plan.toolCallId);
-        if (!results) continue;
         // Excerpts belong in a tool result, not the user-role disclosure.
         // Only publish them with the validated fold; rejected/aborted queues
         // must never leave stale quotations in the active projection.
         let receiptEdit: {id: string; content: ReturnType<typeof toolText>} | undefined;
         if (plan.focus) {
-          const ids = event.toolResultEntryIds.filter(id => visible.get(id) === results);
-          const id = ids[0], m = results[0];
-          if (ids.length !== 1 || results.length !== 1 || !isRecord(m) || m.toolName !== "fold_context" ||
-              m.isError !== false || !isRecord(m.details) || m.details.opId !== plan.opId ||
-              messageText(m) !== plan.receipt || existingEditTargets.has(id) || protectedIds.has(id) ||
-              changes.extended.has(id)) continue;
+          const id = receipt.id;
+          if (!id || protectedIds.has(id) || changes.extended.has(id)) continue;
           receiptEdit = {id, content:toolText(`${plan.receipt}\n${plan.focus.text}`)};
         }
-        const afterTokens = projectedTokens(replacedFirst) + projectedTokens(receiptEdit
-          ? [{ ...results[0] as object, content:receiptEdit.content }] : results);
+        const afterTokens = projectedTokens(replacedFirst) + projectedTokens([
+          receiptEdit ? { ...receipt.result, content: receiptEdit.content } : receipt.result,
+        ]);
         if (range.tokens <= afterTokens) continue;
 
         for (const id of plan.targetIds) usedTargets.add(id);
@@ -1310,13 +1317,17 @@ export function registerFold(
         });
       }
 
+      if (staged.length !== queued.length) {
+        const skipped = queued.filter(p => !callReplacements.has(p.toolCallId)).map(p => p.name);
+        ctx.ui.notify(`context-manager: fold revalidation failed for ${boundedList(skipped)}. Check the current branch, protections and receipts.`, "warning");
+      }
       if (!staged.length) return finish();
 
       // Charge the shortened assistant message once across the whole batch.
       // Exclude unrelated toolCalls (e.g. write/edit on a mixed work turn) while keeping assistant text
       // so verbose prose that restates folded content still counts against net savings.
       const shortenedResult =
-        baseAssistantContent && callReplacements.size
+        baseAssistantContent && !protectedIds.has(event.messageEntryId) && !changes.extended.has(event.messageEntryId)
           ? shortenFoldCallArgs(baseAssistantContent, callReplacements)
           : undefined;
       const rawAssistantContent =
@@ -1351,7 +1362,11 @@ export function registerFold(
         (sum, item) => sum + item.range.tokens - item.afterTokens,
         0,
       );
-      if (savedTokens <= projectedTokens([effectiveAssistantAfter])) {
+      // Successful receipts were charged per item above. Failed and rejected
+      // folds leave their original calls and visible results in the projection.
+      const otherReceipts = boundary.receipts.filter(m =>
+        m.role === "toolResult" && !callReplacements.has(m.toolCallId));
+      if (savedTokens <= projectedTokens([effectiveAssistantAfter, ...otherReceipts])) {
         ctx.ui.notify(
           "context-manager: skipped fold (no net context savings after assistant turn).",
           "warning",
@@ -1459,7 +1474,7 @@ export function registerFold(
       }
 
       ctx.ui.notify(`Proposed folds: ${committedNames.join(", ")}`, "info");
-      return finish(usedTargets, fresh);
+      return finish(usedTargets, fresh, staged.some(({plan}) => plan.turnCount > 0));
     } finally {
       retention.clear();
       pendingFolds.clear();

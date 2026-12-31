@@ -5,6 +5,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { archivedContent } from "./archive-arguments.ts";
 import { activeBoundaryIndex, projectedTokens } from "./fold.ts";
 import { toolGroups } from "./groups.ts";
+import { MIN_RECOMMENDED_SAVINGS, SYNOPSIS_OVERHEAD } from "./recommendations.ts";
 
 // A segment is an explicit alternative to result-only g IDs. The model decides
 // whether the work is finished. Cut long runs without enumerating subranges.
@@ -49,10 +50,10 @@ export function segments(
       current.resultIds.sort((a, b) => order.get(a)! - order.get(b)!);
       const s = current.summary;
       // Rough guidance for choosing a batch, not the actual commit gate.
-      s.estimatedSavings = Math.max(0, s.resultTokens + s.argumentSavings - stubTokens - 250);
+      s.estimatedSavings = Math.max(0, s.resultTokens + s.argumentSavings - stubTokens - SYNOPSIS_OVERHEAD);
       // Surface a few cheap originals amid much larger results. Length is
       // not a relevance score; the model decides what needs to stay verbatim.
-      if (s.estimatedSavings < 512 || s.results === 1) delete s.shortReads;
+      if (s.estimatedSavings < MIN_RECOMMENDED_SAVINGS || s.results === 1) delete s.shortReads;
       stubTokens = 0;
       current.version = digest.digest("hex");
       out.push(current);

@@ -64,6 +64,7 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 | `replay.ts`   | KV 前缀缓存规范化与回放校验（`canon` / `canonMessage` / `replay`）、payload 输出限额（`capSummaryPayload` / `summaryBudget`）、TTL 与门控决策（`ttlMs` / `decide`）、快照落盘清理与日志格式化。                                                                     |
 | `summary.ts`  | 全量压缩提示词与清洗（`fillPrompt` / `cleanSummary`）、参数/模型/思考档位解析（`parseArgs` / `resolveModel` / `supportedEfforts`）、保留区锚点提取（`pickAnchor`）、重试截断（`trimMessages`）与 `appendSummary` / `nativeCompact`。                            |
 | `fold.ts`     | 增量上下文折叠核心算法（`foldableTurns` / `foldSpans` / `selectFoldRange` / `listSynopses` / `collectFoldFiles` / `collectCompactedFoldFiles` / `estimateFoldAfterChars` / `shortenFoldCallArgs`）以及 `context_status`、`fold_context`、`/fold` 与 `turn_end` 提交钩子。 |
+| `recommendations.ts`、`fold-boundary.ts` | 估算改写范围，排列候选，保持翻页顺序，核对折叠调用、回执和投影。 |
 | `groups.ts`、`segments.ts`、`archive-arguments.ts` | 核对工具调用与结果，划分执行段，为可归档的长写入参数生成召回索引。 |
 | `focus.ts` | 从选中原文中摘取短行，复核来源坐标，并为长文中重复出现的关键词选取摘录。 |
 | `workset.ts`、`operations.ts`、`preview.ts` | 生成预览，选择和复核整理计划，核对落盘结果。 |
@@ -83,16 +84,60 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 /fold [可选范围或侧重说明]
 ```
 
-`/fold` 仅在空闲时执行。命令比较完整旧回合区间与其他执行段。若单段预计节省至少 512 token，且超过最大的旧回合区间估值，命令会引导模型查看该段所在页，获取最新计划。否则优先把旧回合候选随指令发送给模型。没有合适的候选时只在本地提示。折叠会改变 KV 缓存前缀，宜在完成阶段性任务后成批执行。
+`/fold` 仅在空闲时执行。例如 `/fold 整理后端验证过程，保留上线限制`。命令发送简短的整理要求和用户指定的侧重点，模型再调用 `context_status({"view":"recommended"})` 查看当前分支，不把历史问答摘录复制到新的用户消息中。
+
+没有值得整理的候选、`fold_context` 未启用或预估容量不足时，命令只在本地提示。若仅禁用了 `context_status`，命令最多提供两个完整旧回合或连续区间的起止 ID 和回合数。无法确认范围时应保留原文。
 
 | 工具 | 作用 |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `context_status` | 查看用量、可折叠执行段（`segments`）、当前请求工具组（`groups`）、完整旧回合（`spans` 和 `candidates`）、保护声明及提要。三类候选可能覆盖同一条记录，估值不能相加。 |
+| `context_status` | `view:"recommended"` 跨历史筛选整理机会。默认视图还列出执行段、当前请求工具组、完整旧回合、保护声明及提要。三类候选可能覆盖同一条记录，估值不能相加。 |
 | `fold_context` | 串行校验连续范围、提要名和预计净节省。`core` 留在活跃窗口中，`body` 保存详细笔记。提交时重新计算标记、缩短后的调用、助手正文和工具结果；同批共享开销只算一次，不计无关调用。无净节省不提交。 |
-| `recall_context` | `{}` 列出提要，`name` 读取笔记和文件清单，配合 `view:"focus"` 只看已选原句，配合 `view:"index"` 查看来源索引。`query` 检索历史文本，`sources` 核对指定原文。 |
+| `recall_context` | `{}` 列出提要，`namePrefix` 按名称前缀筛选，`name` 读取笔记和文件清单，配合 `view:"focus"` 只看已选原句，配合 `view:"index"` 查看来源索引。`query` 检索历史文本，`sources` 核对指定原文。 |
 | `manage_context` | 通过 `ops` 批量固定或解除固定，指定一次性使用，或请求移出已消费的工具结果。提交后可在 `context_status.protections` 核对保护范围。 |
 
 `projectedTokens` 按可见文本、工具参数和消息封装估算，每张图片按 1200 token 计。`details`、用量元数据和图片编码长度不参与决策。估值不等于服务端用量。`projectedChars` 与 `estimateFoldAfterChars` 仍返回 JSON 字符数。自动预览默认关闭。
+
+### 如何选择折叠范围
+
+优先保留仍影响下一步判断的证据、限制和未决事项。若过时的草稿容易与定稿混淆，即使节省不多，也可以先整理。长任务中，普通日志宜等到同批预计能省约 10,000 token 时集中处理。这是参考值，不是最低要求。
+
+`view:"recommended"` 每页最多列出 8 项，预估容量不足时最多 1 项。`totalRecommendations` 是所有页的推荐数。推荐项的预计净节省至少为 512 token，低于这个值的执行段仍可在 `view:"segments"` 中查看。是否已完工、能否移出原文由模型判断。
+
+- `segment`：保留请求和答复，只整理工具结果及可归档的写入参数。
+- `turn`：移出整个旧回合。若带有 `alternative`，可以改选其中一个执行段。两者互斥。
+- `span`：同一连续组中多个单独收益较低的旧回合。用 `view:"all"` 和 `inspectAllOffset` 对照 `candidates`，逐轮核对后再决定是否合并。首尾摘录不能代表中间的要求。
+
+`independentSavings` 只统计完整旧回合之外的执行段。`wholeSavings` 按可连续折叠的整轮区间估算，二者相加为 `workingSet.estimatedSavings`。不能据此推断所有工作都已完成。
+
+`affectedSuffix` 是从预计最早改写的消息到当前投影末尾的 token 数。排序分值为 `estimatedSavings / (1 + affectedSuffix / projectedTokens)`。同样的收益下，较晚的改写优先；更早的改写需要更大的收益才能排在前面。一次整理多项时，重叠的后缀只看最大值。这个估值不等于服务端 KV 缓存的实际损失。
+
+### 跨页选择交错的话题
+
+假设 A、C 是仓库方案的草稿和评审，B、D 是计费问题。若 A 和 C 分属不同的 `run`，可在同一条助手回复中分别调用两次 `fold_context`，各写一份能独立理解的提要。不要用 A 的起点和 C 的终点包住 B。即使话题不同，也应检查 B 中是否包含对 A 的更正。
+
+```json
+{"view":"recommended","limit":4}
+```
+
+若首页返回 `nextOffset:4`，继续调用 `context_status`：
+
+```json
+{"view":"recommended","plan":"首页返回的计划 ID","offset":4,"limit":4}
+```
+
+若两页分别列出 `s2` 和 `s9`，可用同一个 `plan` 发出以下两次独立调用：
+
+```json
+{"plan":"首页返回的计划 ID","targets":["s2"],"name":"仓库-草稿","core":"快速路径是草案，未获批准。跨日计费尚待核对，不能据此上线。"}
+```
+
+```json
+{"plan":"首页返回的计划 ID","targets":["s9"],"name":"仓库-评审","core":"评审采用分段路径，快速路径有重复计费风险。仅验证了单区离线回放，跨区切换前须核对联签。"}
+```
+
+`recall_context({"namePrefix":"仓库-"})` 按首条来源的先后顺序列出匹配提要的 `core`，不按折叠顺序排列。前缀区分大小写，只可另传 `cursor`、`limit`。名称由模型指定，插件不自动判定话题归属。此列表不包含插话原文，核对更正可用 `{"role":"user","reverse":true,"maxHits":5}` 或按来源查询 `view:"timeline"`。
+
+轮末按调用 ID 逐项核对原始参数、回执和可见投影。某项失效时，其他项仍可独立复核；失败调用和回执的可见成本也计入整批开销。多次折叠共用一次助手消息编辑，签名参数保持原样。宿主逐条持久化，入队成功不表示整批已经落盘。
 
 ### 长任务：按执行段折叠
 
@@ -112,9 +157,11 @@ git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context
 
 若某段带有 `wholeTurn`，且请求和答复都无需留在窗口中，可用其中的 `startId`、`endId` 折叠整轮。若仍需保留答复原文，只折执行段。先折段会使该回合失去整体折叠资格。`bestSegment.offset` 指向不与完整旧回合重叠、预计收益最高的执行段，可用作下次查询的 `offset`。
 
-**查询与分页**：默认 `view:"all"` 返回各类候选、保护声明和最近 4 条提要。`view:"segments"` 只展开执行段，`view:"summary"` 只返回用量和统计，`view:"history"` 按从新到旧的顺序分页列出提要。`offset` 从 0 开始，`limit` 默认 20、最多 50。每次查询都生成新计划，翻页后使用最新的 `plan`。新请求、用户修订、分支切换或压缩会使旧计划失效。
+**查询与分页**：默认 `view:"all"` 返回各类候选、保护声明和最近 4 条提要。`view:"segments"` 按时间顺序列出执行段，`view:"summary"` 只返回用量和统计，`view:"history"` 从新到旧列出提要。`offset` 从 0 开始。除推荐页外，`limit` 默认 20、最多 50。
 
-为避免翻页频繁改写缓存前缀，扩展在折叠时批量缩短过期状态页。当原计划中的执行段已用完或版本失效时，执行段页也会收起；默认页若还有可用的结果 ID 则保留。仅查询不折叠时，过期页正文累计达到 32,000 个 UTF-16 代码单元才清理，最新页保留。受保护、被外部编辑、无指纹或无法核验的结果不参与清理。修改参数的工作集记录使用版本 2，重放时按原始配对结果核对替换内容。
+`recommended` 和 `segments` 支持用原视图、原 `plan` 和 `nextOffset` 续页。续页复核候选，保持计划内的顺序和编号。候选变动时，省略 `plan` 重新查询并核对新编号。任何不带 `plan` 的查询都会替换先前的计划。新请求、用户修订、分支切换或压缩会使旧计划失效。
+
+折叠时只清理最早折叠目标及其后的过期状态页，避免为清理旧查询而提前改写缓存前缀。仅查询不折叠时，过期页正文累计达到 32,000 个 UTF-16 代码单元才清理。保留当前计划的续页、推荐涉及的旧回合，以及受保护、被外部编辑或无法核验的结果。修改参数的工作集记录使用版本 2，重放时按原始配对结果核对替换内容。
 
 ### 草稿和结论写在同一条记录里
 

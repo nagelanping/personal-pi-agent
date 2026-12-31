@@ -1279,6 +1279,10 @@ test("context-manager compatibility with installed Pi", async () => {
 
       // Mixed work turn: an unrelated large toolCall on the same assistant turn must not
       // count as fold overhead and block an otherwise net-saving fold.
+      ePush({
+        type: "message",
+        message: { role: "user", content: "work and fold", timestamp: es },
+      });
       const mixedRes = await tools
         .get("fold_context")
         .definition.execute(
@@ -1294,10 +1298,6 @@ test("context-manager compatibility with installed Pi", async () => {
           edgeCtx,
         );
       assert.ok(!mixedRes.isError);
-      ePush({
-        type: "message",
-        message: { role: "user", content: "work and fold", timestamp: es },
-      });
       const mixedAssistant = ePush({
         type: "message",
         message: {

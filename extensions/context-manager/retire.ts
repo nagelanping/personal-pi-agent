@@ -9,7 +9,7 @@ import { isRecord, messageText, toolText, type Payload } from "./shared.ts";
  * A single page turn should not ordinarily invalidate the provider prefix. */
 export function retireStatus(
   ctx: ExtensionContext, event: TurnEndEvent, drafts: SessionBoundaryDraft[],
-  protectedIds: ReadonlySet<string>, latest: string, folded: boolean, exhausted: boolean,
+  protectedIds: ReadonlySet<string>, latest: string, folded: ReadonlySet<string> | undefined, exhausted: boolean,
 ) {
   const branch = ctx.sessionManager.getBranch();
   const projection = { ...ctx.sessionManager.buildSessionProjection(), entries: event.context.contextEntries };
@@ -22,16 +22,23 @@ export function retireStatus(
     Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text" &&
     result.details.fingerprint === fingerprint(result.content) &&
     isDeepStrictEqual(views.get(id), [result])));
-  const current = statuses.find(({result}) => isRecord(result.details) && result.details.plan === latest);
+  const current = statuses.findLast(({result}) => isRecord(result.details) && result.details.plan === latest);
   if (!current) return;
-  const stale = statuses.filter(item => !event.toolResultEntryIds.includes(item.id) && (item !== current || exhausted));
+  const stale = statuses.filter(item => !event.toolResultEntryIds.includes(item.id) &&
+    (exhausted || !isRecord(item.result.details) || item.result.details.plan !== latest));
   if (!folded) {
     if (!event.toolResultEntryIds.includes(current.id) ||
         !event.toolResults.some(r => r.toolName === "context_status" && r.toolCallId === current.call.id &&
           !r.isError && isRecord(r.details) && r.details.plan === latest) ||
         stale.reduce((n, item) => n + messageText(item.result).length, 0) < 32_000) return;
   }
-  for (const { id } of stale) {
+  // Cleaning an old status must not turn a tail-only fold into an early
+  // prefix rewrite. Leave those pages for a later, wider cleanup.
+  const start = folded ? branch.findIndex(e => folded.has(e.id)) : 0;
+  const eligible = new Set(stale.map(item => item.id));
+  if (start < 0 || !eligible.size) return;
+  for (const { id } of branch.slice(start)) {
+    if (!eligible.has(id)) continue;
     drafts.push({type:"context_edit", targetId:id, replacement:{
       content:toolText(`[Result dropped; obsolete context_status ${id}]`),
     }});
@@ -59,8 +66,8 @@ function recoveryHint(id: string, call: Payload, result: Payload) {
     }
     if (args.query !== undefined || args.terms !== undefined || args.session !== undefined || args.sources || args.view || args.role || args.tool)
       return `repeat recall_context call ${call.id}`;
-    const { name, cursor, limit } = args;
-    return `recall_context(${JSON.stringify({ name, cursor, limit })})`;
+    const { name, namePrefix, cursor, limit } = args;
+    return `recall_context(${JSON.stringify({ name, namePrefix, cursor, limit })})`;
   }
   return `recall_context(${JSON.stringify({ sources: [id] })})`;
 }

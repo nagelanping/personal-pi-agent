@@ -3,7 +3,9 @@ import test from 'node:test';
 import { hostModuleURL } from './pi-test-host.mjs';
 import { registerFold, listSynopses } from '../fold.ts';
 import { registerRecall } from '../recall.ts';
+import { operationState } from '../operations.ts';
 const { buildSessionProjection } = await import(hostModuleURL('core/session-manager.js'));
+const { validateToolArguments } = await import(hostModuleURL('../../pi-ai/dist/utils/validation.js'));
 const text = text => ({type:'text', text});
 const call = (id, name, args) => ({type:'toolCall', id, name, arguments:args});
 const result = (c, content, isError=false) => ({role:'toolResult',toolName:c.name,toolCallId:c.id,isError,content});
@@ -49,7 +51,7 @@ function host(autoPreview = true, delivered) {
   const branch = [], tools = new Map(), hooks = new Map();
   let commits = 0;
   const pi = { registerTool:t=>tools.set(t.name,t), registerCommand(){}, on:(name,f)=>hooks.set(name,f) };
-  registerFold(pi, { autoPreview, delivered, onCommitted(){ commits++; } });
+  registerFold(pi, { autoPreview, delivered, validateToolArguments, onCommitted(){ commits++; } });
   registerRecall(pi);
   const project = () => buildSessionProjection(branch);
   const ctx = {sessionManager:{getBranch:()=>branch,buildSessionProjection:project,getSessionId:()=> 's'},ui:{notify(){}},getContextUsage:()=>null};
@@ -74,7 +76,7 @@ function host(autoPreview = true, delivered) {
     assert.equal(response.details?.queued, true, response.content[0].text);
     end(event([c],[{...result(c,response.content),details:response.details}])).forEach(add);
   }
-  return {ctx,branch,add,msg,project,invoke,status,event,end,manage,commits:()=>commits};
+  return {ctx,branch,add,msg,project,invoke,status,event,end,manage,tools,commits:()=>commits};
 }
 
 test('M2.1: branch and task claims survive restart and gate old ranges and groups',async()=>{
@@ -296,6 +298,257 @@ test('T5: persisted notes without result edits do not count as completed folds',
   assert.equal(status.completedFolds,0);
   assert.equal(status.synopses[0].status,'partial');
   assert.equal(h.project().entries.find(e=>e.sourceEntry.id===id).messages[0].content[0].text,data);
+});
+
+// Queue direct calls against one plan. Pi can deliver the receipts out of order.
+async function batch(h, count = 3, options = {}) {
+  const paths = ['C:\\工作\\评审.txt', '\\\\服务器\\共享\\核对.md', '/home/用户/规则.txt'];
+  const sources = [];
+  for (let i=0; i<count; i++) {
+    const c = call(`read-${i}`, 'read', {path:paths[i]});
+    const value = `约束：第 ${i} 项只在本机验证。\r\n${data}`;
+    const t = h.event([c], [result(c,[text(value)])]);
+    sources.push(t.toolResultEntryIds[0]);
+    h.add({type:'custom_message',customType:'subagent-update',content:`notice ${i}`,display:false});
+  }
+  const s = JSON.parse((await h.invoke('context_status',{view:'recommended'})).content[0].text);
+  assert.equal(new Set(s.recommendations.map(r=>r.run)).size,count);
+  const calls = [], results = [];
+  for (let i=0; i<count; i++) {
+    const c = call(`fold-${i}`, 'fold_context', {
+      plan:s.plan, targets:[`s${i+1}`], name:`part-${i}`, core:`Reviewed ${i}.`,
+      focus:i === 0 ? ['只在本机验证'] : [], ...options[i],
+    });
+    const queued = await h.invoke(c.name,c.arguments,c.id);
+    assert.ok(queued.details?.opId,queued.content[0].text);
+    calls.push(c);
+    results.unshift({...result(c,queued.content),details:queued.details});
+  }
+  const turn = h.event(calls,results);
+  return {turn, calls, sources, paths};
+}
+
+test('one reply folds three independent runs with separate receipts, sources and replay boundaries',async()=>{
+  const h=host(false);
+  const {turn, sources, paths}=await batch(h);
+  const before=h.branch.length;
+  const drafts=h.end(turn);
+  assert.equal(h.commits(),1);
+  assert.equal(drafts.filter(d=>d.targetId===turn.messageEntryId).length,1);
+  assert.equal(drafts.filter(d=>d.customType==='context-manager.workset').length,3);
+  drafts.forEach(h.add);
+  const entries=JSON.parse(JSON.stringify(h.branch));
+  const records=listSynopses(entries);
+  assert.deepEqual(records.map(r=>r.targetIds),sources.map(id=>[id]));
+  assert.deepEqual(records.map(r=>r.files.readFiles[0]),paths);
+  assert.equal(new Set(records.map(r=>r.opId)).size,3);
+  assert.equal(records[0].focusReceipt.id,turn.toolResultEntryIds[2]);
+  const view=id=>h.project().entries.find(e=>e.sourceEntry.id===id).messages[0];
+  assert.match(view(turn.toolResultEntryIds[2]).content[0].text,/第 0 项只在本机验证/);
+  for (const id of turn.toolResultEntryIds.slice(0,2))
+    assert.doesNotMatch(view(id).content[0].text,/只在本机验证/);
+  const blocks=view(turn.messageEntryId).content;
+  assert.equal(blocks[0].text,'keep prose');
+  assert.deepEqual(blocks.slice(1).map(c=>c.arguments.core),records.map(r=>`[inline in synopsis/${r.name}]`));
+  assert.equal(h.project().messages.filter(m=>m.role==='custom').length,3);
+  for (const [i,r] of records.entries()) {
+    const index=await h.invoke('recall_context',{name:r.name,view:'index'});
+    assert.ok(index.content[0].text.includes(sources[i]));
+    assert.ok(!index.content[0].text.includes(sources[(i+1)%3]));
+    const line=`约束：第 ${i} 项只在本机验证。`;
+    const original=await h.invoke('recall_context',{sources:[{entryId:sources[i],block:0,start:1,end:line.length}]});
+    assert.ok(original.content[0].text.endsWith(line),original.content[0].text);
+  }
+  // A crash can persist any prefix, including the one before shared shortening.
+  for (let n=before+1; n<=entries.length; n++) {
+    const part=entries.slice(0,n);
+    const state=operationState(part,buildSessionProjection(part));
+    for (const op of state.recent) {
+      const r=records.find(r=>r.opId===op.opId);
+      const complete=part.some(e=>e.type==='context_edit' && e.targetId===r.targetIds[0]);
+      assert.equal(op.status,complete?'applied':'partial');
+      assert.ok(state.blocked.has(r.targetIds[0]));
+    }
+  }
+});
+
+test('partial batch rejection leaves invalid calls and receipts untouched, even without focus',async()=>{
+  for (const mode of ['duplicate call','duplicate result','duplicate receipt ID','wrong opId','edited receipt',
+    'missing receipt','wrong name','changed arguments','pin','wrong projection','nested','nested receipt']) {
+    const h=host(false);
+    const {turn,calls,sources}=await batch(h,2);
+    const [rid]=turn.toolResultEntryIds;
+    const [receipt]=turn.toolResults;
+    switch (mode) {
+      case 'duplicate call': turn.message.content.push(structuredClone(calls[1])); break;
+      case 'duplicate result': turn.toolResults.push(structuredClone(receipt)); break;
+      case 'duplicate receipt ID': turn.toolResultEntryIds.push(rid); break;
+      case 'wrong opId': receipt.details.opId='not ours'; break;
+      case 'edited receipt': turn.entries.push({type:'context_edit',targetId:rid,replacement:{content:[text('external')]}}); break;
+      case 'missing receipt': turn.toolResultEntryIds.shift(); break;
+      case 'wrong name': receipt.toolName='write'; break;
+      case 'changed arguments': calls[1].arguments.core='different decision'; break;
+      case 'pin': turn.entries.push({type:'custom',customType:'context-manager.retention',data:{version:1,opId:'pin',
+        items:[{id:sources[1],action:'pin',owner:'user',scope:'branch'}]}}); break;
+      case 'wrong projection': turn.context.contextEntries.find(e=>e.sourceEntry.id===rid).messages=
+        [{...receipt,content:[text('replacement')]}]; break;
+      case 'nested': calls[1].parentToolCallId='parent'; break;
+      case 'nested receipt': receipt.parentToolCallId='parent'; break;
+    }
+    const drafts=h.end(turn);
+    drafts.forEach(h.add);
+    assert.deepEqual(listSynopses(h.branch).map(r=>r.name),['part-0'],mode);
+    assert.ok(!drafts.some(d=>d.targetId===sources[1]),mode);
+    const assistant=h.project().entries.find(e=>e.sourceEntry.id===turn.messageEntryId).messages[0];
+    assert.deepEqual(assistant.content[2],calls[1],mode);
+  }
+});
+
+test('same-turn correction, session switch and abort invalidate all queued runs',async()=>{
+  for (const mode of ['revision','session','abort','no preview','missing IDs']) {
+    const h=host(false);
+    const {turn}=await batch(h,2);
+    if (mode==='revision') turn.entries.push({type:'context_edit',targetId:'e0',replacement:{content:'revised'}});
+    if (mode==='session') h.ctx.sessionManager.getSessionId=()=> 'other';
+    if (mode==='abort') turn.outcome='aborted';
+    if (mode==='no preview') delete turn.context;
+    if (mode==='missing IDs') delete turn.toolResultEntryIds;
+    assert.deepEqual(h.end(turn),[],mode);
+    assert.equal(h.commits(),0);
+  }
+});
+
+test('unrelated plugin prose, opaque arguments and failed fold costs survive batch accounting',async()=>{
+  const h=host(false);
+  const {turn,calls}=await batch(h,2);
+  calls[1].thoughtSignature='signed';
+  const content=[text('upstream edit'),...calls];
+  turn.entries.push({type:'context_edit',targetId:turn.messageEntryId,replacement:{content}});
+  turn.context.contextEntries.find(e=>e.sourceEntry.id===turn.messageEntryId).messages=[{...turn.message,content}];
+  const duplicate=await h.invoke('fold_context',{...calls[0].arguments,name:'duplicate'},calls[0].id);
+  assert.match(duplicate.content[0].text,/duplicate fold call ID/);
+  h.end(turn).forEach(h.add);
+  const edited=h.project().entries.find(e=>e.sourceEntry.id===turn.messageEntryId).messages[0].content;
+  assert.equal(edited[0].text,'upstream edit');
+  assert.match(edited[1].arguments.core,/inline in synopsis/);
+  assert.deepEqual(edited[2],calls[1]);
+  assert.equal(listSynopses(h.branch).length,2);
+  for (const toolName of ['fold_context','write']) {
+    const large=host(false);
+    const {turn:failure}=await batch(large,2);
+    failure.toolResults[0].isError=true;
+    failure.toolResults[0].toolName=toolName;
+    failure.toolResults[0].content=[text(data.repeat(2))];
+    assert.deepEqual(large.end(failure),[]);
+    assert.equal(large.commits(),0);
+  }
+});
+
+test('Pi coerces a copy of arguments; the stored raw call still has to match at commit',async()=>{
+  for (const changed of [false,true]) {
+    const h=host(false), read=call('read-1','read',{path:'C:\\工作\\说明.txt'});
+    const [source]=h.event([read],[result(read,[text(`约束：只读。\r\n${data}`)])]).toolResultEntryIds;
+    const {plan}=await h.status();
+    const raw=call('review','fold_context',{plan,targets:'s1',name:'test',core:'Read only.',
+      focus:[{entryId:source,block:'0',literal:'只读'}]});
+    const message={role:'assistant',stopReason:'toolUse',content:[raw]};
+    const messageEntryId=h.msg(message);
+    const args=validateToolArguments(h.tools.get('fold_context'),raw);
+    assert.deepEqual(args.targets,['s1']);
+    assert.equal(args.focus[0].block,0);
+    const queued=await h.invoke(raw.name,args,raw.id);
+    assert.ok(queued.details?.opId);
+    const r={...result(raw,queued.content),details:queued.details};
+    const rid=h.msg(r);
+    if (changed) raw.arguments.targets='s2';
+    h.end({outcome:'completed',message,messageEntryId,toolResults:[r],toolResultEntryIds:[rid],entries:[],
+      context:{contextEntries:h.project().entries}}).forEach(h.add);
+    assert.equal(listSynopses(h.branch).length,changed?0:1);
+    assert.equal(raw.arguments.focus[0].block,'0');
+  }
+});
+
+test('a tool_call hook cannot redirect a coerced segment selection',async()=>{
+  const h=host(false);
+  for (const id of ['a','b']) {
+    const c=call(id,'read',{path:`${id}.txt`});
+    h.event([c],[result(c,[text(data)])]);
+    h.add({type:'custom_message',customType:'subagent-update',content:'boundary',display:false});
+  }
+  const {plan,segments}=await h.status();
+  assert.equal(segments.length,2);
+  const raw=call('review','fold_context',{plan,targets:'s1',name:'redirect',core:'First task only.'});
+  const message={role:'assistant',stopReason:'toolUse',content:[raw]};
+  const messageEntryId=h.msg(message);
+  const args=validateToolArguments(h.tools.get(raw.name),raw);
+  args.targets[0]='s2';
+  const out=await h.invoke(raw.name,args,raw.id);
+  assert.equal(out.isError,true);
+  assert.match(out.content[0].text,/differ from the recorded call/);
+  const r={...result(raw,out.content,true),details:out.details};
+  const rid=h.msg(r);
+  assert.deepEqual(h.end({outcome:'completed',message,messageEntryId,toolResults:[r],
+    toolResultEntryIds:[rid],entries:[],context:{contextEntries:h.project().entries}}),[]);
+  assert.equal(listSynopses(h.branch).length,0);
+});
+
+test('interleaved topics on separate pages keep independent provenance and source order',async()=>{
+  const h=host(false), sources=[], requests=[];
+  for (const [i,topic] of ['仓库','计费','仓库','计费'].entries()) {
+    requests.push(h.msg({role:'user',content:`${topic} ${i}：${i===1?'更正：仓库仅限离线。':'核对资料'}`}));
+    const read=call(`read-${i}`,'read',{path:`${topic}-${i}.txt`});
+    sources.push(h.event([read],[result(read,[text(`${topic} 原文 ${i}\r\n${data}`)])]).toolResultEntryIds[0]);
+  }
+  const page=async args=>{
+    const c=call(`page-${h.branch.length}`,'context_status',{view:'recommended',limit:1,...args});
+    const out=await h.invoke(c.name,c.arguments,c.id);
+    assert.ok(!out.isError,out.content[0].text);
+    h.end(h.event([c],[{...result(c,out.content),details:out.details}])).forEach(h.add);
+    return JSON.parse(out.content[0].text);
+  };
+  const initial=await page({});
+  const {plan}=initial;
+  const seen=[...initial.recommendations];
+  for(let offset=initial.nextOffset;offset!==null;){
+    const next=await page({plan,offset});
+    assert.equal(next.plan,plan);
+    seen.push(...next.recommendations);
+    offset=next.nextOffset;
+  }
+  assert.equal(new Set(seen.map(r=>r.id)).size,4);
+  const id=i=>seen.find(r=>r.request===requests[i]).id;
+  const mixed=await h.invoke('fold_context',{plan,targets:[id(0),id(2)],name:'merged',core:'wrong'});
+  assert.match(mixed.content[0].text,/one run/);
+  const calls=[],results=[];
+  for(const i of [2,0]){
+    const c=call(`save-${i}`,'fold_context',{plan,targets:[id(i)],name:`仓库-${i}`,core:i===0?'初稿，尚未采纳。':'更正后仅离线。'});
+    const out=await h.invoke(c.name,c.arguments,c.id);
+    assert.ok(out.details?.opId,out.content[0].text);
+    calls.push(c);results.push({...result(c,out.content),details:out.details});
+  }
+  h.end(h.event(calls,results)).forEach(h.add);
+  const view=id=>h.project().entries.find(e=>e.sourceEntry.id===id).messages[0];
+  for(const id of [...requests,sources[1],sources[3]])assert.deepEqual(view(id),h.branch.find(e=>e.id===id).message);
+  assert.deepEqual(listSynopses(h.branch).map(r=>r.targetIds),[[sources[2]],[sources[0]]]);
+  const expired=await h.invoke('context_status',{view:'recommended',plan,offset:1});
+  assert.ok(expired.isError);
+  const second=await page({limit:2});
+  assert.notEqual(second.plan,plan);
+  const other=call('other','fold_context',{plan:second.plan,targets:[second.recommendations[0].id],name:'计费-1',core:'另一个话题'});
+  const saved=await h.invoke(other.name,other.arguments,other.id);
+  assert.ok(saved.details?.opId);
+  h.end(h.event([other],[{...result(other,saved.content),details:saved.details}])).forEach(h.add);
+  const resumed=host(false);
+  resumed.branch.splice(0,1,...JSON.parse(JSON.stringify(h.branch)));
+  const recall=async args=>(await resumed.invoke('recall_context',args)).content[0].text;
+  const related=await recall({namePrefix:'仓库-'});
+  assert.match(related,/intervening.*corrections[\s\S]*仓库-0[\s\S]*初稿[\s\S]*仓库-2[\s\S]*仅离线/);
+  assert.doesNotMatch(related,/计费|另一个话题/);
+  assert.match(await recall({namePrefix:'计费-'}),/另一个话题/);
+  assert.match(await recall({namePrefix:'仓库-',name:'仓库-2'}),/Error/);
+  // Limit the selected source, not the page that also contains later messages.
+  assert.match(await recall({sources:[{entryId:sources[0],block:0,start:1,end:7}],view:'timeline'}),/更正：仓库仅限离线/);
+  for(const i of [0,2])assert.ok((await recall({sources:[sources[i]]})).includes(`仓库 原文 ${i}`));
 });
 
 test('T1: uncertain write stays separate from agent notes in the projected result',async()=>{
