@@ -33,16 +33,16 @@ type MarkdownCache = Leaf & {
   options: MarkdownOptions;
   defaultTextStyle?: DefaultTextStyle;
   cachedTokens?: WeakRef<{ tokens: Token[] }>;
-  renderToken(token: Token, width: number, next?: string): string[];
+  renderToken(token: Token, width: number, next?: string, style?: unknown): string[];
 };
-type Row = { skip: number; hardBreak: boolean; gap: string };
+type Row = { skip: number; hardBreak: boolean; text: string; hiddenIndent: string };
 
 // Use Pi's inline formatting (including link labels, transformations and math),
 // not the raw assistant message. Only lists and quotes wrap inside renderToken.
 function* logicalLines(leaf: Leaf, markdown: boolean) {
   if (!markdown) {
     for (const text of leaf.cachedText.replaceAll("\t", "   ").split(/\r\n?|\n/)) {
-      yield { text: plain(text), indent: "", hanging: false };
+      yield { text: plain(text), codePrefix: undefined, hanging: false };
     }
     return;
   }
@@ -61,16 +61,24 @@ function* logicalLines(leaf: Leaf, markdown: boolean) {
     tokens = parser.cachedTokens?.deref()?.tokens;
   }
   if (!tokens) return;
+  // Unwrap prose in lists/quotes without stretching nested rules, tables or
+  // equations. Pi already subtracts the bullet/border width on the way down.
+  const render = parser.renderToken.bind(parser);
+  let extra = 0;
+  parser.renderToken = (token, columns, next, style) => {
+    const fixed = token.type === "hr" || token.type === "table" || token.type === "latexBlock";
+    return render(token, fixed ? Math.max(1, columns - extra) : columns, next, style);
+  };
   for (const [i, token] of tokens.entries()) {
     const hanging = token.type === "list" || token.type === "blockquote";
-    const columns = hanging ? Math.max(width, token.raw.length * 2 + 16) : width;
-    const lines = parser.renderToken(token, columns, tokens[i + 1]?.type);
+    extra = hanging ? Math.max(0, token.raw.length * 2 + 16 - width) : 0;
+    const lines = parser.renderToken(token, width + extra, tokens[i + 1]?.type);
     for (const line of lines) {
       for (const part of line.split(/\r\n?|\n/)) {
         const text = plain(part);
-        const code = /^(?:│ | )*\t/.exec(text);
-        const indent = code ? code[0].slice(0, -1) + plain(md.theme.codeBlockIndent ?? "  ") : "";
-        yield { text: code ? text.slice(code[0].length) : text, indent, hanging };
+        const code = /^((?:│ | )*)\t/.exec(text);
+        const content = code ? text.slice(code[0].length) : hanging ? text.trimEnd() : text;
+        yield { text: content, codePrefix: code?.[1], hanging };
       }
     }
   }
@@ -81,6 +89,7 @@ function* logicalLines(leaf: Leaf, markdown: boolean) {
 // of indentation before an overlong word. Never guess from terminal width.
 function mapRows(leaf: Leaf, markdown: boolean): Row[] | undefined {
   const pad = markdown ? leaf.paddingX : Math.min(leaf.paddingX, Math.floor((leaf.cachedWidth - 1) / 2));
+  const codeIndent = markdown ? plain((leaf as MarkdownCache).theme.codeBlockIndent ?? "  ") : "";
   const rows: Row[] = [];
   const end = leaf.cachedLines.length - leaf.paddingY;
   for (const line of logicalLines(leaf, markdown)) {
@@ -91,18 +100,27 @@ function mapRows(leaf: Leaf, markdown: boolean): Row[] | undefined {
       const index = leaf.paddingY + rows.length;
       if (index >= end) return;
       const painted = plain(leaf.cachedLines[index]).slice(pad).trimEnd();
-      // When the indent alone exceeds the width, Pi can drop it entirely.
-      let prefix = first && painted.startsWith(line.indent) ? line.indent : "";
-      if (first && painted === line.indent.trimEnd()) prefix = painted;
-      if (!first && line.hanging) prefix = /^(?:│(?: |$)| )*/.exec(painted)![0];
+      let prefix = "";
+      if (first && line.codePrefix !== undefined) {
+        // Pi can drop an over-wide indent before adding the list/quote prefix.
+        const indent = line.codePrefix + codeIndent;
+        if (painted.startsWith(indent) || painted === indent.trimEnd()) prefix = indent;
+        else if (painted.startsWith(line.codePrefix)) prefix = line.codePrefix;
+      } else if (!first && line.hanging) {
+        prefix = /^(?:│(?: |$)| )*/.exec(painted)![0];
+      }
       const part = painted.slice(prefix.length);
       const gap = text.startsWith(part, cursor) ? "" : /^\s*/.exec(text.slice(cursor))![0];
       cursor += gap.length;
       if (!text.startsWith(part, cursor)) return;
-      rows.push({ skip: pad + visibleWidth(prefix), hardBreak: first, gap });
+      // A wrap consumes spaces at the end of the preceding row. Give them
+      // back to that row so a partial selection can start inside the gap.
+      if (!first && gap) rows[rows.length - 1].text += gap;
+      rows.push({ skip: pad + visibleWidth(prefix), hardBreak: first, text: part, hiddenIndent: first ? gap : "" });
       cursor += part.length;
       first = false;
     } while (cursor < text.length);
+    rows[rows.length - 1].text += line.text.slice(cursor);
   }
   return rows.length === end - leaf.paddingY ? rows : undefined;
 }
@@ -136,19 +154,29 @@ function visit(component: unknown, top: number, left: number, height: number | u
 
 // Pi also queries the selection before a manual copy. Cached line arrays are
 // immutable and replaced on edits or resize; don't retain the message itself.
-const mappedRows = new WeakMap<string[], Row[]>();
+const mappedRows = new WeakMap<string[], Row[] | null>();
 
-function cleanSelection(ui: Viewport, native: string) {
+function cleanSelection(ui: Viewport, native: string | undefined, warn: (error: unknown) => void) {
   const bounds = ui.getSelectionBounds();
   if (!bounds?.start.scrollView) return native;
   const { start, end } = bounds;
-  const pieces = native.split("\n");
+  // Pi trims every selected row, even when the selection ends in the middle
+  // of the text. A selection of real spaces alone can therefore be undefined.
+  const pieces = (native ?? "").split("\n");
   if (pieces.length !== end.row - start.row + 1) return native;
   const separators: string[] = pieces.map((_, i) => i ? "\n" : "");
   visit(bounds.start.scrollView.child, 0, 0, undefined, bounds, (leaf, markdown, top, left) => {
-    const rows = mappedRows.get(leaf.cachedLines) ?? mapRows(leaf, markdown);
+    let rows = mappedRows.get(leaf.cachedLines);
+    if (rows === undefined) {
+      try {
+        rows = mapRows(leaf, markdown) ?? null;
+      } catch (error) {
+        rows = null;
+        warn(error);
+      }
+      mappedRows.set(leaf.cachedLines, rows);
+    }
     if (!rows) return;
-    mappedRows.set(leaf.cachedLines, rows);
     const from = Math.max(start.row, top);
     const to = Math.min(end.row, top + rows.length - 1);
     for (let row = from; row <= to; row++) {
@@ -158,13 +186,15 @@ function cleanSelection(ui: Viewport, native: string) {
     }
     for (let row = from; row <= to; row++) {
       const i = row - start.row;
-      const { skip, hardBreak, gap } = rows[row - top];
+      const { skip, hardBreak, text, hiddenIndent } = rows[row - top];
       const source = ui.getSelectionSourceLine({ ...start, row });
       const columns = ui.getSelectionColumns(source, row, bounds);
-      const remove = Math.max(0, left + skip - columns.start);
-      if (remove) pieces[i] = sliceByColumn(pieces[i], remove, columns.end - columns.start, true);
+      const x = left + skip;
+      const begin = Math.max(0, columns.start - x);
+      const limit = row === end.row ? columns.end - x : Infinity;
+      pieces[i] = sliceByColumn(text, begin, limit - begin, true);
+      if (hiddenIndent && pieces[i] && columns.start === 0) pieces[i] = hiddenIndent + pieces[i];
       if (i && !hardBreak) separators[i] = "";
-      if (gap && pieces[i] && (i || (hardBreak && columns.start === 0))) pieces[i] = gap + pieces[i];
     }
   });
   return pieces.map((piece, i) => separators[i] + piece).join("");
@@ -182,14 +212,21 @@ export default function fullscreenCopy(pi: ExtensionAPI) {
       return;
     }
     let active = true;
+    let warned = false;
+    function warn(error: unknown) {
+      if (warned) return;
+      warned = true;
+      ctx.ui.notify(`fullscreen-copy：无法还原的内容将使用原生复制。${String(error)}`, "warning");
+    }
     function copy(this: Viewport) {
       const native = original.call(this);
-      if (!active || !native) return native;
+      if (!active) return native;
       try {
-        return cleanSelection(this, native) || undefined;
+        // Never turn a native selection into "no selection": manual copy
+        // would then copy the entire last assistant reply instead.
+        return cleanSelection(this, native, warn) || native;
       } catch (error) {
-        active = false;
-        ctx.ui.notify(`fullscreen-copy：已恢复原生复制。${String(error)}`, "warning");
+        warn(error);
         return native;
       }
     }

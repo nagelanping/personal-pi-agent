@@ -14,10 +14,10 @@ const example = "机主，已确认 Pi 的 `/copy` 取的是最近一条助手�
 const assistant = (text, theme = getMarkdownTheme()) =>
   new AssistantMessageComponent({ role: "assistant", content: [{ type: "text", text }] }, true, theme);
 
-function install(t, mode = "tui") {
+function install(t, mode = "tui", notify = assert.fail) {
   const hooks = {};
   fullscreenCopy({ on: (name, hook) => { hooks[name] = hook; } });
-  const start = mode => hooks.session_start({}, { mode, ui: { notify: assert.fail } });
+  const start = mode => hooks.session_start({}, { mode, ui: { notify } });
   const stop = () => hooks.session_shutdown({ reason: "reload" });
   t.after(stop);
   start(mode);
@@ -89,6 +89,68 @@ test("user paragraphs, hard breaks, multiple spaces and repeated text survive re
   }
 });
 
+test("manual copy keeps an active selection when it covers only a visual line break", async t => {
+  install(t);
+  const { ui, drag, clipboard } = screen(14, assistant("abcdefghijklmn"));
+  ui.setCopyOnSelect(false);
+  drag(1, 13, 2, 0);
+  // Pi falls back to copying the entire last reply if this check fails.
+  assert.equal(ui.hasActiveSelection(), true);
+  await ui.copyActiveSelectionToClipboard();
+  assert.deepEqual(clipboard, ["\n"]);
+});
+
+test("selected spaces survive Pi's trimEnd, but right padding does not", t => {
+  install(t);
+  const { drag, clipboard, select } = screen(32, assistant("alpha    beta\nnext\n\n```py\na  \n  b\n```"));
+  drag(1, 1, 1, 8);
+  drag(1, 8, 1, 6);
+  assert.deepEqual(clipboard, ["alpha   ", "   "]);
+  assert.equal(select(1, 0, 1, 31), "alpha    beta");
+  assert.equal(select(1, 16, 1, 31), undefined);
+  assert.equal(select(5, 0, 6, 31), "a  \n  b");
+});
+
+test("a selection starting inside or past a wrapped code indent clips that indent", t => {
+  install(t);
+  const { drag, lines, clipboard } = screen(14, assistant("```py\n    abcdefghijklmnopqrstuvwxyz\n```"));
+  assert.equal(lines[2], "");
+  drag(2, 12, 3, 3);
+  drag(3, 3, 2, 5);
+  drag(2, 0, 3, 3);
+  assert.deepEqual(clipboard, ["abc", "  abc", "    abc"]);
+});
+
+test("quoted and listed rules or tables do not break copying nearby paragraphs", t => {
+  install(t);
+  const text = "abcdefghijklmn";
+  for (const block of ["> quote\n>\n> ---", "- item\n\n  ---", "> | A | B |\n> |---|---|\n> | first column | two |"]) {
+    const { lines, select } = screen(14, assistant(`${text}\n\n${block}\n\n${text}`));
+    assert.equal(select(1, 0, 2, 13), text);
+    assert.equal(select(lines.length - 2, 0, lines.length - 1, 13), text);
+  }
+});
+
+test("a failing re-lex falls back for that component only and is not retried on the same frame", t => {
+  const warnings = [];
+  install(t, "tui", message => warnings.push(message));
+  let calls = 0;
+  const md = new Markdown("original", 1, 0, getMarkdownTheme(), undefined, {
+    transform(text) {
+      if (++calls > 1) throw new Error("failed to re-lex");
+      return text;
+    },
+  });
+  const { select } = screen(14, md, assistant("abcdefghijklmn"));
+  md.cachedTokens = undefined;
+  assert.equal(select(0, 0, 0, 13), " original");
+  assert.equal(select(0, 0, 3, 13), " original\n\nabcdefghijklmn");
+  assert.equal(select(2, 0, 3, 13), "abcdefghijklmn");
+  assert.equal(calls, 2);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /failed to re-lex/);
+});
+
 test("fenced code loses only display indentation, even around blank rows and long identifiers", t => {
   install(t);
   const body = "if ready:\n    first = very_long_tag_for_this_line\n    if second:\n        return True\n\nmore(things)";
@@ -115,6 +177,21 @@ test("code selected inside a list or quote is independent of the surrounding ind
       const opening = lines.findIndex(line => line.endsWith("```py"));
       assert.equal(select(opening + 1, 0, lines.length - 2, width - 1), body);
     }
+  }
+});
+
+test("deep code indentation can disappear while its list or quote prefix stays on screen", t => {
+  install(t);
+  const intro = "abcdefghijklmnop";
+  const body = "        return something";
+  for (const prefix of ["- item\n\n  ", "> "]) {
+    const code = ("```py\n" + body + "\n```").replaceAll("\n", "\n" + prefix.slice(-2));
+    const { lines, drag, clipboard } = screen(12, assistant(`${intro}\n\n${prefix}${code}`));
+    const opening = lines.findIndex(line => line.endsWith("```py"));
+    drag(1, 0, 2, 11);
+    drag(opening + 1, 0, lines.length - 2, 11);
+    drag(opening + 1, 4, opening + 1, 6);
+    assert.deepEqual(clipboard, [intro, body, "etu"]);
   }
 });
 
