@@ -394,7 +394,7 @@ test("context-manager compatibility with installed Pi", async () => {
       "utf8",
     ).replaceAll("\r\n", "\n");
     const patchedContext = installedSource("context.ts");
-    for (const version of ["26.0.2", "27.0.0", "27.0.1"]) {
+    for (const version of ["26.0.2", "27.0.0", "27.0.1", "28.0.0"]) {
       writeManifest(version);
       writeFileSync(subagentContext, "unpatched context");
       for (const source of ["npm:@gotgenes/pi-subagents", "cli"]) {
@@ -415,7 +415,7 @@ test("context-manager compatibility with installed Pi", async () => {
         writeFileSync(subagentPrompts, "unpatched prompts");
         await start();
         assert.match(extensionErrors.pop()?.error ?? "", /prompts patch not detected/);
-        // Only 27.0.0 needs a patched prompts.ts; the installed 27.0.1 uses upstream.
+        // Only 27.0.0 needs a patched prompts.ts.
         continue;
       }
       for (const [name, lineEnding] of [
@@ -1455,6 +1455,7 @@ test("context-manager compatibility with installed Pi", async () => {
         timestamp: seq,
       },
     });
+    const deletion = { type: "context_edit", targetId: foldAssistantEntry.id, replacement: null };
     const nullDraftCheck = await call(
       "turn_end",
       {
@@ -1472,29 +1473,17 @@ test("context-manager compatibility with installed Pi", async () => {
         ],
         messageEntryId: foldAssistantEntry.id,
         toolResultEntryIds: [],
-        entries: [
-          {
-            type: "context_edit",
-            targetId: foldAssistantEntry.id,
-            replacement: null,
-          },
-        ],
+        entries: [deletion],
         continue: false,
         outcome: "completed",
       },
       foldCtx,
     );
-    const nullTestBranch = [...foldBranch];
-    let tmpSeq = seq + 1000;
-    for (const d of nullDraftCheck.entries) {
-      nullTestBranch.push({
-        timestamp: new Date(0).toISOString(),
-        parentId: nullTestBranch.at(-1)?.id ?? null,
-        ...d,
-        id: `tmp_${++tmpSeq}`,
-      });
-    }
-    const nullProjected = buildSessionProjection(nullTestBranch);
+    assert.equal(nullDraftCheck, undefined, "the deleted call cannot authorize a fold");
+    // Pi retains the prior proposal when a handler returns void.
+    const nullProjected = buildSessionProjection([...foldBranch, {
+      ...deletion, id: "tmp_delete", parentId: foldAssistantEntry.id, timestamp: new Date(0).toISOString(),
+    }]);
     assert.deepEqual(
       nullProjected.entries.find(
         (e) => e.sourceEntry.id === foldAssistantEntry.id,

@@ -441,8 +441,8 @@ export function registerRecall(pi: ExtensionAPI): void {
           if (!cap.fits) throw Error(cap.message);
           if (current) reserved.set(_id, page);
         };
-        const prefix = typeof p.namePrefix === "string" ? p.namePrefix.trim() : "";
-        if (p.namePrefix !== undefined && (!prefix || Object.keys(p).some(k =>
+        const prefix = typeof p.namePrefix === "string" ? p.namePrefix : "";
+        if (p.namePrefix !== undefined && (!prefix.trim() || Object.keys(p).some(k =>
           p[k] !== undefined && !["namePrefix", "cursor", "limit"].includes(k))))
           throw Error("namePrefix requires a nonblank prefix; only cursor and limit are optional");
         const synopses = listSynopses(branch).filter(s => s.name.startsWith(prefix));

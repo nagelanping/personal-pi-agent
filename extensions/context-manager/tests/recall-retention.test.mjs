@@ -399,6 +399,18 @@ test("index pages are clues, never evidence copies; check later instructions fro
     assert.equal((await run({...args,...extra})).isError,true);
 });
 
+test("namePrefix preserves a literal space separator and rejects whitespace alone", async () => {
+  const note = (id, name) => ({
+    id, type: "custom", customType: "context-manager.fold",
+    data: { version: 1, opId: id, name, core: "goal", body: "", targetIds: ["a"], turnCount: 1, tokens: 5 },
+  });
+  const run = host(user("a", "request"), note("s1", "topic a"), note("s2", "topic-b"));
+  const page = await run({ namePrefix: "topic " });
+  assert.match(page.content[0].text, /topic a/);
+  assert.doesNotMatch(page.content[0].text, /topic-b/);
+  assert.equal((await run({ namePrefix: "  " })).isError, true);
+});
+
 test("dropped synopsis pages can be reopened with the suggested arguments", async () => {
   const data = {
     version: 1, opId: "op", name: "draft", core: "goal", body: "notes",

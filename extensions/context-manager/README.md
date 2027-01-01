@@ -52,7 +52,7 @@ git apply --reverse --check --directory=npm/node_modules/@gotgenes/pi-subagents 
 git apply --directory=npm/node_modules/@gotgenes/pi-subagents extensions/context-manager/compat/pi-subagents-28.0.0.patch
 ```
 
-应用后重启 Pi。重装可能覆盖补丁；升级前需核实上游是否仍需适配。`context-manager` 可独立使用。若启动时通过 `subagents:settings` 定位到该包，会校验 `context.ts`（换行统一为 LF 后计算 SHA-256）。[27.0.0 补丁](compat/pi-subagents-27.0.0.patch)还需校验 `prompts.ts`。未知版本或校验失败会报错，但不会阻止启动。此时避免使用 `inherit_context`，并核对跨目录任务的项目规则。
+应用后重启 Pi。重装可能覆盖补丁；升级前需核实上游是否仍需适配。`context-manager` 可独立使用。若启动时通过 `subagents:settings` 定位到该包，会校验 `context.ts`（换行统一为 LF 后计算 SHA-256）。已打补丁的旧版 26.0.2、27.0.0 和 27.0.1 仍可通过校验，其中 27.0.0 还需校验 `prompts.ts`。未知版本或校验失败会报错，但不会阻止启动。此时避免使用 `inherit_context`，并核对跨目录任务的项目规则。
 
 ## 目录结构
 

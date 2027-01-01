@@ -250,6 +250,30 @@ test('queued whole turns reject a same-ID content change and legacy conflicts', 
   }
 });
 
+test('legacy whole-turn folds check any stored call and receipt even without entry IDs', async () => {
+  for (const mode of ['valid', 'non-array draft', 'changed call', 'receipt draft', 'edited receipt', 'duplicate receipt']) {
+    const h = host(), startId = h.sm.getLeafId();
+    const endId = h.sm.appendMessage({role:'assistant', stopReason:'stop', content:[text(large)]});
+    for (let i = 0; i < 3; i++) h.user();
+    await h.run('fold_context', {startId, endId, name:'old', core:'old', focus:[]}, e => {
+      const [rid] = e.toolResultEntryIds;
+      delete e.context;
+      e.toolResultEntryIds = [];
+      const replacement = {content:[text('external')]};
+      if (mode === 'non-array draft')
+        e.entries.push({type:'context_edit', targetId:e.messageEntryId, replacement:{content:'removed'}});
+      if (mode === 'changed call') {
+        e.message = structuredClone(e.message);
+        h.sm.getBranch().find(row => row.id === e.messageEntryId).message.content[0].arguments.core = 'changed';
+      }
+      if (mode === 'receipt draft') e.entries.push({type:'context_edit', targetId:rid, replacement});
+      if (mode === 'edited receipt') h.sm.appendContextEdit(rid, replacement);
+      if (mode === 'duplicate receipt') h.sm.appendMessage(structuredClone(e.toolResults[0]));
+    });
+    assert.equal(listSynopses(h.sm.getBranch()).length, mode === 'valid' ? 1 : 0, mode);
+  }
+});
+
 test('/fold respects capacity and disabled tools; the fallback never republishes historic text', async () => {
   const small = host({contextWindow:1024,tokens:999});
   small.work('read',8000);

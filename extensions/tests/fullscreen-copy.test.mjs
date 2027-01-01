@@ -121,6 +121,20 @@ test("a selection starting inside or past a wrapped code indent clips that inden
   assert.deepEqual(clipboard, ["abc", "  abc", "    abc"]);
 });
 
+test("literal bars on wrapped rows survive list and quote padding with LF or CRLF", t => {
+  install(t);
+  for (const eol of ["\n", "\r\n"]) {
+    for (const prefix of ["- ", "> "]) {
+      for (const tail of ["│ test", "│ │ test", "│"]) {
+        const text = `abcdefghi ${tail}`;
+        const { lines, select } = screen(14, assistant(`${prefix}${text}${eol}${eol}abcdefghijklmn`));
+        assert.equal(select(1, 0, 2, 13), (prefix === "> " ? "│ " : prefix) + text);
+        assert.equal(select(lines.length - 2, 0, lines.length - 1, 13), "abcdefghijklmn");
+      }
+    }
+  }
+});
+
 test("quoted and listed rules or tables do not break copying nearby paragraphs", t => {
   install(t);
   const text = "abcdefghijklmn";
@@ -176,6 +190,11 @@ test("code selected inside a list or quote is independent of the surrounding ind
       const { lines, select } = screen(width, assistant(prefix + block));
       const opening = lines.findIndex(line => line.endsWith("```py"));
       assert.equal(select(opening + 1, 0, lines.length - 2, width - 1), body);
+      // The drag touches both fence rows but selects only their empty margins.
+      assert.equal(select(opening, width - 1, lines.length - 1, 0), "\n" + body + "\n");
+      const indent = prefix === "> " ? "│ " : "  ";
+      assert.equal(select(opening, 0, lines.length - 1, width - 1),
+        ["```py", ...body.split("\n"), "```"].map(line => indent + line).join("\n"));
     }
   }
 });

@@ -35,7 +35,7 @@ type MarkdownCache = Leaf & {
   cachedTokens?: WeakRef<{ tokens: Token[] }>;
   renderToken(token: Token, width: number, next?: string, style?: unknown): string[];
 };
-type Row = { skip: number; hardBreak: boolean; text: string; hiddenIndent: string };
+type Row = { skip: number; hardBreak: boolean; text: string; hiddenIndent: string; codePrefix?: string };
 
 // Use Pi's inline formatting (including link labels, transformations and math),
 // not the raw assistant message. Only lists and quotes wrap inside renderToken.
@@ -84,6 +84,19 @@ function* logicalLines(leaf: Leaf, markdown: boolean) {
   }
 }
 
+function continuationPrefix(painted: string, text: string, cursor: number) {
+  const prefix = /^(?:│(?: |$)| )*/.exec(painted)![0];
+  // A literal │ may follow the list padding or the quote border. Keep the
+  // longest suffix that actually matches the unwrapped content.
+  if (prefix.includes("│")) {
+    const rest = text.slice(cursor).trimStart();
+    for (let i = prefix.indexOf("│"); i >= 0; i = prefix.indexOf("│", i + 1)) {
+      if (rest.startsWith(painted.slice(i))) return prefix.slice(0, i);
+    }
+  }
+  return prefix;
+}
+
 // Match whole logical lines against the actual painted rows. A soft break
 // may consume zero spaces (CJK, URLs), several spaces, or even a whole row
 // of indentation before an overlong word. Never guess from terminal width.
@@ -107,7 +120,7 @@ function mapRows(leaf: Leaf, markdown: boolean): Row[] | undefined {
         if (painted.startsWith(indent) || painted === indent.trimEnd()) prefix = indent;
         else if (painted.startsWith(line.codePrefix)) prefix = line.codePrefix;
       } else if (!first && line.hanging) {
-        prefix = /^(?:│(?: |$)| )*/.exec(painted)![0];
+        prefix = continuationPrefix(painted, text, cursor);
       }
       const part = painted.slice(prefix.length);
       const gap = text.startsWith(part, cursor) ? "" : /^\s*/.exec(text.slice(cursor))![0];
@@ -116,7 +129,8 @@ function mapRows(leaf: Leaf, markdown: boolean): Row[] | undefined {
       // A wrap consumes spaces at the end of the preceding row. Give them
       // back to that row so a partial selection can start inside the gap.
       if (!first && gap) rows[rows.length - 1].text += gap;
-      rows.push({ skip: pad + visibleWidth(prefix), hardBreak: first, text: part, hiddenIndent: first ? gap : "" });
+      rows.push({ skip: pad + visibleWidth(prefix), hardBreak: first, text: part,
+        hiddenIndent: first ? gap : "", codePrefix: line.codePrefix });
       cursor += part.length;
       first = false;
     } while (cursor < text.length);
@@ -184,9 +198,10 @@ function cleanSelection(ui: Viewport, native: string | undefined, warn: (error: 
       const expected = " ".repeat(left) + plain(leaf.cachedLines[leaf.paddingY + row - top]);
       if (plain(source).trimEnd() !== expected.trimEnd()) return;
     }
+    let fence: number | undefined;
     for (let row = from; row <= to; row++) {
       const i = row - start.row;
-      const { skip, hardBreak, text, hiddenIndent } = rows[row - top];
+      const { skip, hardBreak, text, hiddenIndent, codePrefix } = rows[row - top];
       const source = ui.getSelectionSourceLine({ ...start, row });
       const columns = ui.getSelectionColumns(source, row, bounds);
       const x = left + skip;
@@ -194,6 +209,18 @@ function cleanSelection(ui: Viewport, native: string | undefined, warn: (error: 
       const limit = row === end.row ? columns.end - x : Infinity;
       pieces[i] = sliceByColumn(text, begin, limit - begin, true);
       if (hiddenIndent && pieces[i] && columns.start === 0) pieces[i] = hiddenIndent + pieces[i];
+      // Restore the container only when both fences, not just the margins
+      // of their rows, are selected. Code copied on its own stays unindented.
+      if (markdown && hardBreak && codePrefix === undefined) {
+        const selectedFence = pieces[i].includes("```");
+        if (selectedFence && fence !== undefined) {
+          for (let j = fence + 1; j < i; j++) {
+            const line = rows[start.row + j - top];
+            if (line.hardBreak && line.codePrefix) pieces[j] = line.codePrefix + pieces[j];
+          }
+        }
+        fence = selectedFence ? i : undefined;
+      }
       if (i && !hardBreak) separators[i] = "";
     }
   });
