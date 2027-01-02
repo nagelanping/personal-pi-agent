@@ -11,6 +11,7 @@ const patches: Record<string, Record<string, string>> = {
   "27.0.0": { context, prompts: "33ac08a2bf99c00bdd17e492fa303070ec185316ab9940b3a44127d1f1f6486f" },
   "27.0.1": { context },
   "28.0.0": { context },
+  "29.0.0": { context },
 };
 
 export function registerSubagentPatchCheck(pi: ExtensionAPI): void {
