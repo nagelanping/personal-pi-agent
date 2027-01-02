@@ -83,11 +83,11 @@ disable-model-invocation: true
 
 #### 证据等级（`proof_basis`）
 
-| 等级 | 含义 | 可否建为正式问题项 |
+| 等级                  | 含义                             | 可否建为正式问题项                                   |
 | --------------------- | -------------------------------- | ---------------------------------------------------- |
-| `verified-live` | 目标环境端到端实测复现 | 可以 |
-| `verified-lab` | 隔离环境或本地复现实例端到端验证 | 可以；影响段落须写明与生产配置的差异及其是否改变结论 |
-| `static-unverified` | 仅静态源码或配置推导，未执行验证 | 仅作假设或备注，不得直接定性为已确认问题项 |
+| `verified-live`     | 目标环境端到端实测复现           | 可以                                                 |
+| `verified-lab`      | 隔离环境或本地复现实例端到端验证 | 可以；影响段落须写明与生产配置的差异及其是否改变结论 |
+| `static-unverified` | 仅静态源码或配置推导，未执行验证 | 仅作假设或备注，不得直接定性为已确认问题项           |
 
 #### 去锚定复核、根因去重与反例核查
 
@@ -129,11 +129,11 @@ disable-model-invocation: true
 
 请在进入对应阶段时读取相关文件：
 
-| 阶段或主题                                                                           | 参考手册                                 |
-| ------------------------------------------------------------------------------------ | ---------------------------------------- |
-| 环境预检、本机软件包盘点、出口链路、边缘基线与熔断、诱捕与自适应迷宫鉴别、资产清单   | `references/environment-and-assets.md` |
-| 工作区搭建、模板、跨会话恢复、阻抗阶梯与 Pass-2、去锚定盲审、报告卫生与收尾          | `references/workspace-and-handoff.md`  |
-| Web/API 接口盘点、A×B 生命周期矩阵、认证、权限、缓存、输入校验、GraphQL、WebSocket   | `references/web-api-review.md`         |
-| 渲染页面抓取、SPA 接口提取、截图留证、登录态复用与隔离                               | `references/browser-and-runtime.md`    |
-| 已知开源部署离线源码转向与第一方源码白盒审查、深层不变量与根因聚类                   | `references/source-review.md`          |
-| AI 应用边界核对（对话、RAG、Agent 工具链与 MCP）                                     | `references/ai-boundary-review.md`     |
+| 阶段或主题                                                                          | 参考手册                                 |
+| ----------------------------------------------------------------------------------- | ---------------------------------------- |
+| 环境预检、本机软件包盘点、出口链路、边缘基线与熔断、诱捕与自适应迷宫鉴别、资产清单  | `references/environment-and-assets.md` |
+| 工作区搭建、模板、跨会话恢复、阻抗阶梯与 Pass-2、去锚定盲审、报告卫生与收尾         | `references/workspace-and-handoff.md`  |
+| Web/API 接口盘点、A×B 生命周期矩阵、认证、权限、缓存、输入校验、GraphQL、WebSocket | `references/web-api-review.md`         |
+| 渲染页面抓取、SPA 接口提取、截图留证、登录态复用与隔离                              | `references/browser-and-runtime.md`    |
+| 已知开源部署离线源码转向与第一方源码白盒审查、深层不变量与根因聚类                  | `references/source-review.md`          |
+| AI 应用边界核对（对话、RAG、Agent 工具链与 MCP）                                    | `references/ai-boundary-review.md`     |
