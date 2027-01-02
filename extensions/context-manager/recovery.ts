@@ -87,7 +87,7 @@ export function inventory(branch: readonly SessionEntry[]) {
   const unread = new Set<string>();
   const pending = new Map<string, string>();
   const supersededPending: string[] = [];
-  const calls = new Map<string, { args: Record<string, unknown>; started?: number }>();
+  const calls = new Map<string, { name: string; args: Record<string, unknown>; started?: number }>();
   const effectiveBranch: SessionEntry[] = [];
   const selected: string[] = [];
   const unverifiedFiles = new Set<string>();
@@ -126,11 +126,13 @@ export function inventory(branch: readonly SessionEntry[]) {
             pending.set(b.id, `${b.name} (${b.id}, entry=${e.id})`);
             calls.delete(b.id);
             if (isRecord(b.arguments)) {
-              // A parallel batch buffers results until all tools return. A terminal
-              // record may land between a poll and its stale "running" receipt.
-              const poll = b.name === "get_subagent_result" && !prior &&
+              // Parallel batches can buffer a fresh launch or poll receipt past
+              // completion. A resume can reuse an ID whose old run just ended.
+              const fresh = b.name === "subagent" && !b.arguments.resume;
+              const poll = b.name === "get_subagent_result" &&
                 !m.content.some(c => c.type === "toolCall" && c.name === "subagent" && c.arguments?.resume);
-              calls.set(b.id, { args: b.arguments, started: poll ? i : undefined });
+              const started = !prior && (fresh || poll) ? i : undefined;
+              calls.set(b.id, { name: b.name, args: b.arguments, started });
             }
           }
     }
@@ -143,8 +145,9 @@ export function inventory(branch: readonly SessionEntry[]) {
       calls.delete(m.toolCallId);
       // A resume reuses the agent ID; an earlier record cannot settle it.
       const agentId = backgroundAgentId(m);
-      const since = m.toolName === "get_subagent_result" && call?.args.agent_id === agentId
-        ? call?.started ?? i : i;
+      const since = call?.name === m.toolName &&
+        (m.toolName === "subagent" || call.args.agent_id === agentId)
+        ? call.started ?? i : i;
       const task = outcome === "unresolved" && m.isError === false && pwshTask(m);
       const settled = task && (task.status === "starting" || task.status === "running") &&
         (pwshExits.has(task.key) || (pwshCompletedAt.get(task.id) ?? -1) >= task.start);

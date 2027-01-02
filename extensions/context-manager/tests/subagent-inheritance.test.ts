@@ -1,5 +1,6 @@
 import { test } from "bun:test";
 import assert from "node:assert/strict";
+import { buildParentSnapshot } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/lifecycle/parent-snapshot.ts";
 import { buildParentContext } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/session/context.ts";
 import { buildAgentPrompt } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/session/prompts.ts";
 import { renderBackgroundLaunch } from "../../../npm/node_modules/@gotgenes/pi-subagents/src/tools/background-spawner.ts";
@@ -21,6 +22,25 @@ function fixture() {
     inherit: () => buildParentContext({ sessionManager }),
   };
 }
+
+test("a fresh child can finish before its buffered launch receipt", () => {
+  const { sessionManager: sm } = fixture();
+  sm.appendMessage({
+    role: "assistant", stopReason: "toolUse", timestamp: 1,
+    content: [{ type: "toolCall", name: "subagent", id: "spawn", arguments: {} }],
+  });
+  sm.appendCustomEntry(SUBAGENT_RECORD_ENTRY, { id: "fast", status: "completed" });
+  const launch = renderBackgroundLaunch({
+    id: "fast", headline: "Agent started in background.",
+    displayName: "Worker", description: "review",
+    detailBase: { displayName: "Worker", description: "review", subagentType: "general-purpose" },
+  });
+  sm.appendMessage({
+    ...launch, role: "toolResult", toolName: "subagent", toolCallId: "spawn",
+    isError: false, timestamp: 2,
+  });
+  assert.deepEqual(inventory(sm.getBranch()).pending, []);
+});
 
 test("background launch and polls remain pending until their own terminal record", () => {
   const { add, sessionManager: sm } = fixture();
@@ -87,6 +107,20 @@ test("Pi renders only the child's model, skill catalogue and applicable project 
     assert.equal(child.includes("old-project"), dir === cwd);
     assert.equal(child.includes("new-project"), dir !== cwd);
   }
+});
+
+test("queued children snapshot projected history only on opt-in", () => {
+  const { add, sessionManager } = fixture();
+  const ctx = { getSystemPrompt: () => "", isProjectTrusted: () => true };
+  const disabled = { ...ctx, sessionManager: { buildSessionProjection: () => assert.fail("unexpected history read") } };
+  assert.equal(buildParentSnapshot(disabled).parentContext, undefined);
+  assert.equal(buildParentSnapshot(disabled, false).parentContext, undefined);
+  const edited = add("original");
+  sessionManager.appendContextEdit(edited, { content: "projected" });
+  const snapshot = buildParentSnapshot({ ...ctx, sessionManager }, true);
+  add("after spawn");
+  assert.match(snapshot.parentContext, /projected/);
+  assert.doesNotMatch(snapshot.parentContext, /original|after spawn/);
 });
 
 test("inheritance uses replacements, omissions and the active compaction boundary", () => {
